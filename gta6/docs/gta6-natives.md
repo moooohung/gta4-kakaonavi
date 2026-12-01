@@ -147,6 +147,12 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
 
 - `lib.rs` 에 `mod natives;` 를 넣는다.
 - 시험 실행 경로에서 플레이어가 나타난 뒤 `natives::call_teleport_and_set_waypoint(&image, at, heading, waypoint, timeout)` 을 부르고, 결과와 `natives::HOOK_HITS` 를 로그에 남긴다. `at`, `heading`, `waypoint` 는 `PqpNavi.test.ini` 에서 읽는다. `Ok` 는 두 핸들러를 불렀다는 뜻일 뿐이다. 효과는 아래 3·4 로 따로 판정한다. `SET_WAYPOINT` 는 네트워크 세션이 없을 때만(`0x5542460`) 3장에서 추적한 길을 탄다. `heading` 은 뜻을 모르는 `f32` 칸에 들어간다.
+- 차량 생성 관찰(시험 실행 전용, 승인됨): 3.2장의 비동기 경로를 실행으로 정한다.
+  - 연결: `PqpNavi.test.ini` 에 `spawn_log=1` 같은 키를 두고, 시험 실행에서만 이미지를 찾은 직후 `natives::install_spawn_log(&image)` 를 부른다. 결과를 로그에 남기고, 그 뒤 몇 초마다 `natives::take_spawn_log()` 의 기록과 `natives::SPAWN_LOG_DROPPED` 를 로그에 쓴다. 기록은 `Debug` 형식 그대로 써도 된다.
+  - 훅: 생성 요청을 만드는 `0x4AB94C0` 과 요청으로 차를 만드는 `0xF3DE40` 의 첫 15바이트를 `jmp qword [rip+0]; dq stub; nop` 로 바꾼다(`patch_code`). 각 stub 은 인자를 기록하고, 덮어쓴 15바이트를 그대로 실행한 뒤 원래 함수로 뛰는 트램펄린으로 원래 함수를 부르고, 결과를 기록한다. 두 자리 모두 RIP 상대 피연산자가 없는 온전한 명령으로 끝난다(`56 57 53 48 81 EC 20 09 00 00 48 8D 44 24 60`, `56 57 48 83 EC 38 48 89 CE 8B 89 30 06 00 00`). 바이트가 다르면 아무것도 쓰지 않는다.
+  - `SpawnRequestCall`: 호출한 곳(`0x4A80238` 이면 핸들러 `0x4A801F0`), 48바이트 요청(해시 `+0x0`, 위치 `+0x10`, `f32` `+0x20`, 불 `+0x28`), 슬롯 6·7, 돌려준 값, 호출 뒤 관리자 `[0xA922F10]` 의 `+0x60..+0xB0`.
+  - `SpawnBuildCall`: 요청 주소, 요청 `+0x630..+0x6A0`(모델 id `+0x630`, `+0x634`, `+0x638`, `+0x644`, 스크립트 참조 플래그 `+0x690`), 만들어진 차량 주소와 그 vtable RVA.
+  - 판정: 게임 스크립트가 차를 만들 때(도시를 돌아다니며 주차된 차·임무 차가 생길 때) 두 기록이 쌓이는지 본다. 같은 차의 요청 해시와 처리 쪽 모델 id 를 짝지으면 해시 → 모델 id 가 정해진다. vtable RVA 가 3.2장의 차량 vtable(`0x61F7650`, `0x6510AC0` …)이면 처리 쪽이 차량 생성임이 확인된다. 핸들 값으로 차량 참조를 얻는 핸들러는 그다음 정적으로 찾는다.
 - `tools/PqpNavi-test.bat` 실행의 `PqpNavi.log` 판정 기준:
   1. `install` 이 `Ok` 이다(빌드 일치).
   2. 시험 중 `HOOK_HITS` 가 0 보다 크다. 0 이면 훅 자리를 다른 자주 불리는 핸들러로 옮긴다.

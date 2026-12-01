@@ -420,9 +420,293 @@ pub fn call_teleport_and_set_waypoint(
     )?
 }
 
+// Test-run logging of vehicle creation (docs/gta6-natives.md 3.2): the spawn-request builder 0x4AB94C0 that the
+// handler 0x4A801F0 calls, and the request processor 0xF3DE40 that builds a vehicle from a queued request. Both
+// are wrapped: the stub logs the arguments, calls the original through a trampoline that replays the
+// overwritten 15 bytes, then logs the result.
+
+/// One call of the spawn-request builder 0x4AB94C0.
+#[derive(Clone, Debug)]
+pub struct SpawnRequestCall {
+    /// The return address's RVA: 0x4A80238 when the handler 0x4A801F0 called.
+    pub caller_rva: usize,
+    /// The 48-byte request (script slots 0-5): `+0x0` `u32` hash, `+0x10` position, `+0x20` `f32`, `+0x28` flags.
+    pub request: Vec<u8>,
+    pub slot6: u64,
+    pub slot7: u32,
+    /// What the handler returns to the script.
+    pub result: u64,
+    /// `[0xA922F10]` bytes `+0x60..+0xB0` after the call: the queue the builder inserts into (`+0x60`) and the
+    /// counts the spawn job reads (`+0x74`, `+0x88`, `+0x8C`, `+0xA8`).
+    pub queue: Vec<u8>,
+    seq: u64,
+    finished: bool,
+}
+
+/// One call of the request processor 0xF3DE40.
+#[derive(Clone, Debug)]
+pub struct SpawnBuildCall {
+    pub request: usize,
+    /// Request bytes `+0x630..+0x6A0`: model id `+0x630` and `+0x634` (the factory 0xF3E640's arguments),
+    /// `+0x638`, `+0x644`, script-reference flag `+0x690`.
+    pub fields: Vec<u8>,
+    /// The vehicle the factory returned, 0 when none, and its vtable's RVA.
+    pub vehicle: usize,
+    pub vehicle_vtable_rva: usize,
+    seq: u64,
+    finished: bool,
+}
+
+const SPAWN_REQUEST_RVA: usize = 0x4AB_94C0;
+const SPAWN_BUILD_RVA: usize = 0xF3_DE40;
+const SPAWN_QUEUE_MANAGER_RVA: usize = 0xA92_2F10;
+const SPAWN_REQUEST_PROLOGUE: [u8; 15] = [
+    0x56, // push rsi
+    0x57, // push rdi
+    0x53, // push rbx
+    0x48, 0x81, 0xEC, 0x20, 0x09, 0x00, 0x00, // sub rsp,920h
+    0x48, 0x8D, 0x44, 0x24, 0x60, // lea rax,[rsp+60h]
+];
+const SPAWN_BUILD_PROLOGUE: [u8; 15] = [
+    0x56, // push rsi
+    0x57, // push rdi
+    0x48, 0x83, 0xEC, 0x38, // sub rsp,38h
+    0x48, 0x89, 0xCE, // mov rsi,rcx
+    0x8B, 0x89, 0x30, 0x06, 0x00, 0x00, // mov ecx,[rcx+630h]
+];
+
+/// Records not yet taken: a script that requests a vehicle every frame must not grow the log without bound.
+const SPAWN_LOG_CAP: usize = 256;
+static SPAWN_REQUESTS: Mutex<Vec<SpawnRequestCall>> = Mutex::new(Vec::new());
+static SPAWN_BUILDS: Mutex<Vec<SpawnBuildCall>> = Mutex::new(Vec::new());
+static SPAWN_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Calls not recorded because the log was full.
+pub static SPAWN_LOG_DROPPED: AtomicU64 = AtomicU64::new(0);
+static SPAWN_REQUEST_RESUME: AtomicUsize = AtomicUsize::new(0);
+static SPAWN_BUILD_RESUME: AtomicUsize = AtomicUsize::new(0);
+static SPAWN_LOG_INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
+
+/// A stub that calls `enter(rcx, rdx, r8, return address)`, then `original` with the caller's arguments, then
+/// `leave(enter's result, original's result)`, and returns the original's result. The originals take at most
+/// four integer arguments in registers.
+macro_rules! logged_call_stub {
+    ($name:ident, $enter:path, $original:path, $leave:path) => {
+        #[unsafe(naked)]
+        unsafe extern "system" fn $name() {
+            core::arch::naked_asm!(
+                "push rbx",
+                "sub rsp, 0x40",
+                "mov [rsp + 0x20], rcx",
+                "mov [rsp + 0x28], rdx",
+                "mov [rsp + 0x30], r8",
+                "mov [rsp + 0x38], r9",
+                "mov r9, [rsp + 0x48]",
+                "call {enter}",
+                "mov rbx, rax",
+                "mov rcx, [rsp + 0x20]",
+                "mov rdx, [rsp + 0x28]",
+                "mov r8, [rsp + 0x30]",
+                "mov r9, [rsp + 0x38]",
+                "call {original}",
+                "mov [rsp + 0x20], rax",
+                "mov rcx, rbx",
+                "mov rdx, rax",
+                "call {leave}",
+                "mov rax, [rsp + 0x20]",
+                "add rsp, 0x40",
+                "pop rbx",
+                "ret",
+                enter = sym $enter,
+                original = sym $original,
+                leave = sym $leave,
+            )
+        }
+    };
+}
+
+logged_call_stub!(spawn_request_stub, spawn_request_enter, spawn_request_original, spawn_request_leave);
+logged_call_stub!(spawn_build_stub, spawn_build_enter, spawn_build_original, spawn_build_leave);
+
+#[unsafe(naked)]
+unsafe extern "system" fn spawn_request_original() {
+    core::arch::naked_asm!(
+        "push rsi",
+        "push rdi",
+        "push rbx",
+        "sub rsp, 0x920",
+        "lea rax, [rsp + 0x60]",
+        "jmp qword ptr [rip + {resume}]",
+        resume = sym SPAWN_REQUEST_RESUME,
+    )
+}
+
+#[unsafe(naked)]
+unsafe extern "system" fn spawn_build_original() {
+    core::arch::naked_asm!(
+        "push rsi",
+        "push rdi",
+        "sub rsp, 0x38",
+        "mov rsi, rcx",
+        "mov ecx, [rcx + 0x630]",
+        "jmp qword ptr [rip + {resume}]",
+        resume = sym SPAWN_BUILD_RESUME,
+    )
+}
+
+fn bytes_at(addr: usize, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    if mem::read_bytes(addr, &mut buf) { buf } else { Vec::new() }
+}
+
+/// Appends a record unless the log is full; returns its sequence number, `u64::MAX` when dropped.
+fn record<T>(log: &Mutex<Vec<T>>, make: impl FnOnce(u64) -> T) -> u64 {
+    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+    if log.len() >= SPAWN_LOG_CAP {
+        SPAWN_LOG_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return u64::MAX;
+    }
+    let seq = SPAWN_SEQ.fetch_add(1, Ordering::Relaxed);
+    log.push(make(seq));
+    seq
+}
+
+fn finish<T>(log: &Mutex<Vec<T>>, seq: u64, matches: impl Fn(&T) -> bool, fill: impl FnOnce(&mut T)) {
+    if seq == u64::MAX {
+        return;
+    }
+    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = log.iter_mut().rev().find(|r| matches(r)) {
+        fill(r);
+    }
+}
+
+/// Moves the finished records out; calls still in flight stay to receive their results.
+fn take_finished<T>(log: &Mutex<Vec<T>>, finished: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let (done, open) = std::mem::take(&mut *log).into_iter().partition(|r| finished(r));
+    *log = open;
+    done
+}
+
+extern "system" fn spawn_request_enter(request: usize, slot6: u64, slot7: u64, returns_to: usize) -> u64 {
+    let base = BASE.load(Ordering::Relaxed);
+    record(&SPAWN_REQUESTS, |seq| SpawnRequestCall {
+        caller_rva: returns_to.wrapping_sub(base),
+        request: bytes_at(request, 48),
+        slot6,
+        slot7: slot7 as u32,
+        result: 0,
+        queue: Vec::new(),
+        seq,
+        finished: false,
+    })
+}
+
+extern "system" fn spawn_request_leave(seq: u64, result: u64) {
+    let manager = mem::ptr(BASE.load(Ordering::Relaxed) + SPAWN_QUEUE_MANAGER_RVA);
+    let queue = manager.map_or_else(Vec::new, |m| bytes_at(m + 0x60, 0x50));
+    finish(
+        &SPAWN_REQUESTS,
+        seq,
+        |r| r.seq == seq,
+        |r| {
+            r.result = result;
+            r.queue = queue;
+            r.finished = true;
+        },
+    );
+}
+
+extern "system" fn spawn_build_enter(request: usize, _: u64, _: u64, _: usize) -> u64 {
+    record(&SPAWN_BUILDS, |seq| SpawnBuildCall {
+        request,
+        fields: bytes_at(request + 0x630, 0x70),
+        vehicle: 0,
+        vehicle_vtable_rva: 0,
+        seq,
+        finished: false,
+    })
+}
+
+extern "system" fn spawn_build_leave(seq: u64, vehicle: usize) {
+    let base = BASE.load(Ordering::Relaxed);
+    let vtable_rva = mem::ptr(vehicle).map_or(0, |v| v.wrapping_sub(base));
+    finish(
+        &SPAWN_BUILDS,
+        seq,
+        |r| r.seq == seq,
+        |r| {
+            r.vehicle = vehicle;
+            r.vehicle_vtable_rva = vtable_rva;
+            r.finished = true;
+        },
+    );
+}
+
+/// Test runs only: checks this build, pins this DLL and wraps the spawn-request builder 0x4AB94C0 and the
+/// request processor 0xF3DE40 so every call is logged; `take_spawn_log` hands the records over. Once per
+/// process; later calls return the first result.
+pub fn install_spawn_log(image: &Image) -> Result<(), String> {
+    SPAWN_LOG_INSTALLED
+        .get_or_init(|| {
+            for c in COMMANDS {
+                verify(image, c)?;
+            }
+            let sites: [(&str, usize, [u8; 15], unsafe extern "system" fn(), &AtomicUsize); 2] = [
+                (
+                    "spawn-request builder",
+                    SPAWN_REQUEST_RVA,
+                    SPAWN_REQUEST_PROLOGUE,
+                    spawn_request_stub,
+                    &SPAWN_REQUEST_RESUME,
+                ),
+                (
+                    "spawn-request processor",
+                    SPAWN_BUILD_RVA,
+                    SPAWN_BUILD_PROLOGUE,
+                    spawn_build_stub,
+                    &SPAWN_BUILD_RESUME,
+                ),
+            ];
+            for (name, rva, expected, ..) in sites {
+                let mut prologue = [0u8; 15];
+                if !mem::read_bytes(image.at(rva), &mut prologue) || prologue != expected {
+                    return Err(format!("{name} at RVA {rva:#X}: prologue is {prologue:02X?}, not the expected one"));
+                }
+            }
+            pin_this_module()?;
+            BASE.store(image.base, Ordering::Relaxed);
+            for (name, rva, _, stub, resume) in sites {
+                let site = image.at(rva);
+                resume.store(site + 15, Ordering::Release);
+                let mut patch = [0x90u8; 15];
+                patch[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+                patch[6..14].copy_from_slice(&(stub as usize).to_le_bytes());
+                patch_code(site, patch).map_err(|e| format!("{name} hook: {e}"))?;
+            }
+            Ok(())
+        })
+        .clone()
+}
+
+/// The spawn calls finished since the last take, oldest first.
+pub fn take_spawn_log() -> (Vec<SpawnRequestCall>, Vec<SpawnBuildCall>) {
+    (take_finished(&SPAWN_REQUESTS, |r| r.finished), take_finished(&SPAWN_BUILDS, |r| r.finished))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spawn_call_in_flight_during_a_take_keeps_its_result() {
+        let seq = spawn_request_enter(0, 7, 3, 0);
+        assert!(take_spawn_log().0.is_empty(), "an unfinished call was handed over");
+        spawn_request_leave(seq, 0x1234);
+        let (requests, _) = take_spawn_log();
+        assert_eq!(requests.len(), 1);
+        assert_eq!((requests[0].slot6, requests[0].slot7, requests[0].result), (7, 3, 0x1234));
+    }
 
     #[test]
     fn a_job_that_timed_out_never_runs_later() {
