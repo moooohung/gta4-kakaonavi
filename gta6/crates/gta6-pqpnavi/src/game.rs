@@ -228,6 +228,9 @@ fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> Pa
                 idle_ms: testpad::user_idle_ms(),
             });
             let step = drive.tick(now, seen);
+            if step.arm {
+                testpad::arm();
+            }
             testpad::set(step.pad);
             if let Some(note) = &step.note {
                 log!("AUTODRIVE gt={now} {note}");

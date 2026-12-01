@@ -4,7 +4,7 @@
 //! against, or the presses that switch on the game's Auto Drive (autodrive.rs). It exists only in a game the runner
 //! started, and it also tells when the user last touched a key, the mouse or a real pad.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pad {
@@ -77,48 +77,97 @@ static STATE: AtomicU64 = AtomicU64::new(0);
 /// Changes whenever the pad does, as XInput's packet number must.
 static PACKET: AtomicU32 = AtomicU32::new(0);
 
+/// `GetTickCount` when the worker last armed a takeover (`arm`); 0 while the pad is not guarded (the first screen,
+/// the probe moves).
+static ARMED_AT: AtomicU32 = AtomicU32::new(0);
+/// The user acted while the pad was armed: it stays disconnected until the next `arm`.
+static CUT: AtomicBool = AtomicBool::new(false);
+
+/// Holds `pad`, or disconnects with None; while cut, the pad stays disconnected.
 pub fn set(pad: Option<Pad>) {
+    let pad = pad.filter(|_| !CUT.load(Ordering::Acquire));
     let bits = pad.map_or(0, |p| {
         CONNECTED | (p.rt as u64) << 48 | (p.lx as u16 as u64) << 32 | (p.ly as u16 as u64) << 16 | p.buttons as u64
     });
-    if STATE.swap(bits, Ordering::Relaxed) != bits {
+    if STATE.swap(bits, Ordering::AcqRel) != bits {
         PACKET.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Starts a takeover: from now on the first key, mouse or real pad input the proxy sees on a poll disconnects the
+/// pad there and then, and it stays disconnected until the worker arms it again.
+pub fn arm() {
+    ARMED_AT.store(tick().max(1), Ordering::Release);
+    CUT.store(false, Ordering::Release);
+}
+
+fn cut() {
+    CUT.store(true, Ordering::Release);
+    if STATE.swap(0, Ordering::AcqRel) != 0 {
+        PACKET.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn tick() -> u32 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() }
+}
+
+/// The tick of the session's last key or mouse input.
+fn last_key_or_mouse() -> Option<u32> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
 }
 
 /// `GetTickCount` when a real pad last showed input, as the proxy saw it.
 static REAL_PAD_AT: AtomicU32 = AtomicU32::new(0);
 
-/// XInput's own dead zones and trigger threshold: a real pad resting in them is untouched.
+/// XInput's stick dead zones: a resting stick drifts inside them.
 const LEFT_DEAD_ZONE: i32 = 7_849;
 const RIGHT_DEAD_ZONE: i32 = 8_689;
-const TRIGGER_THRESHOLD: u8 = 30;
 
-/// Whether a real pad's state is someone using it: a button held, a trigger pressed or a stick out of its dead
+/// Whether a real pad's state is someone using it: any button, any trigger travel, or a stick out of its dead
 /// zone.
-pub fn touched(buttons: u16, triggers: [u8; 2], left: [i16; 2], right: [i16; 2]) -> bool {
+pub fn active(buttons: u16, triggers: [u8; 2], left: [i16; 2], right: [i16; 2]) -> bool {
     let out = |s: [i16; 2], dead: i32| (s[0] as i32).abs() > dead || (s[1] as i32).abs() > dead;
-    buttons != 0
-        || triggers.iter().any(|&t| t > TRIGGER_THRESHOLD)
-        || out(left, LEFT_DEAD_ZONE)
-        || out(right, RIGHT_DEAD_ZONE)
+    buttons != 0 || triggers != [0, 0] || out(left, LEFT_DEAD_ZONE) || out(right, RIGHT_DEAD_ZONE)
 }
 
-/// Called by the proxy when a real pad shows input.
-pub fn real_pad_used() {
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
-    REAL_PAD_AT.store(unsafe { GetTickCount() }.max(1), Ordering::Relaxed);
+/// Whether tick `t` comes after tick `since`, across the counter wrapping.
+fn after(t: u32, since: u32) -> bool {
+    (t.wrapping_sub(since) as i32) > 0
+}
+
+/// What a poll that saw the real pad (`real_active`) and the last key or mouse input (`key_or_mouse`) does to a
+/// pad armed at `armed_at` (0: not armed): cut it, and whether the poll returns the virtual pad.
+fn poll_rule(real_active: bool, armed_at: u32, key_or_mouse: impl FnOnce() -> Option<u32>) -> (bool, bool) {
+    let armed = armed_at != 0;
+    let cut = armed && (real_active || key_or_mouse().is_some_and(|t| after(t, armed_at)));
+    (cut, !real_active && !cut)
+}
+
+/// One XInput poll of user `user`, `real_active` telling whether a real pad there is in use: the virtual pad to
+/// return instead of the real state, whole, with its packet number; None to return the real state untouched. A real
+/// pad in use is never mixed with the virtual one, and on an armed pad it, or any key or mouse input since the arm,
+/// cuts the virtual pad on this very poll.
+pub fn poll(user: u32, real_active: bool) -> Option<(Pad, u32)> {
+    if real_active {
+        REAL_PAD_AT.store(tick().max(1), Ordering::Relaxed);
+    }
+    let connected = STATE.load(Ordering::Acquire) & CONNECTED != 0;
+    let armed_at = if connected { ARMED_AT.load(Ordering::Acquire) } else { 0 };
+    let (cut_now, virtual_pad) = poll_rule(real_active, armed_at, last_key_or_mouse);
+    if cut_now {
+        cut();
+    }
+    read(user).filter(|_| virtual_pad)
 }
 
 /// Milliseconds since the last input of the user's own: keyboard and mouse anywhere in the session, or a real
 /// pad. The test pad's input is neither.
 pub fn user_idle_ms() -> u32 {
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    let keyboard_mouse = (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime);
     let pad = Some(REAL_PAD_AT.load(Ordering::Relaxed)).filter(|&t| t != 0);
-    idle_ms(unsafe { GetTickCount() }, keyboard_mouse, pad)
+    idle_ms(tick(), last_key_or_mouse(), pad)
 }
 
 /// Milliseconds at tick `now` since the later of two input ticks (either may be missing); `u32::MAX` with none.
@@ -166,14 +215,29 @@ mod tests {
     }
 
     #[test]
-    fn a_real_pad_counts_as_touched_only_outside_its_dead_zones() {
-        assert!(!touched(0, [0, 0], [0, 0], [0, 0]));
-        // Stick drift and a resting trigger, as worn pads report them.
-        assert!(!touched(0, [12, 0], [7_000, -7_849], [-8_689, 300]));
-        assert!(touched(B, [0, 0], [0, 0], [0, 0]));
-        assert!(touched(0, [0, 31], [0, 0], [0, 0]));
-        assert!(touched(0, [0, 0], [0, 7_850], [0, 0]));
-        assert!(touched(0, [0, 0], [0, 0], [-8_690, 0]));
+    fn any_button_or_trigger_travel_is_real_pad_use_but_stick_drift_inside_the_dead_zones_is_not() {
+        assert!(!active(0, [0, 0], [0, 0], [0, 0]));
+        assert!(!active(0, [0, 0], [7_000, -7_849], [-8_689, 300]));
+        assert!(active(B, [0, 0], [0, 0], [0, 0]));
+        assert!(active(0, [1, 0], [0, 0], [0, 0]));
+        assert!(active(0, [0, 12], [0, 0], [0, 0]));
+        assert!(active(0, [0, 0], [0, 7_850], [0, 0]));
+        assert!(active(0, [0, 0], [0, 0], [-8_690, 0]));
+    }
+
+    #[test]
+    fn on_an_armed_pad_real_pad_use_or_key_or_mouse_input_after_the_arm_cuts_it_on_the_poll() {
+        let armed_at = 50_000;
+        // (cut, virtual returned)
+        assert_eq!(poll_rule(false, armed_at, || Some(armed_at - 6_000)), (false, true));
+        assert_eq!(poll_rule(true, armed_at, || Some(armed_at - 6_000)), (true, false));
+        assert_eq!(poll_rule(false, armed_at, || Some(armed_at + 1)), (true, false));
+        assert_eq!(poll_rule(false, armed_at, || None), (false, true));
+        // The tick counter wrapping between the arm and the input.
+        assert_eq!(poll_rule(false, u32::MAX - 10, || Some(5)), (true, false));
+        // Not armed (the first screen): a real pad in use gets its own state, nothing is cut.
+        assert_eq!(poll_rule(true, 0, || Some(armed_at + 1)), (false, false));
+        assert_eq!(poll_rule(false, 0, || Some(armed_at + 1)), (false, true));
     }
 
     #[test]
@@ -184,13 +248,29 @@ mod tests {
         assert_eq!(idle_ms(10_000, None, None), u32::MAX);
     }
 
+    /// The one test of the shared pad state, so no other test races it.
     #[test]
-    fn the_pad_reads_back_what_was_set_for_user_0_only() {
+    fn the_pad_reads_back_for_user_0_only_and_once_cut_stays_off_until_armed_again() {
         let pad = Pad { buttons: START, lx: -7, ly: -5, rt: 200 };
         set(Some(pad));
         assert_eq!(read(0).map(|r| r.0), Some(pad));
         assert_eq!(read(1), None);
         set(None);
         assert_eq!(read(0), None);
+
+        arm();
+        set(Some(pad));
+        assert_eq!(poll(0, false).map(|r| r.0), Some(pad));
+        // The user takes the real pad: this poll gets the real state, and the pad is cut.
+        assert_eq!(poll(0, true), None);
+        assert_eq!(read(0), None);
+        // The worker, a tick behind, still holds the button; the user let go of the real pad.
+        set(Some(pad));
+        assert_eq!(poll(0, false), None);
+        arm();
+        set(Some(pad));
+        assert_eq!(poll(0, false).map(|r| r.0), Some(pad));
+        set(None);
+        ARMED_AT.store(0, Ordering::Release);
     }
 }

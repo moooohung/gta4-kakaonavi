@@ -85,28 +85,20 @@ struct PadCaps {
 pub unsafe extern "system" fn XInputGetState(user: u32, state: *mut c_void) -> u32 {
     let rc = call_system!("XInputGetState\0", (user: u32, state: *mut c_void));
     let state = state.cast::<PadState>();
-    let real_used = rc == ERROR_SUCCESS && {
-        let s = unsafe { &*state };
-        testpad::touched(s.buttons, s.triggers, [s.lx, s.ly], s.right)
-    };
-    if real_used {
-        testpad::real_pad_used();
-    }
-    let Some((pad, packet)) = testpad::read(user).filter(|_| !real_used) else { return rc };
-    if rc != ERROR_SUCCESS {
-        unsafe { state.write(PadState::default()) };
-    }
+    let real = (rc == ERROR_SUCCESS).then(|| unsafe { state.read() });
+    let real_active = real.as_ref().is_some_and(|s| testpad::active(s.buttons, s.triggers, [s.lx, s.ly], s.right));
+    let Some((pad, packet)) = testpad::poll(user, real_active) else { return rc };
+    let base = real.map_or(0, |s| s.packet);
     unsafe {
-        (*state).packet = (*state).packet.wrapping_add(packet);
-        (*state).buttons |= pad.buttons;
-        if pad.ly != 0 {
-            (*state).ly = pad.ly;
-        }
-        if pad.lx != 0 {
-            (*state).lx = pad.lx;
-        }
-        (*state).triggers[1] = (*state).triggers[1].max(pad.rt);
-    }
+        state.write(PadState {
+            packet: base.wrapping_add(packet),
+            buttons: pad.buttons,
+            triggers: [0, pad.rt],
+            lx: pad.lx,
+            ly: pad.ly,
+            right: [0, 0],
+        })
+    };
     ERROR_SUCCESS
 }
 

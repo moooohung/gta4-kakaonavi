@@ -3,8 +3,9 @@
 //! still with a ready route, and the user has touched no key, mouse or pad for `IDLE_MS`, the test pad opens the
 //! cinematic camera (D-pad down held, Menu pressed) and holds B on its "Enable Auto Drive" prompt. The game then
 //! drives to the destination by its own vehicle AI, on its own thread, while PqpNavi only reads and logs. Any input
-//! of the user's hands control back at once: the pad lets go and disconnects, and takes over again only after the
-//! next idle spell.
+//! of the user's hands control back at once: the proxy cuts the armed pad on the very poll that sees it
+//! (`testpad::poll`), this takeover lets go on its next tick, and the pad is armed again only after the next idle
+//! spell.
 
 use crate::testpad::{B, DPAD_DOWN, Pad, RELEASED, START};
 use pqpnavi_core::guide::{V3, dist2d};
@@ -12,8 +13,6 @@ use std::collections::VecDeque;
 
 /// No input from the user this long before the pad acts.
 pub const IDLE_MS: u32 = 5_000;
-/// Input this recent is the user acting now.
-const INPUT_NOW_MS: u32 = 300;
 /// The car stands still: under `STILL_M` over the last `STILL_MS`.
 const STILL_MS: u32 = 3_000;
 const STILL_M: f32 = 2.0;
@@ -65,15 +64,19 @@ enum Phase {
     Driving,
 }
 
-/// What the pad holds this tick (None: disconnected) and what happened.
+/// What the pad holds this tick (None: disconnected), whether a takeover starts (the pad is armed first), and what
+/// happened.
 #[derive(Debug, Default, PartialEq)]
 pub struct Step {
     pub pad: Option<Pad>,
+    pub arm: bool,
     pub note: Option<String>,
 }
 
 pub struct AutoDrive {
     phase: Phase,
+    /// When the current takeover started: input since then is the user taking control back.
+    took_at: u32,
     /// The car's recent positions.
     recent: VecDeque<(u32, V3)>,
 }
@@ -96,7 +99,7 @@ fn press_note(attempt: u32) -> String {
 
 impl Default for AutoDrive {
     fn default() -> Self {
-        AutoDrive { phase: Phase::Watching { armed: true }, recent: VecDeque::new() }
+        AutoDrive { phase: Phase::Watching { armed: true }, took_at: 0, recent: VecDeque::new() }
     }
 }
 
@@ -116,26 +119,27 @@ impl AutoDrive {
                 _ => Some("the player is not in a car; the pad is off".to_owned()),
             };
             self.phase = Phase::Watching { armed: true };
-            return Step { pad: None, note };
+            return Step { note, ..Step::default() };
         };
         self.recent.push_back((now, s.pos));
         while self.recent.front().is_some_and(|(t, _)| now - t > HISTORY_MS) {
             self.recent.pop_front();
         }
-        let acting = s.idle_ms < INPUT_NOW_MS;
+        let acting = s.idle_ms < now - self.took_at;
         let mut step = Step::default();
         match self.phase {
             Phase::Watching { armed } => {
-                let armed = armed || acting || !s.route;
+                let armed = armed || s.idle_ms < IDLE_MS || !s.route;
                 self.phase = Phase::Watching { armed };
                 if armed && s.route && s.idle_ms >= IDLE_MS {
                     if self.moved_over(now, IDLE_MS).is_some_and(|m| m >= SELF_M) {
-                        self.phase = Phase::Driving;
+                        (self.phase, self.took_at) = (Phase::Driving, now);
                         step.note = Some("the car drives with nobody at the controls: Auto Drive is on".into());
                     } else if self.moved_over(now, STILL_MS).is_some_and(|m| m < STILL_M) {
-                        self.phase = Phase::Press { start: now, attempt: 0 };
+                        (self.phase, self.took_at) = (Phase::Press { start: now, attempt: 0 }, now);
                         step.note = Some(format!("taking over after {} s idle; {}", IDLE_MS / 1000, press_note(0)));
                         step.pad = Some(held(presses(0).0, 0));
+                        step.arm = true;
                     }
                 }
             }
@@ -186,7 +190,10 @@ impl AutoDrive {
 mod tests {
     use super::*;
 
-    const PARKED: Seen = Seen { in_car: true, pos: [0.0; 3], route: true, idle_ms: 60_000 };
+    /// In a parked car with a route, at test time `t`, the user's last input a minute before the test began.
+    fn parked(t: u32) -> Seen {
+        Seen { in_car: true, pos: [0.0; 3], route: true, idle_ms: t + 60_000 }
+    }
 
     /// Ticks every 100 ms over `[from, to)` with what `seen` returns at each time, collecting the steps.
     fn run(a: &mut AutoDrive, from: u32, to: u32, seen: impl Fn(u32) -> Option<Seen>) -> Vec<(u32, Step)> {
@@ -203,13 +210,13 @@ mod tests {
 
     /// Driving at 10 m/s from `from` on.
     fn driving(from: u32) -> impl Fn(u32) -> Option<Seen> {
-        move |t| Some(Seen { pos: [0.0, (t - from) as f32 / 100.0, 0.0], ..PARKED })
+        move |t| Some(Seen { pos: [0.0, (t - from) as f32 / 100.0, 0.0], ..parked(t) })
     }
 
     #[test]
     fn a_parked_car_with_a_route_and_an_idle_user_gets_the_cinematic_presses_then_drives_with_the_pad_off() {
         let mut a = AutoDrive::default();
-        let steps = run(&mut a, 0, 10_000, |_| Some(PARKED));
+        let steps = run(&mut a, 0, 10_000, |t| Some(parked(t)));
         let start = steps.iter().find(|(_, s)| s.pad.is_some()).map(|(t, _)| *t).unwrap();
         assert_eq!(start, 3_000, "once three seconds of standing still are known");
         assert_eq!(buttons_at(&steps, start), Some(DPAD_DOWN));
@@ -224,23 +231,37 @@ mod tests {
     }
 
     #[test]
+    fn the_pad_is_armed_once_per_takeover_and_input_any_time_after_it_counts_even_seen_late() {
+        let mut a = AutoDrive::default();
+        let steps = run(&mut a, 0, 120_000, |t| Some(parked(t)));
+        let arms: Vec<u32> = steps.iter().filter(|(_, s)| s.arm).map(|(t, _)| *t).collect();
+        assert_eq!(arms, [3_000], "the retries keep the first arm");
+        let mut b = AutoDrive::default();
+        run(&mut b, 0, 4_000, |t| Some(parked(t)));
+        // A stalled worker tick 2 s after the takeover sees input made 1.5 s ago.
+        let late = b.tick(5_000, Some(Seen { idle_ms: 1_500, ..parked(5_000) }));
+        assert_eq!(late.note.as_deref(), Some("user input: control handed back, the pad is off"));
+        assert_eq!(late.pad, None);
+    }
+
+    #[test]
     fn nothing_is_pressed_while_the_user_keeps_using_the_controls_or_has_no_route() {
         let mut a = AutoDrive::default();
-        let busy = run(&mut a, 0, 60_000, |t| Some(Seen { idle_ms: t % 4_000, ..PARKED }));
+        let busy = run(&mut a, 0, 60_000, |t| Some(Seen { idle_ms: t % 4_000, ..parked(t) }));
         assert!(busy.iter().all(|(_, s)| s.pad.is_none() && s.note.is_none()));
-        let no_route = run(&mut a, 60_000, 120_000, |_| Some(Seen { route: false, ..PARKED }));
+        let no_route = run(&mut a, 60_000, 120_000, |t| Some(Seen { route: false, ..parked(t) }));
         assert!(no_route.iter().all(|(_, s)| s.pad.is_none() && s.note.is_none()));
-        let on_foot = run(&mut a, 120_000, 180_000, |_| Some(Seen { in_car: false, ..PARKED }));
+        let on_foot = run(&mut a, 120_000, 180_000, |t| Some(Seen { in_car: false, ..parked(t) }));
         assert!(on_foot.iter().all(|(_, s)| s.pad.is_none() && s.note.is_none()));
     }
 
     #[test]
     fn user_input_mid_press_disconnects_the_pad_at_once_and_it_waits_for_a_new_idle_spell() {
         let mut a = AutoDrive::default();
-        run(&mut a, 0, 4_000, |_| Some(PARKED));
+        run(&mut a, 0, 4_000, |t| Some(parked(t)));
         let touched_at = 4_000;
         let idle_since = |t: u32| if t >= touched_at { t - touched_at } else { 60_000 };
-        let steps = run(&mut a, 4_000, 20_000, |t| Some(Seen { idle_ms: idle_since(t), ..PARKED }));
+        let steps = run(&mut a, 4_000, 20_000, |t| Some(Seen { idle_ms: idle_since(t), ..parked(t) }));
         assert_eq!(steps[0].1.pad, None);
         assert_eq!(steps[0].1.note.as_deref(), Some("user input: control handed back, the pad is off"));
         let again = steps.iter().find(|(_, s)| s.pad.is_some()).map(|(t, _)| *t).unwrap();
@@ -250,7 +271,7 @@ mod tests {
     #[test]
     fn input_while_auto_drive_drives_hands_back_and_a_car_driving_itself_after_is_left_alone() {
         let mut a = AutoDrive::default();
-        run(&mut a, 0, 10_000, |_| Some(PARKED));
+        run(&mut a, 0, 10_000, |t| Some(parked(t)));
         run(&mut a, 10_000, 40_000, driving(10_000));
         let touched_at = 40_000;
         let steps =
@@ -264,7 +285,7 @@ mod tests {
     #[test]
     fn when_the_car_never_moves_it_alternates_the_full_presses_and_b_alone_then_waits_for_the_user() {
         let mut a = AutoDrive::default();
-        let steps = run(&mut a, 0, 300_000, |_| Some(PARKED));
+        let steps = run(&mut a, 0, 300_000, |t| Some(parked(t)));
         let n: Vec<String> = notes(&steps).into_iter().map(|(_, n)| n).collect();
         assert_eq!(n.len(), 5);
         assert!(n[0].ends_with("attempt 1: D-pad down + Menu for the cinematic camera, then B held"));
@@ -272,17 +293,17 @@ mod tests {
         assert!(n[2].ends_with("attempt 3: D-pad down + Menu for the cinematic camera, then B held"));
         assert!(n[3].ends_with("attempt 4: B held"));
         assert_eq!(n[4], "Auto Drive did not start in 4 attempts; the pad waits until the user acts again");
-        let user_acts = run(&mut a, 300_000, 320_000, |t| Some(Seen { idle_ms: t - 300_000, ..PARKED }));
+        let user_acts = run(&mut a, 300_000, 320_000, |t| Some(Seen { idle_ms: t - 300_000, ..parked(t) }));
         assert!(user_acts.iter().any(|(_, s)| s.pad.is_some()));
     }
 
     #[test]
     fn arriving_ends_the_drive_and_the_pad_stays_off() {
         let mut a = AutoDrive::default();
-        run(&mut a, 0, 10_000, |_| Some(PARKED));
+        run(&mut a, 0, 10_000, |t| Some(parked(t)));
         run(&mut a, 10_000, 40_000, driving(10_000));
         let arrived = [0.0, 300.0, 0.0];
-        let steps = run(&mut a, 40_000, 120_000, |t| Some(Seen { pos: arrived, route: t < 45_000, ..PARKED }));
+        let steps = run(&mut a, 40_000, 120_000, |t| Some(Seen { pos: arrived, route: t < 45_000, ..parked(t) }));
         assert_eq!(notes(&steps), [(45_000, "the route ended".to_owned())]);
         assert!(steps.iter().all(|(_, s)| s.pad.is_none()));
     }
