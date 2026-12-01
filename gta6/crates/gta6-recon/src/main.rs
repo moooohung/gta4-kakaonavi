@@ -1836,7 +1836,9 @@ fn cmd_course_judge(path: &str) {
     }
     let cue_node = |line: &str| log_field(line, "node").and_then(log_v3);
     let at_turn = |line: &str, pos: [f32; 3]| cue_node(line).is_some_and(|n| dist2(n, pos) < 15.0);
-    println!("\n== game turn-table entries (slot 0; geometry and car: heading change, + left; cues whose node is the entry)");
+    println!(
+        "\n== game turn-table entries (slot 0; geometry and car: heading change, + left; cues whose node is the entry)"
+    );
     for s in &seen {
         let mut said: Vec<String> = Vec::new();
         for (g, line) in cues.iter().filter(|(_, l)| at_turn(l, s.pos)) {
