@@ -212,7 +212,7 @@ pub fn run(module: usize) {
 }
 
 /// Whether the test pad must hold nothing in `phase`. A course (course.rs) owns the player from the moment its hook
-/// is installed, before the first pad phase, until it ends. Only the first screen's A presses go on meanwhile: the
+/// is installed, before the first pad phase, until it hands the player over. Only the first screen's A presses go on meanwhile: the
 /// first screen has no player ped, the course waits for one, and the phase ends the tick the ped appears.
 fn pad_gated(phase: PadPhase, course_active: bool) -> bool {
     course_active && !matches!(phase, PadPhase::FirstScreen { .. })
