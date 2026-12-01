@@ -1,0 +1,914 @@
+mod disasm;
+mod rpf9;
+
+use disasm::PeImage;
+use rpf9::{Archive, Crypto};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+fn game_dir() -> PathBuf {
+    std::env::var_os("GTA6_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"G:\Games\GTA.6.Recomp-InsaneRamZes"))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        eprintln!(
+            "Usage: gta6-recon <rpf-check|rpf-list|rpf-search|gxt-entries|gxt-scan|gxt-en|nodes-scan|world-scan|disasm|xrefs|str-xrefs> ..."
+        );
+        std::process::exit(1);
+    };
+    let dir = game_dir();
+    match cmd {
+        "rpf-check" => cmd_rpf_check(&dir),
+        "rpf-list" => cmd_rpf_list(&dir, args.get(1).expect("archive name")),
+        "rpf-search" => cmd_rpf_search(&dir, args.get(1).expect("keyword"), &args[2..]),
+        "dump-entry" => cmd_dump_entry(&dir, &args[1..]),
+        "psin-info" => cmd_psin_info(&dir, &args[1..]),
+        "gxt-entries" => cmd_gxt_entries(&dir, args.get(1).map_or("data.rpf", String::as_str)),
+        "gxt-scan" => cmd_gxt_scan(&dir, &args[1..]),
+        "gxt-en" => cmd_gxt_en(&dir, args.get(1).map(String::as_str)),
+        "nodes-scan" => cmd_nodes_scan(&dir, args.get(1).map(String::as_str)),
+        "nodes-stats" => cmd_nodes_stats(&dir, args.get(1).map(String::as_str)),
+        "world-scan" => cmd_world_scan(&dir, args.get(1).map(String::as_str)),
+        "disasm" => cmd_disasm(&dir, &args[1..]),
+        "xrefs" => cmd_xrefs(&dir, &args[1..]),
+        "str-xrefs" => cmd_str_xrefs(&dir, &args[1..]),
+        other => {
+            eprintln!("unknown command {other}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_rpf_check(dir: &Path) {
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    println!("Crypto OK: tables at file offset {:#x}, {} keys", crypto.tables_offset, crypto.key_count());
+    for name in [
+        "appdata0.rpf",
+        "common.rpf",
+        "data.rpf",
+        "script.rpf",
+        "packs.rpf",
+        "levels.rpf",
+        "navmeshes.rpf",
+        "audio.rpf",
+    ] {
+        let p = dir.join(name);
+        if !p.exists() {
+            continue;
+        }
+        match rpf9::open_toc_from_file(&p, &crypto) {
+            Ok((hdr, entries, key_idx)) => {
+                println!(
+                    "  {name:16} key={key_idx:2} declared={:5} recovered={:5} payload_start={:#x}",
+                    hdr.entry_count,
+                    entries.len(),
+                    hdr.payload_start
+                );
+            }
+            Err(e) => println!("  {name:16} ERROR: {e}"),
+        }
+    }
+}
+
+fn cmd_rpf_list(dir: &Path, name: &str) {
+    use std::io::{Read, Seek, SeekFrom};
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let path = dir.join(name);
+    let (hdr, entries, key_idx) = rpf9::open_toc_from_file(&path, &crypto).expect("open rpf");
+    let mut f = std::fs::File::open(&path).expect("open file");
+    println!("{name}: key={key_idx} declared={} entries={}", hdr.entry_count, entries.len());
+    for e in &entries {
+        let mut raw_head = vec![0u8; (e.size as usize).min(4096)];
+        let _ = f.seek(SeekFrom::Start(e.offset)).and_then(|_| f.read_exact(&mut raw_head));
+        let head = if raw_head.len() >= 2 && rpf9::zlib_head(&raw_head[..2]) {
+            let mut h = Vec::new();
+            let _ = flate2::read::ZlibDecoder::new(raw_head.as_slice()).take(32).read_to_end(&mut h);
+            h
+        } else {
+            raw_head[..raw_head.len().min(32)].to_vec()
+        };
+        let kind = rpf9::sniff(&head);
+        let h = e.name_hash.map_or("-".into(), |h| format!("{h:08x}"));
+        println!(
+            "  [{:4}] off={:#010x} sz={:8} dec={:?} hash={h} kind={kind} flags={:#x}",
+            e.index, e.offset, e.size, e.decoded_size, e.flags
+        );
+        if kind == "rpf" && e.size <= 32 * 1024 * 1024 {
+            let mut sub_raw = vec![0u8; e.size as usize];
+            if f.seek(SeekFrom::Start(e.offset)).and_then(|_| f.read_exact(&mut sub_raw)).is_ok() {
+                let sub_bytes = if rpf9::zlib_head(&sub_raw[..2]) {
+                    rpf9::inflate_zlib_chain(&sub_raw).unwrap_or(sub_raw)
+                } else {
+                    sub_raw
+                };
+                if let Ok(sub) = Archive::open(&sub_bytes, &crypto) {
+                    println!("    -> nested rpf key={} entries={}", sub.key_index, sub.entries.len());
+                    for se in sub.entries.iter().take(15) {
+                        let sh = se.name_hash.map_or("-".into(), |x| format!("{x:08x}"));
+                        let sk = rpf9::sniff(&sub.head(se, 32));
+                        println!("       [{:4}] sz={:7} hash={sh} kind={sk}", se.index, se.size);
+                    }
+                    if sub.entries.len() > 15 {
+                        println!("       ... ({} more)", sub.entries.len() - 15);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn search_archive(prefix: &str, arch: &Archive, crypto: &Crypto, kw: &str, depth: usize) {
+    let kw_low = kw.to_ascii_lowercase();
+    for e in &arch.entries {
+        let head = arch.head(e, 16);
+        let kind = rpf9::sniff(&head);
+        let label = format!("{prefix}/#{}({:?})", e.index, e.name_hash.map(|h| format!("{h:08x}")));
+        if kind == "rpf" && depth < 3 {
+            if let Ok(sub_bytes) = arch.read_entry(e)
+                && let Ok(sub) = Archive::open(&sub_bytes, crypto)
+            {
+                search_archive(&label, &sub, crypto, kw, depth + 1);
+            }
+            continue;
+        }
+        if matches!(kind, "xml" | "psin" | "rbf" | "0drp" | "bin")
+            && let Ok(raw) = arch.read_entry(e)
+        {
+            // Search readable ASCII runs
+            let strs = ascii_strings(&raw, 4);
+            let mut shown = 0;
+            for s in strs {
+                if s.to_ascii_lowercase().contains(&kw_low) {
+                    if shown == 0 {
+                        println!("MATCH {label} [{kind}, {} bytes]:", raw.len());
+                    }
+                    if shown < 10 {
+                        println!("  {s}");
+                    }
+                    shown += 1;
+                }
+            }
+            if shown > 10 {
+                println!("  ... ({} total matches)", shown);
+            }
+        }
+    }
+}
+
+fn ascii_strings(data: &[u8], min_len: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        if (0x20..0x7F).contains(&data[i]) || data[i] == b'\t' {
+            let mut j = i;
+            while j < data.len() && ((0x20..0x7F).contains(&data[j]) || data[j] == b'\t') {
+                j += 1;
+            }
+            if j - i >= min_len {
+                out.push(String::from_utf8_lossy(&data[i..j]).into_owned());
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn cmd_rpf_search(dir: &Path, kw: &str, archives: &[String]) {
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    for name in archives {
+        let bytes = std::fs::read(dir.join(name)).expect("read rpf");
+        let arch = Archive::open(&bytes, &crypto).expect("open rpf");
+        search_archive(name, &arch, &crypto, kw, 0);
+    }
+}
+
+fn cmd_dump_entry(dir: &Path, args: &[String]) {
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let parts: Vec<&str> = args[0].split('/').collect();
+    let bytes = std::fs::read(dir.join(parts[0])).expect("read rpf");
+    let arch = Archive::open(&bytes, &crypto).expect("open rpf");
+    let idx: usize = parts[1].parse().expect("index");
+    let mut data = arch.read_entry(&arch.entries[idx]).expect("read entry");
+    if let Some(sub_s) = parts.get(2) {
+        let sub_idx: usize = sub_s.parse().expect("sub index");
+        let sub = Archive::open(&data, &crypto).expect("open sub rpf");
+        data = sub.read_entry(&sub.entries[sub_idx]).expect("read sub entry");
+    }
+    println!("Entry {} decoded={} bytes, head={:?}", args[0], data.len(), &data[..data.len().min(32)]);
+    if let Some(rows) = rpf9::parse_gxt_0drpz(&data) {
+        println!("0DRPz GXT table: {} rows", rows.len());
+        for (h, s) in rows.iter().take(120) {
+            println!("  {h:08x}: {s:?}");
+        }
+        return;
+    }
+    for s in ascii_strings(&data, 4).into_iter().take(200) {
+        println!("  {s}");
+    }
+}
+
+fn cmd_psin_info(dir: &Path, args: &[String]) {
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let parts: Vec<&str> = args[0].split('/').collect();
+    let bytes = std::fs::read(dir.join(parts[0])).expect("read rpf");
+    let arch = Archive::open(&bytes, &crypto).expect("open rpf");
+    let idx: usize = parts[1].parse().expect("index");
+    let mut data = arch.read_entry(&arch.entries[idx]).expect("read entry");
+    if let Some(sub_s) = parts.get(2) {
+        let sub_idx: usize = sub_s.parse().expect("sub index");
+        let sub = Archive::open(&data, &crypto).expect("open sub rpf");
+        data = sub.read_entry(&sub.entries[sub_idx]).expect("read sub entry");
+    }
+    let mut off = 0usize;
+    while off + 8 <= data.len() {
+        let tag = String::from_utf8_lossy(&data[off..off + 4]);
+        let len = u32::from_be_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+        if len < 8 || off + len > data.len() {
+            println!("  @{off:#x} BAD tag={tag:?} len={len:#x}");
+            break;
+        }
+        println!("  @{off:#x} {tag} len={len:#x} ({len} bytes)");
+        let body = &data[off + 8..off + len];
+        if &data[off..off + 4] == b"LSNS" {
+            for (i, c) in body.as_chunks::<8>().0.iter().enumerate().take(40) {
+                let v = u64::from_le_bytes(*c);
+                println!("    LSNS[{i:2}] = {v:#018x}");
+            }
+            println!("    LSNS total 8-byte entries: {}", body.len() / 8);
+        } else if &data[off..off + 4] == b"LRSC" {
+            let head_hex: Vec<String> = body.iter().take(64).map(|b| format!("{b:02x}")).collect();
+            println!("    LRSC head: {}", head_hex.join(" "));
+            for s in ascii_strings(body, 4).into_iter().take(40) {
+                println!("    LRSC str: {s:?}");
+            }
+        }
+        off += len;
+    }
+}
+
+fn cmd_gxt_entries(dir: &Path, name: &str) {
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let bytes = std::fs::read(dir.join(name)).expect("read rpf");
+    let arch = Archive::open(&bytes, &crypto).expect("open rpf");
+    fn walk(prefix: &str, arch: &Archive, crypto: &Crypto, depth: usize) {
+        for e in &arch.entries {
+            let head = arch.head(e, 32);
+            let kind = rpf9::sniff(&head);
+            let h = e.name_hash.map_or("-".into(), |x| format!("{x:08x}"));
+            if kind == "rpf" && depth < 3 {
+                if let Ok(sb) = arch.read_entry(e)
+                    && let Ok(sub) = Archive::open(&sb, crypto)
+                {
+                    walk(&format!("{prefix}/#{}({h})", e.index), &sub, crypto, depth + 1);
+                }
+            } else if kind == "0drp"
+                && let Ok(raw) = arch.read_entry(e)
+                && let Some(rows) = rpf9::parse_gxt_0drpz(&raw)
+            {
+                let sample: Vec<&str> =
+                    rows.iter().map(|(_, s)| s.as_str()).filter(|s| !s.is_empty()).take(3).collect();
+                println!("GXT {prefix}/#{} hash={h} rows={}: {:?}", e.index, rows.len(), sample);
+            }
+        }
+    }
+    walk(name, &arch, &crypto, 0);
+}
+
+fn cmd_gxt_scan(dir: &Path, archives: &[String]) {
+    let keywords = [
+        "toll",
+        "camera",
+        "speed",
+        "radar",
+        "red light",
+        "redlight",
+        "gps",
+        "freeway",
+        "expressway",
+        "highway",
+        "interstate",
+        "turnpike",
+        "causeway",
+        "parkway",
+        "bridge",
+        "tunnel",
+        "fog",
+        "sunpass",
+        "nav",
+    ];
+    for name in archives {
+        let p = dir.join(name);
+        println!("=== Scanning {name} for 0DRPz GXT tables ===");
+        let tables = rpf9::scan_gxt_file(&p).expect("scan_gxt_file");
+        let total: usize = tables.iter().map(|(_, rows)| rows.len()).sum();
+        println!("Found {} tables, {} total rows", tables.len(), total);
+        let mut seen = HashSet::new();
+        for (off, rows) in &tables {
+            for (h, s) in rows {
+                let low = s.to_ascii_lowercase();
+                if keywords.iter().any(|k| low.contains(k)) && seen.insert((h, s.clone())) {
+                    println!("  @{off:#x} {h:08x}: {s:?}");
+                }
+            }
+        }
+    }
+}
+
+fn cmd_disasm(dir: &Path, args: &[String]) {
+    let rva = u64::from_str_radix(args[0].trim_start_matches("0x"), 16).expect("hex rva");
+    let len = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(256);
+    let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+    for line in pe.disasm(rva, len) {
+        println!("{line}");
+    }
+}
+
+fn cmd_xrefs(dir: &Path, args: &[String]) {
+    let rva = u64::from_str_radix(args[0].trim_start_matches("0x"), 16).expect("hex rva");
+    let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+    for (at, kind) in pe.find_xrefs(rva) {
+        println!("  {kind:4} at rva {at:#x}");
+    }
+}
+
+fn cmd_str_xrefs(dir: &Path, args: &[String]) {
+    let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+    for (rva, s) in pe.find_rdata_strings(&args[0]) {
+        let xrefs = pe.find_xrefs(rva);
+        println!("STR rva={rva:#x} ({} xrefs): {s:?}", xrefs.len());
+        for (at, kind) in xrefs.iter().take(10) {
+            println!("  {kind:4} at rva {at:#x}");
+        }
+    }
+}
+
+fn cmd_gxt_en(dir: &Path, out_path: Option<&str>) {
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let data = std::fs::read(dir.join("data.rpf")).expect("read data.rpf");
+    let arch = Archive::open(&data, &crypto).expect("open data.rpf");
+    let mut english: Option<(usize, Vec<(u32, String)>)> = None;
+
+    for e in &arch.entries {
+        if e.size < 5_000_000 {
+            continue;
+        }
+        let s = e.offset as usize;
+        let end = (s + e.size as usize).min(data.len());
+        let tables = rpf9::scan_gxt_slice(&data[s..end]);
+        if tables.is_empty() {
+            continue;
+        }
+        let mut all_rows = Vec::new();
+        for (_, rows) in tables {
+            all_rows.extend(rows);
+        }
+        let is_en = all_rows.iter().any(|(_, v)| v == "Personal Vehicles" || v == "GPS Route" || v == "Tollbooth");
+        let sample: Vec<&str> = all_rows.iter().map(|(_, v)| v.as_str()).filter(|v| v.len() > 3).take(5).collect();
+        println!(
+            "data.rpf/#{} hash={:?} size={} gxt_rows={} en={is_en} sample={:?}",
+            e.index,
+            e.name_hash.map(|h| format!("{h:08x}")),
+            e.size,
+            all_rows.len(),
+            sample
+        );
+        if is_en && english.as_ref().is_none_or(|(_, cur)| all_rows.len() > cur.len()) {
+            english = Some((e.index, all_rows));
+        }
+    }
+
+    let Some((idx, rows)) = english else {
+        println!("English language entry not found");
+        return;
+    };
+    println!("Selected English GXT from data.rpf/#{idx}: {} rows", rows.len());
+    if let Some(p) = out_path {
+        use std::io::Write;
+        let mut f = std::fs::File::create(p).expect("create gxt out");
+        for (h, s) in &rows {
+            let escaped = s.replace('\t', "\\t").replace('\r', "\\r").replace('\n', "\\n");
+            let _ = writeln!(f, "{h:08x}\t{escaped}");
+        }
+        println!("Wrote {} rows to {p}", rows.len());
+    }
+
+    let road_kw = [
+        "freeway",
+        "expressway",
+        "highway",
+        "turnpike",
+        "parkway",
+        "causeway",
+        "interstate",
+        "skyway",
+        "bridge",
+        "tunnel",
+        " ex ",
+        "fwy",
+        "hwy",
+        "expy",
+        "tpke",
+        "pkwy",
+        "route ",
+        "state road",
+    ];
+    let misc_kw = ["toll", "sunpass", "camera", "speed", "radar", "red light", "gps", "fog", "personal vehicle"];
+
+    println!("=== English road/highway candidates ===");
+    let mut seen = HashSet::new();
+    for (h, s) in &rows {
+        let low = s.to_ascii_lowercase();
+        if s.len() <= 80 && road_kw.iter().any(|k| low.contains(k)) && seen.insert((*h, s.clone())) {
+            println!("  {h:08x} (joaat={:08x}): {s:?}", rpf9::joaat(s));
+        }
+    }
+    println!("=== English toll/camera/gps/fog/vehicle candidates ===");
+    for (h, s) in &rows {
+        let low = s.to_ascii_lowercase();
+        if misc_kw.iter().any(|k| low.contains(k)) && seen.insert((*h, s.clone())) {
+            println!("  {h:08x}: {s:?}");
+        }
+    }
+}
+
+fn walk_rpf_entries<F>(
+    f: &mut std::fs::File,
+    crypto: &Crypto,
+    base_off: u64,
+    byte_len: u64,
+    prefix: &str,
+    depth: usize,
+    cb: &mut F,
+) where
+    F: FnMut(&str, &rpf9::Entry, &[u8], &mut dyn FnMut() -> Result<Vec<u8>, String>),
+{
+    let Ok((_, entries, _)) = rpf9::open_toc_at(f, base_off, byte_len, crypto) else {
+        return;
+    };
+    for e in &entries {
+        let label = format!("{prefix}/#{}({:?})", e.index, e.name_hash.map(|h| format!("{h:08x}")));
+        let head = rpf9::read_head_from_file(f, e, 32);
+        let is_rpf = head.starts_with(b"9FPR");
+        if is_rpf && depth < 3 {
+            if !rpf9::read_head_from_file(f, e, 4).is_empty() && !is_zlib_entry(f, e) {
+                walk_rpf_entries(f, crypto, e.offset, e.size, &label, depth + 1, cb);
+                continue;
+            }
+            if depth < 2
+                && e.size <= 32 * 1024 * 1024
+                && let Ok(sub_bytes) = rpf9::read_entry_from_file(f, e)
+                && let Ok(sub) = Archive::open(&sub_bytes, crypto)
+            {
+                walk_mem_archive(&label, &sub, crypto, depth + 1, cb);
+                continue;
+            }
+        }
+        let mut reader = || rpf9::read_entry_from_file(f, e);
+        cb(&label, e, &head, &mut reader);
+    }
+}
+
+fn is_zlib_entry(f: &mut std::fs::File, e: &rpf9::Entry) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut b = [0u8; 2];
+    f.seek(SeekFrom::Start(e.offset)).and_then(|_| f.read_exact(&mut b)).is_ok() && rpf9::zlib_head(&b)
+}
+
+fn walk_mem_archive<F>(prefix: &str, arch: &Archive, crypto: &Crypto, depth: usize, cb: &mut F)
+where
+    F: FnMut(&str, &rpf9::Entry, &[u8], &mut dyn FnMut() -> Result<Vec<u8>, String>),
+{
+    for e in &arch.entries {
+        let label = format!("{prefix}/#{}({:?})", e.index, e.name_hash.map(|h| format!("{h:08x}")));
+        let head = arch.head(e, 32);
+        if depth < 3
+            && rpf9::sniff(&head) == "rpf"
+            && let Ok(sub_bytes) = arch.read_entry(e)
+            && let Ok(sub) = Archive::open(&sub_bytes, crypto)
+        {
+            walk_mem_archive(&label, &sub, crypto, depth + 1, cb);
+            continue;
+        }
+        let mut reader = || arch.read_entry(e);
+        cb(&label, e, &head, &mut reader);
+    }
+}
+
+fn cmd_nodes_scan(dir: &Path, dump_dir: Option<&str>) {
+    use std::collections::HashMap;
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let mut targets: HashMap<u32, String> = HashMap::with_capacity(16_000);
+    for id in 0..4800u32 {
+        for cand in [format!("nodes{id}"), format!("nodes{id}.ynd"), format!("nodes{id}.ynv")] {
+            targets.insert(rpf9::joaat(&cand), cand);
+        }
+    }
+    let mut dumped = 0usize;
+    let mut total_matched = 0usize;
+    let mut hdr_counts: HashMap<[u8; 8], usize> = HashMap::new();
+    let mut nav1_samples = 0usize;
+    let mut nav4_samples = 0usize;
+    let mut nav4_dumped = false;
+
+    for arch_name in ["navmeshes.rpf", "levels.rpf", "data.rpf", "packs.rpf", "common.rpf"] {
+        let p = dir.join(arch_name);
+        if !p.exists() {
+            continue;
+        }
+        let mut f = std::fs::File::open(&p).expect("open rpf");
+        let len = f.metadata().expect("meta").len();
+        walk_rpf_entries(&mut f, &crypto, 0, len, arch_name, 0, &mut |label, e, head, reader| {
+            if let Some(h) = e.name_hash
+                && let Some(name) = targets.get(&h)
+            {
+                total_matched += 1;
+                if total_matched <= 15 {
+                    println!("NODE HIT {label}: {name} off={:#x} sz={} dec={:?}", e.offset, e.size, e.decoded_size);
+                }
+                if let Ok(raw) = reader() {
+                    if let Some(d) = dump_dir
+                        && dumped < 3
+                    {
+                        let out = Path::new(d).join(format!("{name}.bin"));
+                        let _ = std::fs::write(&out, &raw);
+                        println!("  dumped {} bytes -> {}", raw.len(), out.display());
+                        dumped += 1;
+                    }
+                    if raw.len() >= 8 {
+                        let k: [u8; 8] = raw[..8].try_into().unwrap();
+                        *hdr_counts.entry(k).or_default() += 1;
+                    }
+                }
+            }
+            if arch_name == "navmeshes.rpf" && rpf9::sniff(head) == "0drp" {
+                let is_1 = label.starts_with("navmeshes.rpf/#1(");
+                let is_4 = label.starts_with("navmeshes.rpf/#4(");
+                if ((is_1 && nav1_samples < 3) || (is_4 && nav4_samples < 3))
+                    && let Ok(raw) = reader()
+                {
+                    if is_1 {
+                        nav1_samples += 1;
+                    } else {
+                        nav4_samples += 1;
+                        if !nav4_dumped && let Some(d) = dump_dir {
+                            let out = Path::new(d).join("navmeshes_4_sample.0drp.bin");
+                            let _ = std::fs::write(&out, &raw);
+                            println!("  dumped navmeshes/#4 sample ({} bytes) -> {}", raw.len(), out.display());
+                            nav4_dumped = true;
+                        }
+                    }
+                    println!("0DRPz {label} sz={} desc={:x?}", raw.len(), rpf9::describe_0drpz(&raw));
+                }
+            }
+        });
+    }
+    println!("Total nodes%d name_hash hits: {total_matched}, unique 8B headers: {hdr_counts:?}");
+}
+
+fn cmd_world_scan(dir: &Path, extra_names: Option<&str>) {
+    use std::collections::HashMap;
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let mut interesting = vec![
+        "tollbooth",
+        "toll_booth",
+        "tollgate",
+        "toll_gate",
+        "toll_barrier",
+        "tollbarrier",
+        "toll_plaza",
+        "tollplaza",
+        "sunpass",
+        "ezpass",
+        "speedcamera",
+        "speed_camera",
+        "speed_cam",
+        "speedcam",
+        "traffic_camera",
+        "traffic_cam",
+        "redlight_camera",
+        "red_light_camera",
+        "cctv",
+        "gantry",
+        "toll_gantry",
+        "prop_toll_gate",
+        "prop_tollbooth",
+        "ds_18_toll_booth_attendant_1",
+        "ma_mar_01_toll_booth_attendant_1",
+        "port_parking_toll_booth_security_1",
+    ]
+    .into_iter()
+    .map(|s| (rpf9::joaat(&s.to_ascii_lowercase()), s.to_string()))
+    .collect::<HashMap<u32, String>>();
+
+    if let Some(path) = extra_names
+        && let Ok(txt) = std::fs::read_to_string(path)
+    {
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                interesting.insert(rpf9::joaat(&trimmed.to_ascii_lowercase()), trimmed.to_string());
+            }
+        }
+    }
+
+    let p = dir.join("levels.rpf");
+    let mut f = std::fs::File::open(&p).expect("open levels.rpf");
+    let len = f.metadata().expect("meta").len();
+
+    let mut files_0drpz = 0usize;
+    let mut mapdata_files = 0usize;
+    let mut entity_count = 0usize;
+    let mut min_x = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
+    let mut hits = Vec::new();
+
+    let mut last_top = String::new();
+    let mut top_seen = 0usize;
+    walk_rpf_entries(&mut f, &crypto, 0, len, "levels.rpf", 0, &mut |label, e, head, reader| {
+        if let Some(top) = label.strip_prefix("levels.rpf/#").and_then(|s| s.split('/').next())
+            && top != last_top
+        {
+            last_top = top.to_string();
+            top_seen += 1;
+            if top_seen.is_multiple_of(250) {
+                eprintln!(
+                    "[world-scan] top={top_seen} files_0drpz={files_0drpz} mapdata={mapdata_files} ents={entity_count}"
+                );
+            }
+        }
+        if e.size < 64 || e.size > 2_000_000 || rpf9::sniff(head) != "0drp" {
+            return;
+        }
+        files_0drpz += 1;
+        let Ok(raw) = reader() else { return };
+        let Some((stride, ents)) = rpf9::parse_0drpz_entities(&raw) else { return };
+        mapdata_files += 1;
+        if mapdata_files <= 3 {
+            println!("CMapData sample {label} stride={stride:#x} ents={}", ents.len());
+        }
+        for (arch, pos) in ents {
+            entity_count += 1;
+            min_x = min_x.min(pos[0]);
+            max_x = max_x.max(pos[0]);
+            min_y = min_y.min(pos[1]);
+            max_y = max_y.max(pos[1]);
+            if let Some(name) = interesting.get(&arch) {
+                hits.push((name.clone(), arch, pos, label.to_string()));
+            }
+        }
+    });
+
+    println!(
+        "levels.rpf: 0DRPz_files={files_0drpz} mapdata_files={mapdata_files} entities={entity_count} bbox=[x:{min_x:.1}..{max_x:.1}, y:{min_y:.1}..{max_y:.1}]"
+    );
+    println!("Interesting archetype hits: {}", hits.len());
+    for (name, arch, pos, label) in hits.iter().take(100) {
+        println!("  {name} ({arch:08x}) at ({:.1}, {:.1}, {:.1}) in {label}", pos[0], pos[1], pos[2]);
+    }
+}
+
+fn le_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
+}
+
+fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+fn le_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+fn le_f32(b: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+fn cmd_nodes_stats(dir: &Path, gxt_tsv: Option<&str>) {
+    use std::collections::{BTreeMap, HashMap};
+
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let mut gxt: HashMap<u32, String> = HashMap::new();
+    if let Some(tsv_path) = gxt_tsv
+        && let Ok(txt) = std::fs::read_to_string(tsv_path)
+    {
+        for line in txt.lines() {
+            let mut it = line.splitn(3, '\t');
+            if let (Some(hx), Some(s)) = (it.next(), it.last())
+                && let Ok(h) = u32::from_str_radix(hx.trim_start_matches("0x"), 16)
+            {
+                gxt.entry(h).or_insert_with(|| s.to_string());
+            }
+        }
+    }
+
+    let mut targets: HashMap<u32, u32> = HashMap::with_capacity(4800);
+    for id in 0..4800u32 {
+        targets.insert(rpf9::joaat(&format!("nodes{id}")), id);
+    }
+
+    let p = dir.join("levels.rpf");
+    let mut f = std::fs::File::open(&p).expect("open levels.rpf");
+    let len = f.metadata().expect("meta").len();
+    let (_, top, _) = rpf9::open_toc_at(&mut f, 0, len, &crypto).expect("levels top toc");
+    let nodes_rpf = top.into_iter().find(|e| e.index == 1456).expect("levels/#1456");
+    let (_, sub_entries, _) = rpf9::open_toc_at(&mut f, nodes_rpf.offset, nodes_rpf.size, &crypto).expect("#1456 toc");
+
+    let mut region_count = 0usize;
+    let mut total_nodes = 0u64;
+    let mut total_links = 0u64;
+    let mut min_pos = [f32::MAX; 3];
+    let mut max_pos = [f32::MIN; 3];
+    let mut regions: BTreeMap<u32, (usize, usize, f32, f32)> = BTreeMap::new();
+    let mut node_0c_bits = [0u64; 32];
+    let mut node_30_bits = [0u64; 32];
+    let mut node_2a: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut node_2b: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut node_2d: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut node_2e: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut node_2f: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut link_14_bits = [0u64; 32];
+    let mut link_1a: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut link_1b: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut link_18: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut link_19: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut link_1e: BTreeMap<u16, u64> = BTreeMap::new();
+    let mut nonzero_20 = 0u64;
+    let mut gxt_hits_20: Vec<(u32, u32, String)> = Vec::new();
+    let mut gxt_hits_any: Vec<(u32, usize, u32, String)> = Vec::new();
+    let mut sample_20_vals: Vec<(u32, usize, u32)> = Vec::new();
+
+    for e in &sub_entries {
+        let Some(&reg_id) = e.name_hash.as_ref().and_then(|h| targets.get(h)) else {
+            continue;
+        };
+        let Ok(raw) = rpf9::read_entry_from_file(&mut f, e) else {
+            continue;
+        };
+        if raw.len() < 0x50 {
+            continue;
+        }
+        let desc_ptr = le_u64(&raw, 0x38);
+        let tbl_ptr = le_u64(&raw, 0x08);
+        let Some(desc_off) = desc_ptr.checked_sub(0x5000_0000).map(|v| v as usize) else {
+            continue;
+        };
+        let tbl_off = tbl_ptr.checked_sub(0x5000_0000).map_or(raw.len(), |v| v as usize);
+
+        let mut nodes_span = None;
+        let mut links_span = None;
+        let mut off = desc_off;
+        while off + 16 <= tbl_off.min(raw.len()) {
+            let h = le_u32(&raw, off);
+            let sz = le_u32(&raw, off + 4) as usize;
+            let ptr = le_u64(&raw, off + 8);
+            if let Some(p_off) = ptr.checked_sub(0x5000_0000).map(|v| v as usize)
+                && p_off + sz <= raw.len()
+            {
+                if h == 0xa2a1_07f9 {
+                    nodes_span = Some((p_off, sz));
+                } else if h == 0x7177_e247 {
+                    links_span = Some((p_off, sz));
+                }
+            }
+            off += 16;
+        }
+
+        let Some((n_off, n_sz)) = nodes_span else { continue };
+        let n_cnt = n_sz / 0x34;
+        let l_cnt = links_span.map_or(0, |(_, l_sz)| l_sz / 0x20);
+        region_count += 1;
+        total_nodes += n_cnt as u64;
+        total_links += l_cnt as u64;
+
+        let mut first_xy = (0.0f32, 0.0f32);
+        for i in 0..n_cnt {
+            let no = n_off + i * 0x34;
+            let x = le_f32(&raw, no);
+            let y = le_f32(&raw, no + 4);
+            let z = le_f32(&raw, no + 8);
+            if x.is_finite() && y.is_finite() && z.is_finite() && x.abs() < 100_000.0 && y.abs() < 100_000.0 {
+                if i == 0 {
+                    first_xy = (x, y);
+                }
+                min_pos[0] = min_pos[0].min(x);
+                min_pos[1] = min_pos[1].min(y);
+                min_pos[2] = min_pos[2].min(z);
+                max_pos[0] = max_pos[0].max(x);
+                max_pos[1] = max_pos[1].max(y);
+                max_pos[2] = max_pos[2].max(z);
+            }
+            let f0c = le_u32(&raw, no + 0x0c);
+            let f30 = le_u32(&raw, no + 0x30);
+            for b in 0..32 {
+                if (f0c >> b) & 1 != 0 {
+                    node_0c_bits[b] += 1;
+                }
+                if (f30 >> b) & 1 != 0 {
+                    node_30_bits[b] += 1;
+                }
+            }
+            *node_2a.entry(raw[no + 0x2a]).or_default() += 1;
+            *node_2b.entry(raw[no + 0x2b]).or_default() += 1;
+            *node_2d.entry(raw[no + 0x2d]).or_default() += 1;
+            *node_2e.entry(raw[no + 0x2e]).or_default() += 1;
+            *node_2f.entry(raw[no + 0x2f]).or_default() += 1;
+
+            let v20 = le_u32(&raw, no + 0x20);
+            if v20 != 0 {
+                nonzero_20 += 1;
+                if sample_20_vals.len() < 15 {
+                    sample_20_vals.push((reg_id, i, v20));
+                }
+                if let Some(s) = gxt.get(&v20)
+                    && gxt_hits_20.len() < 30
+                {
+                    gxt_hits_20.push((reg_id, v20, s.clone()));
+                }
+            }
+        }
+        regions.insert(reg_id, (n_cnt, l_cnt, first_xy.0, first_xy.1));
+
+        if let Some((l_off, _)) = links_span {
+            for i in 0..l_cnt {
+                let lo = l_off + i * 0x20;
+                let f14 = le_u32(&raw, lo + 0x14);
+                for (b, slot) in link_14_bits.iter_mut().enumerate() {
+                    if (f14 >> b) & 1 != 0 {
+                        *slot += 1;
+                    }
+                }
+                *link_18.entry(raw[lo + 0x18]).or_default() += 1;
+                *link_19.entry(raw[lo + 0x19]).or_default() += 1;
+                *link_1a.entry(raw[lo + 0x1a]).or_default() += 1;
+                *link_1b.entry(raw[lo + 0x1b]).or_default() += 1;
+                *link_1e.entry(le_u16(&raw, lo + 0x1e)).or_default() += 1;
+            }
+        }
+
+        if !gxt.is_empty() && gxt_hits_any.len() < 40 {
+            for o in (0x60..raw.len().saturating_sub(4)).step_by(4) {
+                let val = le_u32(&raw, o);
+                if val > 0x10_0000
+                    && let Some(s) = gxt.get(&val)
+                {
+                    gxt_hits_any.push((reg_id, o, val, s.clone()));
+                    if gxt_hits_any.len() >= 40 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    println!("regions={region_count} total_nodes={total_nodes} total_links={total_links}");
+    println!(
+        "bbox x=[{:.2} .. {:.2}] ({:.2} km), y=[{:.2} .. {:.2}] ({:.2} km), z=[{:.2} .. {:.2}]",
+        min_pos[0],
+        max_pos[0],
+        (max_pos[0] - min_pos[0]) / 1000.0,
+        min_pos[1],
+        max_pos[1],
+        (max_pos[1] - min_pos[1]) / 1000.0,
+        min_pos[2],
+        max_pos[2]
+    );
+    if let (Some((&rmin, _)), Some((&rmax, _))) = (regions.iter().next(), regions.iter().next_back()) {
+        println!("region id range: {rmin}..={rmax}");
+    }
+    println!("sample region origins (id -> (r/60, r%60) | nodes, links, x, y):");
+    for (&id, &(nc, lc, x, y)) in regions.iter().step_by((regions.len() / 16).max(1)) {
+        println!("  nodes{id:4} ({:2},{:2}) n={nc:4} l={lc:4} xy=({x:.1}, {y:.1})", id / 60, id % 60);
+    }
+    println!(
+        "node +0x0C active bits: {:?}",
+        node_0c_bits.iter().enumerate().filter(|&(_, &c)| c > 0).collect::<Vec<_>>()
+    );
+    println!(
+        "node +0x30 active bits: {:?}",
+        node_30_bits.iter().enumerate().filter(|&(_, &c)| c > 0).collect::<Vec<_>>()
+    );
+    println!("node +0x2A vals: {node_2a:?}");
+    println!("node +0x2B vals: {node_2b:?}");
+    println!("node +0x2D vals: {node_2d:?}");
+    println!("node +0x2E vals: {node_2e:?}");
+    println!("node +0x2F vals: {node_2f:?}");
+    println!("node +0x20 nonzero={nonzero_20}, samples={sample_20_vals:x?}, gxt_hits={gxt_hits_20:?}");
+    println!(
+        "link +0x14 active bits: {:?}",
+        link_14_bits.iter().enumerate().filter(|&(_, &c)| c > 0).collect::<Vec<_>>()
+    );
+    println!("link +0x18 vals: {link_18:?}");
+    println!("link +0x19 vals: {link_19:?}");
+    println!("link +0x1A vals: {link_1a:?}");
+    println!("link +0x1B vals: {link_1b:?}");
+    println!("link +0x1E vals (first 20): {:?}", link_1e.iter().take(20).collect::<Vec<_>>());
+    println!("any aligned GXT hits across #1456: {gxt_hits_any:?}");
+}
