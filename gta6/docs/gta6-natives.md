@@ -131,22 +131,22 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
 
 핸들러를 스크립트와 같은 자리에서 부르려고 `GET_PLAYER_PED` 핸들러 입구에 훅을 건다. 스크립트가 로컬 플레이어를 얻을 때마다 이 핸들러가 불린다 `[추정]`.
 
-1. `install`: 세 명령의 id 를 코드에서 읽어 맞는지 보고, 훅 자리의 첫 14바이트가 `56 57 53 48 83 EC 30 83 79 10 00 48 89 CE`(`push rsi; push rdi; push rbx; sub rsp,30h; cmp dword [rcx+10h],0; mov rsi,rcx`)인지 확인한다. 하나라도 다르면 아무것도 쓰지 않고 오류를 낸다.
-2. 그 14바이트를 `jmp qword [rip+0]; dq stub` 으로 바꾼다(`mem::write`, `WriteProcessMemory`). 14바이트 모두 RIP 상대 피연산자가 없는 온전한 명령이다.
-3. `stub`(naked 함수)은 `rcx` 를 보존한 채 `drain` 을 부르고, 원래 14바이트 명령을 그대로 실행한 뒤 `+14` 로 돌아간다. 뒤따르는 `js` 는 복제한 `cmp` 의 플래그를 본다.
-4. `drain` 은 대기 중인 작업을 그 스레드에서 차례로 실행한다. 작업이 다시 `GET_PLAYER_PED` 를 부르면 `DRAINING` 때문에 그냥 지나간다.
-5. 작업자 스레드는 `run(job, timeout)` 으로 작업을 넣고 결과를 기다린다. 제한 시간 안에 훅이 한 번도 불리지 않으면 `HOOK_HITS` 를 담은 오류를 돌려준다.
+1. `install`: 모든 명령의 id 를 코드에서 읽어 맞는지 보고, 훅 자리의 첫 14바이트가 `56 57 53 48 83 EC 30 83 79 10 00 48 89 CE`(`push rsi; push rdi; push rbx; sub rsp,30h; cmp dword [rcx+10h],0; mov rsi,rcx`)인지 확인한다. 하나라도 다르면 아무것도 쓰지 않고 오류를 낸다.
+2. 이 DLL 을 고정한다(`GetModuleHandleExW` `PIN`). 게임 코드가 이 DLL 로 뛰므로, 훅을 쓴 뒤에는 게임이 끝날 때까지 내려가면 안 된다. 고정에 실패하면 훅을 쓰지 않는다.
+3. 그 14바이트를 `jmp qword [rip+0]; dq stub` 으로 바꾼다(`patch_code`). 14바이트 모두 RIP 상대 피연산자가 없는 온전한 명령이다. `patch_code` 는 프로세스의 다른 스레드를 모두 멈추고, 어느 스레드의 RIP 도 바꿀 바이트 안(첫 바이트 다음부터)에 있지 않을 때만 쓴다. 쓴 뒤 명령 캐시를 비우고 스레드를 다시 돌린다. 안에 걸린 스레드가 있으면 다시 돌리고 1 ms 뒤 다시 본다(최대 50번). 멈춘 동안에는 메모리를 할당하지 않는다(멈춘 스레드가 힙 잠금을 쥐고 있을 수 있다).
+4. `stub`(naked 함수)은 `rcx` 를 보존한 채 `drain` 을 부르고, 원래 14바이트 명령을 그대로 실행한 뒤 `+14` 로 돌아간다. 뒤따르는 `js` 는 복제한 `cmp` 의 플래그를 본다.
+5. `drain` 은 대기 중인 작업을 그 스레드에서 차례로 실행한다. 작업이 다시 `GET_PLAYER_PED` 를 부르면 `DRAINING` 때문에 그냥 지나간다.
+6. 작업자 스레드는 `run(job, timeout)` 으로 작업을 넣고 결과를 기다린다. 작업마다 상태(대기·시작·취소)를 원자적으로 하나만 고른다. 제한 시간 안에 시작되지 않은 작업은 취소되어 나중에 훅이 불려도 실행되지 않고, `run` 은 `HOOK_HITS` 를 담은 오류를 돌려준다. 제한 시간 직전에 시작된 작업은 끝날 때까지 기다려 그 결과를 돌려준다. 그래서 `run` 의 오류는 작업이 실행되지 않았다는 뜻이다.
 
 한계:
 
-- 14바이트 덮어쓰기는 원자적이지 않다. 다른 스레드가 그 순간 이 핸들러에 들어오면 깨질 수 있다. 시험 전용이고, 이미지를 찾자마자(스크립트가 돌기 전) 설치하면 위험이 줄어든다.
-- 제한 시간이 지나도 작업은 대기열에 남아 나중에 실행될 수 있다.
+- 스레드 목록을 만든 뒤 새로 생긴 스레드는 멈추지 않는다.
 - `SET_ENTITY_COORDS` 의 불·`f32` 인자 뜻은 실행으로 확인해야 한다.
 
 ## 5. 연결과 시험 (Lead 몫)
 
 - `lib.rs` 에 `mod natives;` 를 넣는다.
-- 시험 실행 경로에서 플레이어가 나타난 뒤 `natives::teleport_and_set_waypoint(&image, at, heading, waypoint, timeout)` 을 부르고, 결과와 `natives::HOOK_HITS` 를 로그에 남긴다. `at`, `heading`, `waypoint` 는 `PqpNavi.test.ini` 에서 읽는다.
+- 시험 실행 경로에서 플레이어가 나타난 뒤 `natives::call_teleport_and_set_waypoint(&image, at, heading, waypoint, timeout)` 을 부르고, 결과와 `natives::HOOK_HITS` 를 로그에 남긴다. `at`, `heading`, `waypoint` 는 `PqpNavi.test.ini` 에서 읽는다. `Ok` 는 두 핸들러를 불렀다는 뜻일 뿐이다. 효과는 아래 3·4 로 따로 판정한다. `SET_WAYPOINT` 는 네트워크 세션이 없을 때만(`0x5542460`) 3장에서 추적한 길을 탄다. `heading` 은 뜻을 모르는 `f32` 칸에 들어간다.
 - `tools/PqpNavi-test.bat` 실행의 `PqpNavi.log` 판정 기준:
   1. `install` 이 `Ok` 이다(빌드 일치).
   2. 시험 중 `HOOK_HITS` 가 0 보다 크다. 0 이면 훅 자리를 다른 자주 불리는 핸들러로 옮긴다.

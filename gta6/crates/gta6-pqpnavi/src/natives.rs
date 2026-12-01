@@ -3,9 +3,23 @@
 //! and V natives are called. Handler RVAs, ids and argument layouts: docs/gta6-natives.md.
 
 use crate::mem::{self, Image};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_CONTROL_AMD64, FlushInstructionCache, GetThreadContext,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
+    THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, WaitForSingleObject,
+};
 
 /// A script command handler. `id` is the 64-bit constant the handler stores through its argument pointer when
 /// called with a negative argument count; `verify` finds it at `id_at` so a different build is refused, not
@@ -152,8 +166,101 @@ fn verify(image: &Image, c: Command) -> Result<(), String> {
     }
 }
 
-/// Checks every command and the hook site against this build, then routes `HOOK` through `stub`. Once per
-/// process; later calls return the first result.
+/// The ids of this process's threads other than the calling one.
+fn other_thread_ids() -> Result<Vec<u32>, String> {
+    let (process, own) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err("could not list the process's threads".to_owned());
+    }
+    let mut entry: THREADENTRY32 = unsafe { core::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    let mut ids = Vec::new();
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == process && entry.th32ThreadID != own {
+            ids.push(entry.th32ThreadID);
+        }
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    Ok(ids)
+}
+
+/// `GetThreadContext` needs a 16-byte aligned `CONTEXT`.
+#[repr(C, align(16))]
+struct AlignedContext(CONTEXT);
+
+/// Whether the suspended `thread` is stopped outside the instruction bytes after `site`'s first one; a thread at
+/// `site` itself has run none of them and takes the new jump.
+fn stopped_outside(thread: HANDLE, site: usize, len: usize) -> bool {
+    let mut ctx: AlignedContext = unsafe { core::mem::zeroed() };
+    ctx.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+    let read = unsafe { GetThreadContext(thread, &mut ctx.0) } != 0;
+    let rip = ctx.0.Rip as usize;
+    read && !(site < rip && rip < site + len)
+}
+
+/// A thread found inside the patched bytes leaves them within a few instructions once resumed.
+const PATCH_TRIES: u32 = 50;
+
+/// Writes `bytes` over live code at `site` while every other thread of the process is suspended and none is
+/// stopped inside the range, then flushes the instruction cache. Nothing allocates while threads are suspended,
+/// since a suspended thread may hold the heap lock. Threads started after the listing are not seen.
+fn patch_code<const N: usize>(site: usize, bytes: [u8; N]) -> Result<(), String> {
+    let threads: Vec<HANDLE> = other_thread_ids()?
+        .into_iter()
+        .map(|id| unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SYNCHRONIZE, 0, id) })
+        .filter(|h| !h.is_null())
+        .collect();
+    let mut suspended = vec![false; threads.len()];
+    let mut written = None;
+    for _ in 0..PATCH_TRIES {
+        for (&thread, s) in threads.iter().zip(&mut suspended) {
+            *s = unsafe { SuspendThread(thread) } != u32::MAX;
+        }
+        let clear = threads.iter().zip(&suspended).all(|(&thread, &s)| {
+            let exited = || unsafe { WaitForSingleObject(thread, 0) } == WAIT_OBJECT_0;
+            if s { stopped_outside(thread, site, N) } else { exited() }
+        });
+        if clear {
+            written = Some(
+                mem::write(site, bytes)
+                    && unsafe { FlushInstructionCache(GetCurrentProcess(), site as *const _, N) } != 0,
+            );
+        }
+        for (&thread, &s) in threads.iter().zip(&suspended) {
+            if s {
+                unsafe { ResumeThread(thread) };
+            }
+        }
+        if written.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for thread in threads {
+        unsafe { CloseHandle(thread) };
+    }
+    match written {
+        Some(true) => Ok(()),
+        Some(false) => Err(format!("could not write {N} bytes at {site:#X}")),
+        None => Err(format!("a thread stayed inside {site:#X}..+{N} or could not be checked, {PATCH_TRIES} tries")),
+    }
+}
+
+/// Keeps this DLL loaded until the process ends: patched game code jumps into it.
+fn pin_this_module() -> Result<(), String> {
+    let mut module: HMODULE = core::ptr::null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN;
+    if unsafe { GetModuleHandleExW(flags, (stub as *const ()).cast(), &mut module) } == 0 {
+        return Err("could not pin this DLL".to_owned());
+    }
+    Ok(())
+}
+
+/// Checks every command and the hook site against this build, pins this DLL, then routes `HOOK` through `stub`.
+/// Once per process; later calls return the first result.
 pub fn install(image: &Image) -> Result<(), String> {
     INSTALLED
         .get_or_init(|| {
@@ -165,39 +272,50 @@ pub fn install(image: &Image) -> Result<(), String> {
             if !mem::read_bytes(site, &mut prologue) || prologue != HOOK_PROLOGUE {
                 return Err(format!("{} prologue is {prologue:02X?}, not the expected one", HOOK.name));
             }
+            pin_this_module()?;
             BASE.store(image.base, Ordering::Relaxed);
             RESUME.store(site + HOOK_PROLOGUE.len(), Ordering::Release);
             let mut patch = [0u8; 14];
             patch[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
             patch[6..].copy_from_slice(&(stub as *const () as usize).to_le_bytes());
-            if !mem::write(site, patch) {
-                return Err(format!("could not write the {} hook", HOOK.name));
-            }
-            Ok(())
+            patch_code(site, patch).map_err(|e| format!("{} hook: {e}", HOOK.name))
         })
         .clone()
 }
 
-/// Runs `job` inside the next script call of `HOOK` and returns its result, or an error after `timeout`.
+const QUEUED: u8 = 0;
+const STARTED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+/// Runs `job` inside the next script call of `HOOK` and returns its result. If no script call starts it within
+/// `timeout`, it is cancelled and never runs; one that started before then is waited for.
 pub fn run<T: Send + 'static>(
     job: impl FnOnce(&OnScriptThread) -> T + Send + 'static,
     timeout: Duration,
 ) -> Result<T, String> {
     let (tx, rx) = mpsc::channel();
+    let state = Arc::new(AtomicU8::new(QUEUED));
+    let claim = Arc::clone(&state);
     {
         let mut queue = JOBS.lock().unwrap_or_else(|e| e.into_inner());
         queue.push(Box::new(move |t| {
-            let _ = tx.send(job(t));
+            if claim.compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                let _ = tx.send(job(t));
+            }
         }));
         PENDING.store(true, Ordering::Release);
     }
-    rx.recv_timeout(timeout).map_err(|_| {
-        format!(
-            "no script called {} within {timeout:?} ({} hook entries so far)",
-            HOOK.name,
-            HOOK_HITS.load(Ordering::Relaxed)
-        )
-    })
+    match rx.recv_timeout(timeout) {
+        Ok(result) => Ok(result),
+        Err(_) if state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+            Err(format!(
+                "no script called {} within {timeout:?} ({} hook entries so far); the job was cancelled",
+                HOOK.name,
+                HOOK_HITS.load(Ordering::Relaxed)
+            ))
+        }
+        Err(_) => rx.recv().map_err(|_| "the job started but sent no result".to_owned()),
+    }
 }
 
 fn f32_slot(v: f32) -> u64 {
@@ -275,9 +393,12 @@ impl OnScriptThread {
     }
 }
 
-/// The test-run demo: puts the local player at `at` facing `heading` and sets the map waypoint at `waypoint`.
-/// Returns the player reference used, for the log.
-pub fn teleport_and_set_waypoint(
+/// The test-run demo: calls `SET_ENTITY_COORDS` on the local player with `at` and `heading`, then
+/// `SET_WAYPOINT` with `waypoint`, and returns the player reference used, for the log. `Ok` means only that both
+/// handlers were called and returned. The caller checks the effects: the player's position near `at`, and the
+/// GPS slot 0 route to `waypoint`. `SET_WAYPOINT` takes the path traced in docs/gta6-natives.md only outside a
+/// network session (0x5542460); `heading` goes in a `f32` slot whose meaning is unknown.
+pub fn call_teleport_and_set_waypoint(
     image: &Image,
     at: [f32; 3],
     heading: f32,
@@ -297,4 +418,19 @@ pub fn teleport_and_set_waypoint(
         },
         timeout,
     )?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_that_timed_out_never_runs_later() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let result = run(move |_| flag.store(true, Ordering::SeqCst), Duration::from_millis(20));
+        assert!(result.is_err());
+        drain();
+        assert!(!ran.load(Ordering::SeqCst), "the cancelled job ran when a script call came after its timeout");
+    }
 }
