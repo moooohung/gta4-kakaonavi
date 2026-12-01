@@ -9,7 +9,7 @@ use crate::navi::{Brain, Car, Frame, cue_text, frame_line, route_line};
 use crate::offsets::gps::SLOT_COUNT;
 use crate::testpad;
 use crate::world::{self, Player};
-use crate::{input, probe, profile};
+use crate::{input, probe, profile, roads};
 use pqpnavi_core::guide::{Phrasebook, RoadPoint, V3, dist2d};
 use pqpnavi_core::log;
 use pqpnavi_core::settings::Settings;
@@ -339,10 +339,12 @@ impl Motion {
     }
 }
 
-/// Road data for one slot's route, kept while its nodes stay the same; nodes in regions not streamed in yet
-/// are read again every `ROADS_REFRESH_MS`.
+/// Road data for one slot's route, kept while its points stay the same; points in regions not streamed in yet
+/// are matched again every `ROADS_REFRESH_MS`.
 #[derive(Default)]
 struct SlotRoads {
+    points: Vec<V3>,
+    /// The node each point matched, 0 for none.
     nodes: Vec<u32>,
     roads: Vec<RoadPoint>,
     complete: bool,
@@ -350,13 +352,15 @@ struct SlotRoads {
 }
 
 impl SlotRoads {
-    fn update(&mut self, img: &Image, nodes: &[u32], now: u32) -> bool {
+    fn update(&mut self, img: &Image, points: &[V3], now: u32) -> bool {
         let stale = !self.complete && now.wrapping_sub(self.read_at) >= ROADS_REFRESH_MS;
-        if self.nodes == nodes && !stale {
+        if self.points == points && !stale {
             return false;
         }
-        (self.roads, self.complete) = world::road_points(img, nodes);
-        (self.nodes, self.read_at) = (nodes.to_vec(), now);
+        let (nodes, complete) = roads::match_route(img, points);
+        self.nodes = nodes.iter().map(|n| n.as_ref().map_or(0, |n| n.addr)).collect();
+        self.roads = roads::road_points(&nodes);
+        (self.points, self.complete, self.read_at) = (points.to_vec(), complete, now);
         true
     }
 }
@@ -471,9 +475,9 @@ impl Navi {
         }
         for (i, s) in slots.iter_mut().enumerate() {
             let reversed = s.orient();
-            let changed = self.roads[i].update(img, &s.nodes, now);
+            let changed = self.roads[i].update(img, &s.points, now);
             if self.trace {
-                let line = route_line(i, s, &self.roads[i].roads, reversed);
+                let line = route_line(i, s, &self.roads[i].nodes, &self.roads[i].roads, reversed);
                 if changed || line != self.logged[i] {
                     log!("{line}");
                     self.logged[i] = line;
@@ -491,7 +495,7 @@ impl Navi {
             speed,
             route,
             foggy: world::weather(img).is_some_and(|w| w.foggy()),
-            highway: false,
+            highway: roads::on_freeway(img, pos),
             key: focused && key_down(self.settings.switch_key),
         };
         if self.trace {

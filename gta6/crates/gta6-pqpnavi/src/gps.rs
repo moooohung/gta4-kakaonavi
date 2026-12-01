@@ -17,8 +17,6 @@ pub struct Slot {
     pub dest: V3,
     pub remaining_m: f32,
     pub points: Vec<V3>,
-    /// The `CNodeAddress` of each point.
-    pub nodes: Vec<u32>,
     /// The game's turn table, its indices into `points`; None when it could not be read.
     pub turns: Option<Vec<GameTurn>>,
 }
@@ -26,21 +24,26 @@ pub struct Slot {
 /// One entry of a slot's turn table, as the game stores it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GameTurn {
+    /// The last route point before the maneuver's junction, which is the next point (evidence 7.8).
     pub index: u32,
     /// 0 marks the entry invalid.
     pub flag: u32,
-    /// 0: no instruction (straight on), 7: the destination; 2 to 6: turns whose differences are not settled.
+    /// 0: no instruction (straight on); 2, 4, 5: turns not told apart yet; 3: keeping to one side at a fork or
+    /// exit (13° at most); 6: a U-turn; 7: the destination (evidence 7.7).
     pub maneuver: u32,
     /// 1: right, 2: left (evidence 7.6).
     pub side: u32,
 }
 
 impl GameTurn {
-    /// The turn as the guide takes it, at `index` counted from route point `from`; None for an entry that is
-    /// invalid, no turn, or before `from`. Every turn code is a plain turn until runs tell them apart.
+    /// The maneuver as the guide takes it, at its junction's point counted from route point `from`; None for an
+    /// entry that is invalid, no maneuver, or before `from`.
     fn given(self, from: usize) -> Option<GivenTurn> {
         let kind = match self.maneuver {
-            2..=6 if self.flag != 0 => TurnKind::Turn,
+            _ if self.flag == 0 => return None,
+            2 | 4 | 5 => TurnKind::Turn,
+            3 => TurnKind::Keep,
+            6 => TurnKind::UTurn,
             _ => return None,
         };
         let side = match self.side {
@@ -48,7 +51,7 @@ impl GameTurn {
             2 => Side::Left,
             _ => return None,
         };
-        Some(GivenTurn { index: (self.index as usize).checked_sub(from)?, kind, side })
+        Some(GivenTurn { index: (self.index as usize + 1).checked_sub(from)?, kind, side })
     }
 }
 
@@ -69,7 +72,6 @@ impl Slot {
         if reversed {
             let last = self.points.len() - 1;
             self.points.reverse();
-            self.nodes.reverse();
             for t in self.turns.iter_mut().flatten() {
                 t.index = (last as u32).wrapping_sub(t.index);
             }
@@ -166,11 +168,7 @@ fn read_slot_at(s: usize) -> Option<Slot> {
 fn read_once(s: usize, shape: &Shape) -> Option<Slot> {
     let count = shape.count;
     let mut raw = vec![[0f32; 4]; count];
-    let mut nodes = vec![0u64; count];
-    let read_points = count == 0
-        || (mem::read_bytes(s + o::POINTS, bytes_of_mut(&mut raw))
-            && mem::read_bytes(s + o::NODES, bytes_of_mut(&mut nodes)));
-    if !read_points {
+    if count > 0 && !mem::read_bytes(s + o::POINTS, bytes_of_mut(&mut raw)) {
         return None;
     }
     let (turn_count, table) = (shape.table.0 as usize, shape.table.1);
@@ -192,7 +190,6 @@ fn read_once(s: usize, shape: &Shape) -> Option<Slot> {
         dest: mem::v3(s + o::DEST).unwrap_or_default(),
         remaining_m: mem::read(s + o::REMAINING_M).unwrap_or(0.0),
         points: raw.iter().map(|p| [p[0], p[1], p[2]]).collect(),
-        nodes: nodes.iter().map(|&n| n as u32).collect(),
         turns,
     })
 }
@@ -245,10 +242,8 @@ mod tests {
         backward.reverse();
         let roads: Vec<RoadPoint> = (0..4).map(|i| RoadPoint { lanes: i, ..RoadPoint::default() }).collect();
         for (points, reversed) in [(forward, false), (backward, true)] {
-            let mut s =
-                Slot { nodes: points.iter().map(|p| p[1] as u32).collect(), ..slot(&points, [0.0, 310.0, 0.0]) };
+            let mut s = slot(&points, [0.0, 310.0, 0.0]);
             assert_eq!(s.orient(), reversed);
-            assert_eq!(s.nodes, [0, 100, 200, 300]);
             let RouteState::Ready(r) = route_state(Some(&s), &roads, [1.0, 150.0, 0.0]) else { panic!("not ready") };
             assert_eq!(r.points, forward[1..]);
             assert_eq!(r.roads.iter().map(|r| r.lanes).collect::<Vec<_>>(), [1, 2, 3]);
@@ -270,19 +265,28 @@ mod tests {
             ]),
             ..slot(&points, [0.0, 510.0, 0.0])
         };
-        let RouteState::Ready(r) = route_state(Some(&s), &[], [1.0, 250.0, 0.0]) else { panic!("not ready") };
-        // The car is past point 2: the left turn at point 1 is behind it; the right turn at point 3 is next.
+        let RouteState::Ready(r) = route_state(Some(&s), &[], [1.0, 350.0, 0.0]) else { panic!("not ready") };
+        // The car is past point 3: the left turn listed at point 1 has its junction at point 2, behind it; the
+        // right turn listed at point 3 has its junction at point 4, next.
         assert_eq!(r.turns, Some(vec![GivenTurn { index: 1, kind: TurnKind::Turn, side: Side::Right }]));
         let mut reversed = Slot { turns: Some(vec![turn(1, 2, 5, 2)]), ..s.clone() };
         reversed.points.reverse();
         reversed.orient();
         let RouteState::Ready(r) = route_state(Some(&reversed), &[], [1.0, 50.0, 0.0]) else { panic!("not ready") };
-        assert_eq!(r.turns, Some(vec![GivenTurn { index: 4, kind: TurnKind::Turn, side: Side::Left }]));
+        assert_eq!(r.turns, Some(vec![GivenTurn { index: 5, kind: TurnKind::Turn, side: Side::Left }]));
         // Without a turn table the guide reads turns from the route's shape.
         let RouteState::Ready(r) = route_state(Some(&slot(&points, [0.0, 510.0, 0.0])), &[], [0.0; 3]) else {
             panic!("not ready")
         };
         assert_eq!(r.turns, None);
+    }
+
+    #[test]
+    fn code_3_keeps_to_a_side_6_turns_back_and_2_4_5_turn() {
+        let kind = |maneuver| GameTurn { index: 1, flag: 2, maneuver, side: 2 }.given(0).map(|t| t.kind);
+        let (turn, keep, back) = (Some(TurnKind::Turn), Some(TurnKind::Keep), Some(TurnKind::UTurn));
+        assert_eq!([2, 3, 4, 5, 6].map(kind), [turn, keep, turn, turn, back]);
+        assert_eq!([0, 1, 7, 8].map(kind), [None; 4]);
     }
 
     /// A slot laid out in this process's memory as the game lays it out: `points` and a turn table of `turns`

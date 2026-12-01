@@ -64,7 +64,6 @@ pub fn parse_route(line: &str) -> Result<(usize, Slot, Vec<RoadPoint>), String> 
         dest: field(line, "dest").and_then(v3).ok_or_else(|| missing("dest"))?,
         remaining_m: field(line, "rem").and_then(|v| v.parse().ok()).ok_or_else(|| missing("rem"))?,
         points: bracket(line, "pts=[").split(';').filter_map(v3).collect(),
-        nodes: hex_words(bracket(line, "nodes=["), |w| u32::from_str_radix(w, 16).ok()),
         turns: parse_turns(line)?,
     };
     let roads = hex_words(bracket(line, "road=["), |w| u16::from_str_radix(w, 16).ok().map(road_of));

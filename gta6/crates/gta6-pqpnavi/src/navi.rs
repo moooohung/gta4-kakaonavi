@@ -234,10 +234,11 @@ pub fn frame_line(f: &Frame) -> String {
     )
 }
 
-/// `ROUTE` line: a slot whose contents changed, with the road at each of its points.
-pub fn route_line(i: usize, s: &Slot, roads: &[RoadPoint], reversed: bool) -> String {
+/// `ROUTE` line: a slot whose contents changed, with the road node each of its points matched (0: none) and the
+/// road there.
+pub fn route_line(i: usize, s: &Slot, nodes: &[u32], roads: &[RoadPoint], reversed: bool) -> String {
     let pts: Vec<String> = s.points.iter().map(|p| v3_text(*p)).collect();
-    let nodes: Vec<String> = s.nodes.iter().map(|n| format!("{n:08X}")).collect();
+    let nodes: Vec<String> = nodes.iter().map(|n| format!("{n:08X}")).collect();
     let rd: Vec<String> = roads.iter().map(|r| format!("{:X}", road_code(r))).collect();
     let turns = s.turns.as_ref().map_or("?".to_owned(), |t| {
         let entries: Vec<String> =
