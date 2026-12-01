@@ -37,6 +37,12 @@ fn main() {
         "xrefs" => cmd_xrefs(&dir, &args[1..]),
         "str-xrefs" => cmd_str_xrefs(&dir, &args[1..]),
         "disp" => cmd_disp(&dir, &args[1..]),
+        "lsns-match" => cmd_lsns_match(&dir, &args[1], &args[2]),
+        "rpf-find-hash" => {
+            let archives: Vec<&str> = args[1].split(',').collect();
+            let dump = std::env::var("RECON_DUMP_DIR").ok();
+            cmd_rpf_find_hash(&dir, &archives, &args[2..], dump.as_deref());
+        }
         "refs" => {
             let hex = |s: &String| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex rva");
             let from = hex(&args[1]);
@@ -276,6 +282,82 @@ fn cmd_psin_info(dir: &Path, args: &[String]) {
             }
         }
         off += len;
+    }
+}
+
+/// The `LSNS` words of every PSIN chunk file in `archive`, matched against `known` ("0xHASH NAME ..." lines, e.g.
+/// from a GTA V or RDR2 native database): how many match as stored, and how many after the rotation that matches
+/// most, per file and in all.
+fn cmd_lsns_match(dir: &Path, archive: &str, known_path: &str) {
+    use std::collections::HashMap;
+    let known: HashMap<u64, String> = std::fs::read_to_string(known_path)
+        .expect("known list")
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let h = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+            Some((h, it.next()?.to_owned()))
+        })
+        .collect();
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let p = dir.join(archive);
+    let mut f = std::fs::File::open(&p).expect("open rpf");
+    let len = f.metadata().expect("meta").len();
+    let (mut files, mut words, mut raw_hits) = (0usize, 0usize, 0usize);
+    let mut rot_hits = [0usize; 64];
+    let mut named: HashMap<String, usize> = HashMap::new();
+    let mut seen_in: HashMap<u64, usize> = HashMap::new();
+    walk_rpf_entries(&mut f, &crypto, 0, len, archive, 0, &mut |label, _e, head, reader| {
+        if !head.starts_with(b"PSIN") {
+            return;
+        }
+        let Ok(data) = reader() else { return };
+        let mut off = 0usize;
+        while off + 8 <= data.len() {
+            let tag = &data[off..off + 4];
+            let clen = u32::from_be_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+            if clen < 8 || off + clen > data.len() {
+                break;
+            }
+            if tag == b"LSNS" {
+                files += 1;
+                let vals: Vec<u64> =
+                    data[off + 8..off + clen].as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+                words += vals.len();
+                let distinct: std::collections::HashSet<u64> = vals.iter().copied().collect();
+                for v in distinct {
+                    *seen_in.entry(v).or_default() += 1;
+                }
+                let hits = vals.iter().filter(|v| known.contains_key(v)).count();
+                raw_hits += hits;
+                for v in &vals {
+                    if let Some(n) = known.get(v) {
+                        *named.entry(n.clone()).or_default() += 1;
+                    }
+                    for (r, slot) in rot_hits.iter_mut().enumerate() {
+                        if known.contains_key(&v.rotate_left(r as u32)) {
+                            *slot += 1;
+                        }
+                    }
+                }
+                if files <= 5 {
+                    println!("{label}: {} words, {hits} known as stored", vals.len());
+                }
+            }
+            off += clen;
+        }
+    });
+    println!("LSNS in {files} files: {words} words, {} distinct, {raw_hits} known as stored", seen_in.len());
+    let mut common: Vec<(u64, usize)> = seen_in.into_iter().collect();
+    common.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    println!("words in the most files: {:x?}", &common[..12.min(common.len())]);
+    let mut best: Vec<(usize, usize)> = rot_hits.iter().copied().enumerate().collect();
+    best.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    println!("rotate_left hits (top 5): {:?}", &best[..5]);
+    let mut names: Vec<_> = named.into_iter().collect();
+    names.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    for (n, c) in names.iter().take(40) {
+        println!("  {c:5} {n}");
     }
 }
 
@@ -534,6 +616,40 @@ where
         }
         let mut reader = || arch.read_entry(e);
         cb(&label, e, &head, &mut reader);
+    }
+}
+
+/// Lists the archive entries whose decoded bytes hold `joaat(name)` (little-endian) for any of `names`, with the
+/// readable strings around the first hit; `dump_dir` keeps every matching entry.
+fn cmd_rpf_find_hash(dir: &Path, archives: &[&str], names: &[String], dump_dir: Option<&str>) {
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let wanted: Vec<(String, [u8; 4])> = names.iter().map(|n| (n.clone(), rpf9::joaat(n).to_le_bytes())).collect();
+    for (n, h) in &wanted {
+        println!("HASH {n} = {:08x}", u32::from_le_bytes(*h));
+    }
+    for arch_name in archives {
+        let p = dir.join(arch_name);
+        let mut f = std::fs::File::open(&p).expect("open rpf");
+        let len = f.metadata().expect("meta").len();
+        walk_rpf_entries(&mut f, &crypto, 0, len, arch_name, 0, &mut |label, e, _head, reader| {
+            if e.size > 64 * 1024 * 1024 {
+                return;
+            }
+            let Ok(raw) = reader() else { return };
+            let mut hit = false;
+            for (n, h) in &wanted {
+                let at: Vec<usize> = raw.windows(4).enumerate().filter(|(_, w)| w == h).map(|(i, _)| i).collect();
+                if at.is_empty() {
+                    continue;
+                }
+                hit = true;
+                println!("MATCH {label} [{} bytes] {n} x{} first at {:#x}", raw.len(), at.len(), at[0]);
+            }
+            if hit && let Some(d) = dump_dir {
+                let safe: String = label.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                let _ = std::fs::write(Path::new(d).join(format!("{safe}.bin")), &raw);
+            }
+        });
     }
 }
 
