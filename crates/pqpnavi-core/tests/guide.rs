@@ -379,7 +379,7 @@ fn fast_car_skips_the_stages_that_would_follow_the_next_cue_within_12_s() {
 #[test]
 fn turn_on_a_fast_road_gets_the_fast_stages() {
     let route = build(&[fast(leg(0.0, 1_600.0)), fast(turn(-90.0, 200.0))]);
-    let said = drive(&route, &book(&[]), at(18.0));
+    let said = drive(&route, &book(&[]), CITY);
     let turns: Vec<Option<u32>> =
         said.iter().filter(|(_, s)| s.event == Event::TurnRight).map(|(_, s)| s.at_m).collect();
     assert_eq!(turns, [Some(1_100), Some(550), Some(330), None]);
@@ -889,12 +889,108 @@ fn a_greeting_never_costs_the_turn_its_last_cue() {
 
 #[test]
 fn destination_cue_waits_for_a_turn_cue_about_to_come_due() {
-    // The 550 m destination stage comes due 60 m before the turn, too close to finish before its turn cue.
-    let route = build(&[leg(0.0, 600.0), turn(90.0, 490.0)]);
+    // The turn cue comes due 130 m before the turn; the 550 m destination stage 30 m earlier, too close to finish
+    // before it.
+    let route = build(&[leg(0.0, 600.0), turn(90.0, 390.0)]);
     let said = drive(&route, &book_ms(1_300, &[]), at(14.5));
     let around_turn: Vec<(Event, Option<u32>)> =
-        said.iter().filter(|(a, _)| (500.0..620.0).contains(a)).map(|(_, s)| (s.event, s.at_m)).collect();
+        said.iter().filter(|(a, _)| (400.0..620.0).contains(a)).map(|(_, s)| (s.event, s.at_m)).collect();
     assert_eq!(around_turn, [(Event::TurnLeft, None), (Event::Destination, Some(550))]);
+}
+
+#[test]
+fn the_cue_at_a_turn_starts_9_s_ahead_however_short_its_words() {
+    // GTA 6 runs spoke a bare 0.97 s "turn right" 1.7 to 1.9 s before the turn.
+    let route = build(&[leg(0.0, 1_400.0), turn(-90.0, 200.0)]);
+    let mut voice = book(&[phrase::SOON]);
+    voice.insert(phrase::TURN_RIGHT, 966);
+    for speed in [12.0, 18.6] {
+        let said = drive(&route, &voice, at(speed));
+        let (_, at_turn) = said.iter().find(|(_, s)| s.event == Event::TurnRight && s.at_m.is_none()).unwrap();
+        let lead_s = at_turn.remaining_m.unwrap() / speed;
+        assert!((8.89..=9.0).contains(&lead_s), "{speed} m/s: {lead_s:.2} s");
+    }
+}
+
+#[test]
+fn a_turn_the_game_lists_gets_no_sharp_curve_cue() {
+    let mut route = build(&[leg(0.0, 600.0), leg(-90.0, 300.0)]);
+    let curves = |r: &Route| drive(r, &book(&[]), CITY).iter().filter(|(_, s)| s.event == Event::SharpCurve).count();
+    assert_eq!(curves(&route), 1);
+    route.turns = Some(vec![given(30, TurnKind::Turn, Side::Right)]);
+    assert_eq!(curves(&route), 0);
+}
+
+/// A route straight north to (0, 200), with the car standing at its start for `ms` ms facing south, in a voice
+/// whose start cue is `start_ms` long: the times since the drive began and events said.
+fn facing_away(start_ms: u32, ms: u32) -> Vec<(u32, Event)> {
+    let route = Route {
+        dest: [0.0, 200.0, 0.0],
+        points: vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 200.0, 0.0]],
+        roads: vec![RoadPoint::default(); 3],
+        ..Route::default()
+    };
+    let mut voice = book_ms(1_000, &[]);
+    voice.insert(phrase::START, start_ms);
+    let mut guide = Guide::new(voice, limits());
+    let mut said = Vec::new();
+    for t in (0..ms).step_by(TICK_MS as usize) {
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, 0.0, 0.0],
+            heading_deg: 180.0,
+            speed: 5.0,
+            route: RouteState::Ready(route.clone()),
+            foggy: false,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
+    }
+    said
+}
+
+#[test]
+fn a_wrong_way_warning_cuts_a_long_start_cue() {
+    // From a GTA 6 run: a 13.2 s start cue played on while the car drove away from the route, and its U-turn
+    // cue went stale.
+    let said = facing_away(13_200, 10_000);
+    assert_eq!(said[0], (0, Event::Start));
+    assert!(said.iter().any(|&(t, e)| e == Event::UTurn && t < 3_000), "{said:?}");
+}
+
+#[test]
+fn a_turn_cue_cuts_a_long_recompute_cue() {
+    // From a GTA 6 run: a 9.9 s recompute cue played to its end while three left-turn cues went late.
+    let route = build(&[leg(0.0, 120.0), turn(90.0, 300.0)]);
+    let mut aside = route.clone();
+    aside.points[..route.points.len() - 1].iter_mut().for_each(|p| p[0] += 10.0);
+    let mut voice = book(&[]);
+    voice.insert(phrase::RECOMPUTE, 9_900);
+    let mut guide = Guide::new(voice, limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..14_000).step_by(TICK_MS as usize) {
+        let speed = if t < 2_000 { 0.0 } else { 12.0 };
+        let k = (along / STEP_M) as usize;
+        let shown = if t < 2_000 { &aside } else { &route };
+        let ahead = Route { points: shown.points[k..].to_vec(), roads: shown.roads[k..].to_vec(), ..shown.clone() };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, along, 0.0],
+            heading_deg: 0.0,
+            speed,
+            route: RouteState::Ready(ahead),
+            foggy: false,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
+        along += speed * TICK_MS as f32 / 1000.0;
+    }
+    let recompute = said.iter().find(|s| s.1 == Event::Recompute).expect("recompute cue").0;
+    let turn = said.iter().find(|s| s.1 == Event::TurnLeft && s.2.is_none()).expect("turn cue").0;
+    assert!(turn < recompute + 9_900, "{said:?}");
 }
 
 #[test]
@@ -985,7 +1081,7 @@ fn custom_stages_fire_longer_distance_cues_without_overstating_remaining() {
         camera_mode: CameraMode::ExplicitOnly,
     };
     let route = build(&[fast(leg(0.0, 2_500.0)), turn(90.0, 400.0)]);
-    let said: Vec<Say> = drive_with_config(&route, &book(&[]), at(18.0), config).into_iter().map(|(_, s)| s).collect();
+    let said: Vec<Say> = drive_with_config(&route, &book(&[]), CITY, config).into_iter().map(|(_, s)| s).collect();
     let turn_stages: Vec<Option<u32>> = said.iter().filter(|s| s.event == Event::ExitLeft).map(|s| s.at_m).collect();
     assert_eq!(turn_stages, [Some(2_100), Some(1_100), Some(650), Some(330), None]);
     for s in &said {
