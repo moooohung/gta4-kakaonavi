@@ -1,0 +1,4 @@
+[toolchain]
+channel = "stable"
+# The plugin is a 32-bit DLL loaded by GTAIV.exe, so the workspace builds for its target (see .cargo/config.toml).
+targets = ["i686-pc-windows-msvc"]
