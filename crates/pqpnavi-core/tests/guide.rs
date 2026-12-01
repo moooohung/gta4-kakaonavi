@@ -1000,11 +1000,13 @@ fn a_named_lane_belongs_to_the_maneuver_at_its_junction_group_only() {
 }
 
 #[test]
-fn a_voice_without_the_lane_numbers_says_the_side_once() {
+fn a_named_lane_the_voice_cannot_say_gets_no_lane_cue() {
+    // The game names the leftmost lane for a right turn; "오른쪽 차로" would send the car the other way.
     let mut route = build(&[lanes(leg(0.0, 1_400.0), 3), turn(-90.0, 200.0)]);
-    route.lane_numbers = vec![GivenLane { index: 70, lane: 3 }];
-    let said = drive(&route, &book(&[2202]), CITY);
-    assert_eq!(lane_cues(&said), [(Event::LaneRight, vec![phrase::RIGHT_LANES])]);
+    route.lane_numbers = vec![GivenLane { index: 70, lane: 1 }];
+    let said = drive(&route, &book(&[2200]), CITY);
+    assert_eq!(lane_cues(&said), []);
+    assert_eq!(phrases(&said, Event::TurnRight), [vec![104, 301], vec![102, 301], vec![101, 301]]);
 }
 
 #[test]

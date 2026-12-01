@@ -454,11 +454,11 @@ fn maneuver(has: &impl Fn(u16) -> bool, event: Event, detail: Detail) -> Option<
 /// The single phrase of a cue that is not about a place ahead.
 fn notice(has: &impl Fn(u16) -> bool, event: Event, detail: Detail) -> Option<u16> {
     use phrase::*;
-    let numbered = match detail {
+    // A numbered lane the voice cannot say gets no cue: the maneuver's side may not be the lane's.
+    let lane = |side| match detail {
         Detail::Lane(n) => n.checked_sub(1).and_then(|i| LANE_NUMBERS.get(i as usize)).copied().filter(|&id| has(id)),
-        _ => None,
+        _ => first(has, &[side]),
     };
-    let lane = |side| numbered.or_else(|| first(has, &[side]));
     match event {
         Event::Start => first(has, &[START]),
         Event::SafeStart => first(has, &[SAFE_DRIVING]),
@@ -751,10 +751,15 @@ mod tests {
         assert_eq!(lane(Event::LaneRight, Detail::Lane(3), voice(&[])), Some(vec![2202]));
         assert_eq!(lane(Event::LaneLeft, Detail::Lane(1), voice(&[])), Some(vec![2200]));
         assert_eq!(lane(Event::LaneLeft, Detail::Lane(10), voice(&[])), Some(vec![2209]));
-        assert_eq!(lane(Event::LaneRight, Detail::Lane(3), voice(&[2202])), Some(vec![phrase::RIGHT_LANES]));
-        assert_eq!(lane(Event::LaneRight, Detail::Lane(11), voice(&[])), Some(vec![phrase::RIGHT_LANES]));
-        assert_eq!(lane(Event::LaneLeft, Detail::Lane(0), voice(&[])), Some(vec![phrase::LEFT_LANES]));
         assert_eq!(lane(Event::LaneLeft, Detail::None, voice(&[])), Some(vec![phrase::LEFT_LANES]));
+    }
+
+    #[test]
+    fn a_lane_number_the_voice_cannot_say_gets_no_lane_cue_not_the_side() {
+        let lane = |event, detail, has| ids_with(event, When::Now, detail, has);
+        assert_eq!(lane(Event::LaneRight, Detail::Lane(3), voice(&[2202])), None);
+        assert_eq!(lane(Event::LaneRight, Detail::Lane(11), voice(&[])), None);
+        assert_eq!(lane(Event::LaneLeft, Detail::Lane(0), voice(&[])), None);
     }
 
     #[test]
