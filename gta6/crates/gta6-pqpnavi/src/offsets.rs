@@ -67,6 +67,21 @@ pub mod vehicle {
     /// 0x4E238F0: `[ENTITY_FLAGS][guid & 0x1FFFF] & 2`, read here as the personal-vehicle bit.
     pub const ENTITY_FLAGS: usize = 0x7C3_31C8;
     pub const PERSONAL_BIT: u8 = 0x02;
+    /// 0x4EB3780: an entity's seat component. One `COMPONENT_TYPE_SIZE` entry per guid type (`(guid >> 17) & 0x1F`)
+    /// holds the per-entity slot count, the seat component's slot (0xFF: none), the u16 index table and the pools
+    /// (base, element size) by slot.
+    pub const COMPONENT_TYPES: usize = 0xABB_F3B0;
+    pub const COMPONENT_TYPE_SIZE: usize = 0x238;
+    pub const GUID_TYPE_SHIFT: u32 = 17;
+    pub const GUID_TYPE_BITS: u32 = 0x1F;
+    pub const TYPE_SLOTS: usize = 0x14;
+    pub const TYPE_SEAT_SLOT: usize = 0x77;
+    pub const TYPE_INDICES: usize = 0x20;
+    pub const TYPE_POOLS: usize = 0x30;
+    /// 0x4DB6390 (component `+0x40`): the occupant handle of each of 16 seats, 0x1FFFF when empty; seat 0 is the
+    /// driver's (`SET_PED_INTO_VEHICLE` seat -1 plus one, 0x2145EF0).
+    pub const SEAT_HANDLES: usize = 0x84;
+    pub const SEAT_EMPTY: u32 = 0x1_FFFF;
 }
 
 pub mod weather {
