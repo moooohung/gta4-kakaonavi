@@ -5,8 +5,9 @@
 use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
 use navpack::{Event, Utterance, When, compose};
 use pqpnavi_core::guide::{
-    CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, Landmark, Limits,
-    Phrasebook, Route, RouteState, Say, Snapshot, V3, cumulative, dist2d, is_highway, junction_groups,
+    CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, JunctionGeometry,
+    Junctions, Landmark, Limits, Phrasebook, Route, RouteState, Say, Snapshot, V3, classify_junction, cumulative,
+    dist2d, exit_event, is_highway, junction_groups,
 };
 
 pub struct Tick {
@@ -103,8 +104,33 @@ pub fn parse_slot(line: &str) -> Option<(usize, LoggedSlot)> {
         names => names.split(';').map(str::to_owned).collect(),
     };
     let (signals, tolls) = (landmarks("sig=["), landmarks("toll=["));
-    let roads = SlotRoads { node_flags, streets, links, crossings, signals, tolls };
+    let mut roads = SlotRoads { node_flags, streets, links, crossings, signals, tolls, ..SlotRoads::default() };
+    let entries = junction_entries(bracket(line, "jn=["));
+    if !entries.is_empty()
+        && let RouteState::Ready(route) = route_state(Some(&slot), &roads)
+    {
+        roads.junctions = Junctions::for_route(&route, entries).unwrap_or_default();
+    }
     Some((index, LoggedSlot { slot, roads }))
+}
+
+/// The junction roads of a ROUTE line's `jn` field (see `navi::junctions_field`), by the first point index of
+/// their group; an entry that does not parse is left out.
+fn junction_entries(field: &str) -> Vec<(usize, JunctionGeometry)> {
+    let pair = |s: &str| {
+        let v = floats(s);
+        (v.len() == 2).then(|| [v[0], v[1]])
+    };
+    field
+        .split(';')
+        .filter_map(|entry| {
+            let (first, rest) = entry.split_once(':')?;
+            let (approach, rest) = rest.split_once('>')?;
+            let (selected, others) = rest.split_once('|')?;
+            let others = floats(others).as_chunks::<2>().0.to_vec();
+            Some((first.parse().ok()?, JunctionGeometry::new(pair(approach)?, pair(selected)?, others)?))
+        })
+        .collect()
 }
 
 fn logged_route(slots: &[LoggedSlot]) -> RouteState {
@@ -359,6 +385,25 @@ fn followed(ticks: &[&Tick], pass: &Pass, route: &Route, node: V3) -> bool {
     false
 }
 
+/// The roads logged at the junction group of `route` that holds its point at `node`.
+fn recorded_roads(route: &Route, node: V3) -> Option<&JunctionGeometry> {
+    let k = (0..route.points.len()).find(|&k| dist2d(route.points[k], node) < 1.0)?;
+    route.junctions.get(junction_groups(route).iter().position(|g| g.contains(&k))?)
+}
+
+/// The side (+1 left, -1 right) of the logged `roads` the car drove out of the crossing on, judged as the guide
+/// judges a keep or a highway exit (`event`) with the car's heading after the pass as the road it took; None
+/// when that gives no side.
+fn side_taken(roads: &JunctionGeometry, event: Event, pass: &Pass) -> Option<f32> {
+    let h = (pass.heading_before + pass.net_deg).to_radians();
+    let taken = JunctionGeometry::new(roads.approach(), [-h.sin(), h.cos()], roads.alternatives().collect())?;
+    let judged = match event {
+        Event::ExitLeft | Event::ExitRight => exit_event(&taken),
+        _ => classify_junction(&taken),
+    };
+    direction(judged?)
+}
+
 /// The maneuver an "이어서" cue announces.
 fn base(event: Event) -> Event {
     match event {
@@ -568,13 +613,15 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
                 node[1],
                 p.time_ms - s.time_ms
             ));
-            let ok = match (base(s.say.event), direction(s.say.event)) {
-                (Event::UTurn, _) => p.turn_deg.abs() >= UTURN_MATCH_DEG,
+            let ok = match (base(s.say.event), direction(s.say.event), recorded_roads(route, node)) {
+                (Event::UTurn, ..) => p.turn_deg.abs() >= UTURN_MATCH_DEG,
                 // The way the car turned, or the way it ended up facing after a loop ramp.
-                (Event::TurnLeft | Event::TurnRight, Some(sign)) => {
+                (Event::TurnLeft | Event::TurnRight, Some(sign), _) => {
                     [p.turn_deg, wrap(p.turn_deg)].iter().any(|d| d * sign >= CLEAR_TURN_DEG)
                 }
-                (_, Some(sign)) => {
+                // A keep or exit where the crossing's roads were logged: the car left it on the cued side of them.
+                (event, Some(sign), Some(roads)) => side_taken(roads, event, &p).is_none_or(|side| side == sign),
+                (_, Some(sign), None) => {
                     p.turn_deg.abs() < 15.0 || [p.turn_deg, wrap(p.turn_deg)].iter().any(|d| d * sign > 0.0)
                 }
                 _ => true,
@@ -657,4 +704,41 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A car driving straight north through a junction at 0,100 where, with `roads`, the log has a road leaving
+    /// 40 degrees right; the failures of `event` cued 50 m before it.
+    fn failures(roads: bool, event: Event) -> Vec<String> {
+        let jn = if roads { " jn=[1:0.000,1.000>0.000,1.000|0.643,0.766]" } else { "" };
+        let mut log = format!(
+            "ROUTE slot=0 state=3 n=3 dest=0.0,300.0,0.0 off=0.0 pts=[0.0,0.0,0.0;0.0,100.0,0.0;0.0,300.0,0.0] \
+             flags=[02 03 02]{jn}\n"
+        );
+        for i in 0..=150 {
+            log += &format!("T gt={} pos=0.0,{}.0,0.0 hdg=0.0 spd=10.0\n", i * 200, i * 2);
+        }
+        let session = Session::parse(&log);
+        let say = Say {
+            event,
+            at_m: None,
+            duration_ms: 500,
+            remaining_m: Some(50.0),
+            node: Some([0.0, 100.0, 0.0]),
+            utterance: Utterance::from_ids(&[]),
+        };
+        let voice = Phrasebook::new();
+        evaluate(&session, &|_| &voice, &[Said { time_ms: 5_000, run: 0, say }]).failures
+    }
+
+    #[test]
+    fn a_keep_cue_is_checked_against_the_logged_roads_of_its_junction() {
+        assert_eq!(failures(true, Event::KeepLeft), Vec::<String>::new());
+        assert_eq!(failures(true, Event::KeepRight).len(), 1);
+        // Without logged roads, driving straight on fits a keep either way.
+        assert_eq!(failures(false, Event::KeepRight), Vec::<String>::new());
+    }
 }

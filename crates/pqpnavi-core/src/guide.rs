@@ -146,6 +146,87 @@ pub struct Route {
     pub signals: Vec<Landmark>,
     /// Toll booth sites the route passes, each once.
     pub tolls: Vec<Landmark>,
+    /// The roads at the route's junction groups, where the map knows them.
+    pub junctions: Junctions,
+}
+
+/// A plan-view direction of unit length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlanDirection([f32; 2]);
+
+impl PlanDirection {
+    fn new(v: [f32; 2]) -> Option<PlanDirection> {
+        let len = v[0].hypot(v[1]);
+        len.is_normal().then(|| PlanDirection([v[0] / len, v[1] / len]))
+    }
+}
+
+/// The roads at one crossing in plan view, each as its direction of travel over about `DIRECTION_SPAN_M`: the
+/// road the route comes in on, the road it leaves on, and every other road a car can leave on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JunctionGeometry {
+    approach: PlanDirection,
+    selected: PlanDirection,
+    alternatives: Vec<PlanDirection>,
+}
+
+impl JunctionGeometry {
+    /// None when a direction is not finite or has no length.
+    pub fn new(approach: [f32; 2], selected: [f32; 2], alternatives: Vec<[f32; 2]>) -> Option<JunctionGeometry> {
+        Some(JunctionGeometry {
+            approach: PlanDirection::new(approach)?,
+            selected: PlanDirection::new(selected)?,
+            alternatives: alternatives.into_iter().map(PlanDirection::new).collect::<Option<_>>()?,
+        })
+    }
+
+    pub fn approach(&self) -> [f32; 2] {
+        self.approach.0
+    }
+
+    pub fn selected(&self) -> [f32; 2] {
+        self.selected.0
+    }
+
+    pub fn alternatives(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        self.alternatives.iter().map(|d| d.0)
+    }
+
+    /// How far road `d` bends from the approach, positive left.
+    fn bend(&self, d: PlanDirection) -> f32 {
+        turn_deg(self.approach.0, d.0)
+    }
+}
+
+/// The roads at each junction group of a route (`junction_groups`, in order), None where they are unknown;
+/// empty for a route without road data.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Junctions(Vec<Option<JunctionGeometry>>);
+
+impl Junctions {
+    /// The roads at the junction groups of `route` that start at each entry's point index; None when an entry's
+    /// index starts no group, or two entries start the same one.
+    pub fn for_route(route: &Route, entries: Vec<(usize, JunctionGeometry)>) -> Option<Junctions> {
+        let groups = junction_groups(route);
+        let mut out = vec![None; groups.len()];
+        for (first, geometry) in entries {
+            let group = groups.iter().position(|g| g[0] == first)?;
+            if out[group].replace(geometry).is_some() {
+                return None;
+            }
+        }
+        Some(Junctions(out))
+    }
+
+    /// The roads at the `group`th junction group.
+    pub fn get(&self, group: usize) -> Option<&JunctionGeometry> {
+        self.0.get(group)?.as_ref()
+    }
+
+    /// The first point index of each junction group of `route` whose roads are known, with its roads.
+    pub fn entries<'a>(&'a self, route: &Route) -> impl Iterator<Item = (usize, &'a JunctionGeometry)> {
+        junction_groups(route).into_iter().zip(&self.0).filter_map(|(g, j)| Some((g[0], j.as_ref()?)))
+    }
 }
 
 impl Route {
@@ -384,6 +465,40 @@ fn classify(turn: f32) -> Option<Event> {
     }
 }
 
+/// The maneuver at a crossing from its roads. A route road bending `TURN_MIN_DEG` or more from the approach is a
+/// turn or U-turn its way. Otherwise the rivals are the other roads that also bend less than that and leave at
+/// least `KEEP_MIN_DEG` from the route's road: rivals on one side only make a keep to the other side, and rivals
+/// on both sides (the middle road) or none (a lone bend) make no cue.
+pub fn classify_junction(g: &JunctionGeometry) -> Option<Event> {
+    let selected = g.bend(g.selected);
+    if selected.abs() >= TURN_MIN_DEG {
+        return classify(selected);
+    }
+    let sides: Vec<f32> = g
+        .alternatives
+        .iter()
+        .filter(|&&a| g.bend(a).abs() < TURN_MIN_DEG)
+        .map(|a| turn_deg(g.selected.0, a.0))
+        .filter(|side| side.abs() >= KEEP_MIN_DEG)
+        .collect();
+    match (sides.iter().any(|&s| s > 0.0), sides.iter().any(|&s| s < 0.0)) {
+        (false, true) => Some(Event::KeepLeft),
+        (true, false) => Some(Event::KeepRight),
+        _ => None,
+    }
+}
+
+/// The side a highway exit leaves on: that of the route's road from the road continuing the approach most
+/// nearly (bending less than `TURN_MIN_DEG`). None without such a road.
+pub fn exit_event(g: &JunctionGeometry) -> Option<Event> {
+    let continuing = g
+        .alternatives
+        .iter()
+        .filter(|&&a| g.bend(a).abs() < TURN_MIN_DEG)
+        .min_by(|&&a, &&b| g.bend(a).abs().total_cmp(&g.bend(b).abs()))?;
+    Some(if turn_deg(continuing.0, g.selected.0) > 0.0 { Event::ExitLeft } else { Event::ExitRight })
+}
+
 pub fn cumulative(points: &[V3]) -> Vec<f32> {
     let mut acc = 0.0;
     let mut cum = vec![0.0];
@@ -464,8 +579,9 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
     let p = &route.points;
     let cum = cumulative(p);
     let mut out: Vec<Point> = Vec::new();
-    for group in junction_groups(route) {
-        let turn = group_turn(route, &group);
+    let groups = junction_groups(route);
+    for (g, group) in groups.iter().enumerate() {
+        let turn = group_turn(route, group);
         // The cue belongs to the node where the route bends most.
         let k = *group
             .iter()
@@ -473,7 +589,11 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
                 turn_at(route, a, DIRECTION_SPAN_M).abs().total_cmp(&turn_at(route, b, DIRECTION_SPAN_M).abs())
             })
             .unwrap();
-        if let Some(event) = classify(turn) {
+        let event = match route.junctions.get(g) {
+            Some(roads) => classify_junction(roads),
+            None => classify(turn),
+        };
+        if let Some(event) = event {
             out.push(Point {
                 index: k,
                 node: p[k],
@@ -497,7 +617,9 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
         {
             let turn = turn_at(route, j, DIRECTION_SPAN_M * 2.0);
             out.retain(|m| !(m.index >= j && m.index <= e));
-            let event = if turn > 0.0 { Event::ExitLeft } else { Event::ExitRight };
+            let roads = groups.iter().position(|g| g.contains(&j)).and_then(|g| route.junctions.get(g));
+            let event =
+                roads.and_then(exit_event).unwrap_or(if turn > 0.0 { Event::ExitLeft } else { Event::ExitRight });
             out.push(Point { index: j, node: p[j], event, turn_deg: turn, lanes: route.road(j).lanes, ahead_m: 0.0 });
         }
     }
