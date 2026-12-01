@@ -82,7 +82,7 @@ events! {
     RedLightCamera = "red_light_camera",
     /// The route passes a toll booth ahead.
     Toll = "toll",
-    /// The next maneuver is taken from the left or right lanes.
+    /// The next maneuver, to the left or right, is taken from those lanes, or from the lane the route names.
     LaneLeft = "lane_left",
     LaneRight = "lane_right",
 }
@@ -148,6 +148,8 @@ pub mod phrase {
     pub const RIGHT_LANES: u16 = 2102;
     /// Same line as `STRAIGHT`, recorded for lane guidance; every voice has it.
     pub const STRAIGHT_LANE: u16 = 2106;
+    /// "1차로로 주행하세요" to "10차로로 주행하세요": lane `n`, counted from the left, is `LANE_NUMBERS[n - 1]`.
+    pub const LANE_NUMBERS: [u16; 10] = [2200, 2201, 2202, 2203, 2204, 2205, 2206, 2207, 2208, 2209];
     /// Other takes of phrase `id` are `id + TAKE_STEP`, `id + 2 * TAKE_STEP`, ...
     pub const TAKE_STEP: u16 = 10000;
 
@@ -191,6 +193,16 @@ pub mod phrase {
         LEFT_LANES,
         RIGHT_LANES,
         STRAIGHT_LANE,
+        2200,
+        2201,
+        2202,
+        2203,
+        2204,
+        2205,
+        2206,
+        2207,
+        2208,
+        2209,
         SAFE_DRIVING,
     ];
 }
@@ -222,6 +234,15 @@ pub mod effect {
 pub enum When {
     Stage(f32),
     Now,
+}
+
+/// What a cue tells beyond its event, where the route knows it; a detail a cue cannot say leaves it as it is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Detail {
+    #[default]
+    None,
+    /// A lane cue's lane, counted from the left from 1.
+    Lane(u8),
 }
 
 /// The clips of one utterance in playing order: phrase ids of the voice, and effect ids (see `effect`).
@@ -302,8 +323,13 @@ fn maneuver(has: &impl Fn(u16) -> bool, event: Event) -> Option<(Option<u16>, u1
 }
 
 /// The single phrase of a cue that is not about a place ahead.
-fn notice(has: &impl Fn(u16) -> bool, event: Event) -> Option<u16> {
+fn notice(has: &impl Fn(u16) -> bool, event: Event, detail: Detail) -> Option<u16> {
     use phrase::*;
+    let numbered = match detail {
+        Detail::Lane(n) => n.checked_sub(1).and_then(|i| LANE_NUMBERS.get(i as usize)).copied().filter(|&id| has(id)),
+        _ => None,
+    };
+    let lane = |side| numbered.or_else(|| first(has, &[side]));
     match event {
         Event::Start => first(has, &[START]),
         Event::SafeStart => first(has, &[SAFE_DRIVING]),
@@ -312,8 +338,8 @@ fn notice(has: &impl Fn(u16) -> bool, event: Event) -> Option<u16> {
         Event::Speeding => first(has, &[CHECK_SPEED_LIMIT]),
         Event::SharpCurve => first(has, &[SHARP_CURVE]),
         Event::Fog => first(has, &[FOG, FOG_AGAIN]),
-        Event::LaneLeft => first(has, &[LEFT_LANES]),
-        Event::LaneRight => first(has, &[RIGHT_LANES]),
+        Event::LaneLeft => lane(LEFT_LANES),
+        Event::LaneRight => lane(RIGHT_LANES),
         Event::ContinueStraight => first(has, &[STRAIGHT_TO_NEXT, STRAIGHT, STRAIGHT_LANE]),
         _ => None,
     }
@@ -322,8 +348,13 @@ fn notice(has: &impl Fn(u16) -> bool, event: Event) -> Option<u16> {
 /// The utterance for `event` said `when`, from the phrases (and effects) the voice `has`; None when the voice
 /// cannot say it. A stage cue must name a distance that is not longer than the distance left.
 pub fn compose(event: Event, when: When, has: impl Fn(u16) -> bool) -> Option<Utterance> {
+    compose_with(event, when, Detail::None, has)
+}
+
+/// The utterance for `event` said `when` with `detail`, as `compose`.
+pub fn compose_with(event: Event, when: When, detail: Detail, has: impl Fn(u16) -> bool) -> Option<Utterance> {
     let mut u = Utterance::default();
-    if let Some(id) = notice(&has, event) {
+    if let Some(id) = notice(&has, event, detail) {
         let lead = match event {
             Event::Start | Event::SafeStart => Some(effect::START),
             Event::Arrive => Some(effect::ARRIVE),
@@ -481,11 +512,15 @@ mod tests {
 
     fn voice(missing: &[u16]) -> impl Fn(u16) -> bool {
         let missing = missing.to_vec();
-        move |id| !missing.contains(&id) && (100..2200).contains(&id)
+        move |id| !missing.contains(&id) && (100..2210).contains(&id)
     }
 
     fn ids(event: Event, when: When, has: impl Fn(u16) -> bool) -> Option<Vec<u16>> {
         compose(event, when, has).map(|u| u.ids().to_vec())
+    }
+
+    fn ids_with(event: Event, when: When, detail: Detail, has: impl Fn(u16) -> bool) -> Option<Vec<u16>> {
+        compose_with(event, when, detail, has).map(|u| u.ids().to_vec())
     }
 
     #[test]
@@ -517,30 +552,49 @@ mod tests {
         assert_eq!(fx(Event::AndThenTurnLeft, When::Now), Some(vec![100, 300]));
     }
 
+    /// Every detail a cue can carry.
+    fn details() -> Vec<Detail> {
+        let lanes = (0..=11).map(Detail::Lane);
+        [Detail::None].into_iter().chain(lanes).collect()
+    }
+
     #[test]
     fn composed_lists_every_phrase_compose_uses() {
         let listed = |id: u16| phrase::COMPOSED.contains(&id) || id >= effect::EFFECT_BASE;
-        let whens = [When::Now, When::Stage(150.0), When::Stage(250.0)]
-            .into_iter()
-            .chain(phrase::DISTANCES.iter().map(|&(m, _)| When::Stage(m as f32)));
-        for when in whens {
-            for &event in Event::ALL {
-                assert_eq!(compose(event, when, listed), compose(event, when, |_| true), "{event:?} {when:?}");
-            }
+        let whens = || {
+            [When::Now, When::Stage(150.0), When::Stage(250.0)]
+                .into_iter()
+                .chain(phrase::DISTANCES.iter().map(|&(m, _)| When::Stage(m as f32)))
+        };
+        let details = details();
+        let cues = || Event::ALL.iter().flat_map(|&e| details.iter().flat_map(move |&d| whens().map(move |w| (e, w, d))));
+        for (event, when, detail) in cues() {
+            assert_eq!(
+                compose_with(event, when, detail, listed),
+                compose_with(event, when, detail, |_| true),
+                "{event:?} {when:?} {detail:?}"
+            );
         }
         // Fallback phrases show up once the voice lacks the one or two phrases they stand in for.
         let all = phrase::COMPOSED;
         for &id in all {
             let used = all.iter().flat_map(|&a| all.iter().map(move |&b| (a, b))).any(|(a, b)| {
-                Event::ALL.iter().any(|&e| {
-                    [When::Now, When::Stage(150.0)]
-                        .into_iter()
-                        .chain(phrase::DISTANCES.iter().map(|&(m, _)| When::Stage(m as f32)))
-                        .any(|w| compose(e, w, |x| x != a && x != b).is_some_and(|u| u.ids().contains(&id)))
-                })
+                cues().any(|(e, w, d)| compose_with(e, w, d, |x| x != a && x != b).is_some_and(|u| u.ids().contains(&id)))
             });
             assert!(used, "phrase {id} is never composed");
         }
+    }
+
+    #[test]
+    fn lane_cue_names_the_lane_it_is_given_or_else_its_side() {
+        let lane = |event, detail, has| ids_with(event, When::Now, detail, has);
+        assert_eq!(lane(Event::LaneRight, Detail::Lane(3), voice(&[])), Some(vec![2202]));
+        assert_eq!(lane(Event::LaneLeft, Detail::Lane(1), voice(&[])), Some(vec![2200]));
+        assert_eq!(lane(Event::LaneLeft, Detail::Lane(10), voice(&[])), Some(vec![2209]));
+        assert_eq!(lane(Event::LaneRight, Detail::Lane(3), voice(&[2202])), Some(vec![phrase::RIGHT_LANES]));
+        assert_eq!(lane(Event::LaneRight, Detail::Lane(11), voice(&[])), Some(vec![phrase::RIGHT_LANES]));
+        assert_eq!(lane(Event::LaneLeft, Detail::Lane(0), voice(&[])), Some(vec![phrase::LEFT_LANES]));
+        assert_eq!(lane(Event::LaneLeft, Detail::None, voice(&[])), Some(vec![phrase::LEFT_LANES]));
     }
 
     #[test]
