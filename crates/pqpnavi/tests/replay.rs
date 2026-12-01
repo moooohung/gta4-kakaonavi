@@ -4,8 +4,8 @@
 //! (`tests/data/voices/<voice id>.tsv`: phrase id, longest take in ms), so no audio is needed.
 
 use navpack::{Event, effect, phrase};
-use pqpnavi::guide::{Limits, Phrasebook};
 use pqpnavi::replay::{Said, Session, evaluate};
+use pqpnavi_core::guide::{Limits, Phrasebook};
 use std::path::Path;
 
 /// 여성 (every phrase), 뽀로로 (alternate takes, long greetings) and `SPARSE`. Every shipped voice has every

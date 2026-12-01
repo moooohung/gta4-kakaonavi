@@ -3,11 +3,11 @@
 //! and how each run ended.
 
 use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
-use crate::guide::{
+use navpack::{Event, Utterance, When, compose};
+use pqpnavi_core::guide::{
     CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, Landmark, Limits,
     Phrasebook, Route, RouteState, Say, Snapshot, V3, cumulative, dist2d, is_highway, junction_groups,
 };
-use navpack::{Event, Utterance, When, compose};
 
 pub struct Tick {
     pub run: u32,
