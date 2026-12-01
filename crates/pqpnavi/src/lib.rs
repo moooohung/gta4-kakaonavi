@@ -2,20 +2,16 @@
 //! CGame::Process sub-call (chained, never replaced) and runs the guide on the game thread once per frame.
 
 mod autotest;
-pub mod cars;
 mod gps;
-pub mod guide;
-mod log;
 mod mem;
 mod natives;
 mod navi;
 pub mod replay;
-mod settings;
 mod text;
-pub mod voice;
 mod world;
 
 use core::ffi::c_void;
+use pqpnavi_core::log;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,7 +1,7 @@
 //! The voice data to ship: every voice named in `voices.tsv` has its archive, every archive holds every phrase
 //! the composition uses, and every take of those phrases and every shared effect decodes. The data is not in
 //! the repository, so these run only on request:
-//! `PQPNAVI_VOICES=<voices dir> cargo test -p pqpnavi --test archives -- --ignored`.
+//! `PQPNAVI_VOICES=<voices dir> cargo test -p pqpnavi-core --test archives -- --ignored`.
 
 use navpack::{Archive, effect, phrase};
 use rodio::Source;

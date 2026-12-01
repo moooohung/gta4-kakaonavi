@@ -3,7 +3,7 @@
 //! lane cues, and how a voice that lacks phrases still speaks.
 
 use navpack::{Event, effect, phrase};
-use pqpnavi::guide::{
+use pqpnavi_core::guide::{
     Crossing, Guide, Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Snapshot, V3, has_camera,
     highway_by_name, is_highway,
 };
