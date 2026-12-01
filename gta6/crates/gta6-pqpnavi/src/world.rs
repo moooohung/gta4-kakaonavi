@@ -3,7 +3,7 @@
 
 use crate::mem::{self, Image};
 use crate::offsets::{path as p, ped, vehicle as veh, weather as w};
-use pqpnavi_core::guide::{RoadPoint, V3};
+use pqpnavi_core::guide::V3;
 
 #[derive(Clone, Debug)]
 pub struct Vehicle {
@@ -235,6 +235,9 @@ pub struct Node {
     pub class: u8,
     pub area: u32,
     pub link_count: u8,
+    /// The node's first link in its region's link array.
+    pub link_base: i16,
+    /// Empty when only the node was read (`region_nodes_bare`).
     pub links: Vec<Link>,
 }
 
@@ -257,22 +260,31 @@ pub fn region_nodes(img: &Image, r: u32) -> Option<(usize, u16)> {
     Some((mem::ptr(reg + p::REGION_NODES)?, mem::read::<u16>(reg + p::REGION_NODE_COUNT)?))
 }
 
-fn read_node(img: &Image, at: usize) -> Option<Node> {
-    let mut raw = [0u8; p::NODE_SIZE];
-    if !mem::read_bytes(at, &mut raw) {
-        return None;
-    }
+/// A node from its `NODE_SIZE` bytes, without its links.
+fn parse_node(raw: &[u8; p::NODE_SIZE]) -> Node {
     let u32_at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
     let f = |o: usize| f32::from_bits(u32_at(o));
-    let addr = u32_at(p::NODE_ADDRESS);
-    let base = i16::from_le_bytes([raw[p::NODE_LINK_BASE], raw[p::NODE_LINK_BASE + 1]]);
-    let count = raw[p::NODE_LINK_COUNT];
-    let links_at = region(img, addr & 0xFFFF).and_then(|reg| mem::ptr(reg + p::REGION_LINKS));
+    Node {
+        addr: u32_at(p::NODE_ADDRESS),
+        pos: [f(0), f(4), f(8)],
+        flags: u32_at(p::NODE_FLAGS),
+        street: u32_at(p::NODE_STREET),
+        class: raw[p::NODE_CLASS],
+        area: u32_at(p::NODE_AREA),
+        link_count: raw[p::NODE_LINK_COUNT],
+        link_base: i16::from_le_bytes([raw[p::NODE_LINK_BASE], raw[p::NODE_LINK_BASE + 1]]),
+        links: Vec::new(),
+    }
+}
+
+/// `node` with its links; None when a link index is impossible.
+pub fn with_links(img: &Image, mut node: Node) -> Option<Node> {
+    let links_at = region(img, node.addr & 0xFFFF).and_then(|reg| mem::ptr(reg + p::REGION_LINKS));
     let addrs: Vec<usize> = match links_at {
         None => Vec::new(),
-        Some(at) => (0..count).map(|k| link_at(at, base, k)).collect::<Option<_>>()?,
+        Some(at) => (0..node.link_count).map(|k| link_at(at, node.link_base, k)).collect::<Option<_>>()?,
     };
-    let links = addrs
+    node.links = addrs
         .into_iter()
         .filter_map(|at| {
             let mut l = [0u8; p::LINK_SIZE];
@@ -283,16 +295,19 @@ fn read_node(img: &Image, at: usize) -> Option<Node> {
             })
         })
         .collect();
-    Some(Node {
-        addr,
-        pos: [f(0), f(4), f(8)],
-        flags: u32_at(p::NODE_FLAGS),
-        street: u32_at(p::NODE_STREET),
-        class: raw[p::NODE_CLASS],
-        area: u32_at(p::NODE_AREA),
-        link_count: raw[p::NODE_LINK_COUNT],
-        links,
-    })
+    Some(node)
+}
+
+fn read_node(img: &Image, at: usize) -> Option<Node> {
+    let mut raw = [0u8; p::NODE_SIZE];
+    mem::read_bytes(at, &mut raw).then(|| parse_node(&raw)).and_then(|n| with_links(img, n))
+}
+
+/// The nodes of region `r` in one read, without their links; None when the region is not streamed in.
+pub fn region_nodes_bare(img: &Image, r: u32) -> Option<Vec<Node>> {
+    let (nodes, count) = region_nodes(img, r)?;
+    let mut raw = vec![0u8; count as usize * p::NODE_SIZE];
+    mem::read_bytes(nodes, &mut raw).then(|| raw.as_chunks().0.iter().map(parse_node).collect())
 }
 
 /// The address of a node's `k`th link in a region whose links start at `links`: the node's link base plus `k`
@@ -313,26 +328,6 @@ pub fn node(img: &Image, addr: u32) -> Option<Node> {
 pub fn nodes_near(img: &Image, pos: V3) -> Vec<Node> {
     let Some((nodes, count)) = region_at(pos).and_then(|r| region_nodes(img, r)) else { return Vec::new() };
     (0..count as usize).filter_map(|i| read_node(img, nodes + i * p::NODE_SIZE)).collect()
-}
-
-/// The road at each route point, from the point's node: a junction where three or more links meet, and the
-/// lanes of the link from the point before towards it. The street a node's name hash names is not known yet
-/// (evidence 2.1), so no point is known to be on a highway or in a tunnel. Also whether every node was read.
-pub fn road_points(img: &Image, addrs: &[u32]) -> (Vec<RoadPoint>, bool) {
-    let nodes: Vec<Option<Node>> = addrs.iter().map(|&a| node(img, a)).collect();
-    let complete = nodes.iter().all(Option::is_some);
-    let roads = (0..nodes.len())
-        .map(|i| {
-            let Some(n) = &nodes[i] else { return RoadPoint::default() };
-            let lanes = i
-                .checked_sub(1)
-                .and_then(|j| nodes[j].as_ref())
-                .and_then(|prev| prev.links.iter().find(|l| l.to == n.addr))
-                .map_or(0, |l| l.lanes_forward);
-            RoadPoint { junction: n.link_count >= p::JUNCTION_MIN_LINKS, lanes, ..RoadPoint::default() }
-        })
-        .collect();
-    (roads, complete)
 }
 
 #[cfg(test)]

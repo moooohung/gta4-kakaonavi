@@ -18,8 +18,6 @@ pub mod gps {
     pub const MAX_POINTS: usize = 0x9FF;
     /// Two candidates for the cumulative route length per point; the probe settles which.
     pub const CUMULATIVE: [usize; 2] = [0xFAAC, 0xFABC];
-    /// `u64` per point, the point's `CNodeAddress` in the low half (0x1DC4D0 reads it so).
-    pub const NODES: usize = 0x1_22C0;
     pub const STATE: usize = 0x2_F990;
     pub const ACTIVE: usize = 0x2_F991;
     pub const DEST: usize = 0x2_F9A0;
@@ -137,6 +135,14 @@ pub mod path {
     pub const LINK_FLAGS: usize = 0x14;
     pub const LINK_LANES_FORWARD: usize = 0x1B;
     pub const JUNCTION_MIN_LINKS: u8 = 3;
+    /// Node flags of roads no car drives (evidence 7.7): footpaths, boat routes (88.5% of them at sea level) and
+    /// nodes closed to traffic (0x5261280).
+    pub const NODE_FOOTPATH: u32 = 0x1000;
+    pub const NODE_WATER: u32 = 0x8;
+    pub const NODE_BLOCKED: u32 = 0x40;
+    /// The class of the freeways: 60 to 70 mph three-lane one-way carriageways, and their connectors (evidence
+    /// 7.7).
+    pub const FREEWAY_CLASS: u8 = 0;
     /// The node classes (`+0x2B`) nearest the car while it drove the GPS route of the 03:02 run (evidence 7.6);
     /// the footpath nodes seen have class 7, 10 or 12 and flag 0x1000.
     pub const ROAD_CLASSES: [u8; 2] = [1, 3];

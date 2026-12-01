@@ -110,15 +110,14 @@ impl Drive {
             calc: if calculating { 2 } else { 0 },
             dest,
             points: points.to_vec(),
-            nodes: vec![0; points.len()],
             ..Slot::default()
         };
-        self.log += &route_line(0, &slot, roads, false);
+        self.log += &route_line(0, &slot, &[], roads, false);
         self.log.push('\n');
     }
 
     fn clear_route(&mut self) {
-        self.log += &route_line(0, &Slot::default(), &[], false);
+        self.log += &route_line(0, &Slot::default(), &[], &[], false);
         self.log.push('\n');
     }
 
@@ -379,9 +378,10 @@ fn cues_at(r: &Replayed, at: V3) -> Vec<(u32, Event, Option<u32>)> {
 
 #[test]
 fn the_left_turns_the_game_listed_on_the_0302_drive_are_announced_from_its_turn_table() {
-    // Where the car turned left (evidence 7.6): at the route start, game code (5, 2), and later (4, 2).
+    // The junctions where the car turned left (evidence 7.6), each the route point after the one the game lists:
+    // at the route start, game code (5, 2), where the car turned +94°; later (4, 2), where the route bends +106°.
     for (file, turn) in
-        [("gta6-0302-left-at-start.log", [-3074.6, -6516.0, 0.0]), ("gta6-0302-left-turn.log", [-2335.9, -5784.9, 0.0])]
+        [("gta6-0302-left-at-start.log", [-3058.9, -6534.1, 0.0]), ("gta6-0302-left-turn.log", [-2327.3, -5767.1, 0.0])]
     {
         let log = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(file)).unwrap();
         let listed = cues_at(&replay_log(&log), turn);

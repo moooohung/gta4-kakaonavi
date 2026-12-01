@@ -254,10 +254,6 @@ impl Probe {
                         );
                     }
                 }
-                for k in [0, s.points.len() - 1] {
-                    let at = world::node(img, s.nodes[k]).map(|n| dist2d(n.pos, s.points[k]));
-                    line += &format!(" node{k}={:08X} node_to_point={at:?}", s.nodes[k]);
-                }
             }
             self.emit(key, line);
         }
