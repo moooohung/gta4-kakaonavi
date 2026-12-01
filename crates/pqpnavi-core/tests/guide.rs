@@ -1214,8 +1214,8 @@ fn a_route_the_game_moves_onto_the_next_lane_is_no_reroute() {
 #[test]
 fn a_turn_announced_before_a_detour_is_announced_again_after_the_reroute() {
     // From a GTA 6 run: past the cue of a turn the car left the route, the game rerouted it back, and the turn
-    // got no cue on the way back to it.
-    let route = build(&[leg(0.0, 400.0), turn(90.0, 300.0)]);
+    // got no cue on the way back to it. A second turn follows closely, so "이어서" names it.
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 60.0), turn(0.0, 300.0)]);
     let back = 17;
     let mut detour = trimmed(&route, back);
     detour.points.splice(0..0, [[15.0, 330.0, 0.0], [7.0, 335.0, 0.0]]);
@@ -1245,20 +1245,27 @@ fn a_turn_announced_before_a_detour_is_announced_again_after_the_reroute() {
         }
     }
     assert!(said.iter().any(|s| s.1 == Event::Recompute), "{said:?}");
-    assert!(said.iter().any(|s| s.1 == Event::TurnLeft && s.2.is_none() && s.0 < 30_000), "{said:?}");
-    assert!(said.iter().any(|s| s.1 == Event::TurnLeft && s.2.is_none() && s.0 >= 30_000), "{said:?}");
+    for event in [Event::TurnLeft, Event::AndThenTurnRight] {
+        assert!(said.iter().any(|s| s.1 == event && s.2.is_none() && s.0 < 30_000), "{said:?}");
+        assert!(said.iter().any(|s| s.1 == event && s.2.is_none() && s.0 >= 30_000), "{said:?}");
+    }
 }
 
 #[test]
-fn a_turn_cue_is_not_repeated_when_the_game_recalculates_the_same_route() {
+fn a_turn_cue_is_not_repeated_when_the_game_recalculates_the_same_road() {
+    // The game may return the road with its first points moved onto the next lane.
     let route = build(&[leg(0.0, 400.0), turn(90.0, 300.0)]);
     let mut guide = Guide::new(book(&[]), limits());
     let mut said = Vec::new();
     let mut along = 0.0f32;
     for t in (0..40_000).step_by(TICK_MS as usize) {
-        let shown = match (26_000..27_000).contains(&t) {
-            true => RouteState::Calculating { dest: route.dest },
-            false => RouteState::Ready(trimmed(&route, (along / STEP_M) as usize)),
+        let mut ahead = trimmed(&route, (along / STEP_M) as usize);
+        if t >= 27_000 {
+            ahead.points[1..3].iter_mut().for_each(|p| p[0] += 3.0);
+        }
+        let shown = match t {
+            26_000..27_000 => RouteState::Calculating { dest: route.dest },
+            _ => RouteState::Ready(ahead),
         };
         let snap = Snapshot {
             time_ms: 1_000 + t,
@@ -1271,7 +1278,7 @@ fn a_turn_cue_is_not_repeated_when_the_game_recalculates_the_same_route() {
             highway: false,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
-        along = (along + 12.0 * TICK_MS as f32 / 1000.0).min(390.0);
+        along = (along + 12.0 * TICK_MS as f32 / 1000.0).min(330.0);
     }
     let turn_cues = said.iter().filter(|s| s.1 == Event::TurnLeft && s.2.is_none()).count();
     assert_eq!(turn_cues, 1, "{said:?}");
