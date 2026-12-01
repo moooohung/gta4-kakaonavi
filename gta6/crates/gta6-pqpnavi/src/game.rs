@@ -1,6 +1,7 @@
 //! The worker thread: waits for the title image, then reads the game ten times a second, runs the brain and
 //! speaks its cues in the voice of the car the player drives.
 
+use crate::autodrive::{AutoDrive, Seen};
 use crate::gps::{self, Slot};
 use crate::mem::{self, Image};
 use crate::navi::{Brain, Car, Frame, cue_text, frame_line, route_line};
@@ -31,9 +32,11 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// Where the test pad is in a test run.
 #[derive(Clone, Copy, PartialEq)]
 enum PadPhase {
-    /// Pressing A until the player ped exists, then waiting `probe_after_ms` (if any) before the probe moves.
+    /// Pressing A until the player ped exists, then Auto Drive for `autodrive_ms` (if set), or waiting
+    /// `probe_after_ms` (if set) before the probe moves.
     FirstScreen {
         probe_after_ms: Option<u32>,
+        autodrive_ms: Option<u32>,
     },
     WaitProbe {
         start_at: u32,
@@ -41,6 +44,7 @@ enum PadPhase {
     Probe {
         start_at: u32,
     },
+    AutoDrive(AutoDrive),
     Done,
 }
 
@@ -76,7 +80,8 @@ fn launch(token: Option<&str>, pending: Option<&str>) -> Launch {
 
 /// `PqpNavi.test.ini`, read only in a game the runner started: probe dumps, the search for the game's clock, a
 /// trace of every tick, the voices folder, the test pad that gets past the first screen, and when after the
-/// player appears it makes its probe moves.
+/// player appears it makes its probe moves, or how long the game's Auto Drive drives (autodrive.rs); the game's
+/// own turn data logged raw; and when the run ends itself at the latest.
 struct TestIni {
     probe_every_ms: Option<u32>,
     clock_scan: bool,
@@ -84,6 +89,9 @@ struct TestIni {
     voices: Option<PathBuf>,
     pass_first_screen: bool,
     pad_probe_after_ms: Option<u32>,
+    autodrive_ms: Option<u32>,
+    turns: bool,
+    run_limit_ms: Option<u32>,
 }
 
 impl TestIni {
@@ -94,6 +102,9 @@ impl TestIni {
         voices: None,
         pass_first_screen: false,
         pad_probe_after_ms: None,
+        autodrive_ms: None,
+        turns: false,
+        run_limit_ms: None,
     };
 
     fn load(path: &Path) -> TestIni {
@@ -108,6 +119,9 @@ impl TestIni {
             voices: get("voices").map(PathBuf::from),
             pass_first_screen: get("pass_first_screen") != Some("0"),
             pad_probe_after_ms: get("pad_probe_after_ms").and_then(|v| v.parse().ok()),
+            autodrive_ms: get("autodrive_s").and_then(|v| v.parse::<u32>().ok()).map(|s| s * 1000),
+            turns: get("turns") == Some("1"),
+            run_limit_ms: get("run_limit_s").and_then(|v| v.parse::<u32>().ok()).map(|s| s * 1000),
         }
     }
 }
@@ -155,18 +169,25 @@ pub fn run(module: usize) {
     let voices = test.voices.clone().unwrap_or_else(|| dir.join("PqpNavi").join("voices"));
     let clock = Instant::now();
     let mut pad = match test.pass_first_screen {
-        true => PadPhase::FirstScreen { probe_after_ms: test.pad_probe_after_ms },
+        true => PadPhase::FirstScreen { probe_after_ms: test.pad_probe_after_ms, autodrive_ms: test.autodrive_ms },
         false => PadPhase::Done,
     };
+    let mut turns = test.turns.then(probe::TurnLog::default);
     while !STOP.load(Ordering::Relaxed) {
         std::thread::sleep(TICK);
         let now = clock.elapsed().as_millis() as u32;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if test.run_limit_ms.is_some_and(|limit| now >= limit) {
+                end_game(&format!("the run reached run_limit_s ({} s)", now / 1000));
+            }
             if pad != PadPhase::Done {
                 pad = test_pad(&img, pad, now);
             }
             if let Some(p) = &mut probe {
                 p.tick(&img, now);
+            }
+            if let Some(t) = &mut turns {
+                t.tick(&img, now);
             }
             let Some(player) = world::player(&img) else { return };
             navi.get_or_insert_with(|| Navi::start(&dir.join("PqpNavi.ini"), &voices, test.trace))
@@ -188,9 +209,29 @@ pub fn run(module: usize) {
 fn test_pad(img: &Image, phase: PadPhase, now: u32) -> PadPhase {
     let player = world::player(img);
     let next = match phase {
-        PadPhase::FirstScreen { probe_after_ms } if player.is_some() => {
+        PadPhase::FirstScreen { probe_after_ms, autodrive_ms } if player.is_some() => {
             log!("TESTPAD gt={now} player ped present; first screen passed");
-            probe_after_ms.map_or(PadPhase::Done, |after| PadPhase::WaitProbe { start_at: now + after })
+            match (autodrive_ms, probe_after_ms) {
+                (Some(ms), _) => PadPhase::AutoDrive(AutoDrive::new(now, ms)),
+                (None, Some(after)) => PadPhase::WaitProbe { start_at: now + after },
+                (None, None) => PadPhase::Done,
+            }
+        }
+        PadPhase::AutoDrive(mut drive) => {
+            let seen = player.as_ref().map(|p| Seen {
+                in_car: p.vehicle.is_some(),
+                pos: p.vehicle.as_ref().map_or(p.pos, |v| v.pos),
+                route: (0..SLOT_COUNT).any(|i| gps::read_slot(img, i).is_some_and(|s| s.ready())),
+            });
+            let step = drive.tick(now, seen);
+            testpad::set(Some(step.pad));
+            if let Some(note) = &step.note {
+                log!("AUTODRIVE gt={now} {note}");
+            }
+            if let Some(end) = &step.end {
+                end_game(end);
+            }
+            PadPhase::AutoDrive(drive)
         }
         PadPhase::FirstScreen { .. } => {
             testpad::set(Some(testpad::first_screen(now)));
@@ -227,6 +268,55 @@ fn test_pad(img: &Image, phase: PadPhase, now: u32) -> PadPhase {
         log!("TESTPAD gt={now} done; pad disconnected");
     }
     next
+}
+
+/// Ends a test run's game without saving: Foxhound first when it started this process (so it does not come back
+/// to its window), then this process. The runner, which waits for both, then puts the user's files and saves back.
+fn end_game(why: &str) -> ! {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    log!("RUN END {why}; ending the game so the runner restores the user's files");
+    testpad::set(None);
+    gps::unmute();
+    match parent_process() {
+        Some((pid, name)) if name.eq_ignore_ascii_case("Foxhound.exe") => {
+            let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            let ended = !h.is_null() && unsafe { TerminateProcess(h, 0) } != 0;
+            if !h.is_null() {
+                unsafe { CloseHandle(h) };
+            }
+            log!("RUN END parent {name} pid={pid} ended={ended}");
+        }
+        other => log!("RUN END parent {other:?} left running"),
+    }
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unreachable!("TerminateProcess on the current process returned")
+}
+
+/// This process's parent: its id and executable name.
+fn parent_process() -> Option<(u32, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut e: PROCESSENTRY32W = unsafe { core::mem::zeroed() };
+    e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snap, &mut e) } != 0;
+    while ok {
+        let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+        entries.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..len])));
+        ok = unsafe { Process32NextW(snap, &mut e) } != 0;
+    }
+    unsafe { CloseHandle(snap) };
+    let me = unsafe { GetCurrentProcessId() };
+    let parent = entries.iter().find(|(pid, _, _)| *pid == me)?.1;
+    entries.into_iter().find(|(pid, _, _)| *pid == parent).map(|(pid, _, name)| (pid, name))
 }
 
 fn game_focused() -> bool {

@@ -337,6 +337,71 @@ impl Probe {
     }
 }
 
+/// The arrays behind each slot's point count that hold the game's own turn-by-turn data, as (name, count offset,
+/// pointer offset, entry size, entries shown): 0x2A777E0 reads 16-byte turns from the slot's point block
+/// (`slot+0x10`), count at +0x74 and pointer at +0x78 of it, and the slot copy 0x2A79990 copies those and a list
+/// of 0x50-byte entries at +0x84/+0x88. Both bases are logged until the runs settle which is meant.
+const TURN_ARRAYS: [(&str, usize, usize, usize, usize); 4] = [
+    ("s74", 0x74, 0x78, 0x10, 48),
+    ("s84", 0x84, 0x88, 0x10, 48),
+    ("s94", 0x94, 0x98, 0x50, 16),
+    ("s64", 0x64, 0x68, 0x10, 16),
+];
+/// Counts above this are not arrays.
+const TURN_COUNT_MAX: u32 = 4_096;
+const TURNS_EVERY_MS: u32 = 500;
+
+/// Logs each slot's turn arrays and the distances at `NEXT_TURN_M` raw (`TURNS` lines, words in hex), when
+/// they change and at most every `TURNS_EVERY_MS`, to be read against the `ROUTE` points and the car.
+#[derive(Default)]
+pub struct TurnLog {
+    last: [String; g::SLOT_COUNT],
+    at: [u32; g::SLOT_COUNT],
+}
+
+impl TurnLog {
+    pub fn tick(&mut self, img: &Image, now: u32) {
+        for i in 0..g::SLOT_COUNT {
+            if now.wrapping_sub(self.at[i]) < TURNS_EVERY_MS {
+                continue;
+            }
+            let Some(line) = gps::slot_base(img, i).map(turns_line) else { continue };
+            if line != self.last[i] {
+                log!("TURNS gt={now} slot={i} {line}");
+                (self.last[i], self.at[i]) = (line, now);
+            }
+        }
+    }
+}
+
+fn turns_line(base: usize) -> String {
+    let points = mem::read::<i32>(base + g::COUNT).unwrap_or(0);
+    let next = [0, 4, 8].map(|o| mem::read::<f32>(base + g::NEXT_TURN_M + o).unwrap_or(f32::NAN));
+    let mut line = format!("n={points} next=[{:.1},{:.1},{:.1}]", next[0], next[1], next[2]);
+    for (name, count_at, ptr_at, size, shown) in TURN_ARRAYS {
+        let count = mem::read::<u32>(base + count_at).unwrap_or(0);
+        line += &format!(" {name}={count}");
+        if count == 0 || count > TURN_COUNT_MAX {
+            continue;
+        }
+        let Some(ptr) = mem::ptr(base + ptr_at) else {
+            line += "@null";
+            continue;
+        };
+        let mut words = vec![0u32; (count as usize).min(shown) * size / 4];
+        if !mem::read_bytes(ptr, gps::bytes_of_mut(&mut words)) {
+            line += "@unreadable";
+            continue;
+        }
+        let entries: Vec<String> = words
+            .chunks(size / 4)
+            .map(|e| e.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "))
+            .collect();
+        line += &format!(":[{}]", entries.join("|"));
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

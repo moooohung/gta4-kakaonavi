@@ -2,6 +2,7 @@
 //! the car and the roads from the title image and speaks KakaoNavi-style Korean guidance with the shared
 //! `pqpnavi-core` guide.
 
+mod autodrive;
 mod game;
 pub mod gps;
 mod mem;
