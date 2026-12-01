@@ -680,7 +680,8 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
         {
             let turn = turn_at(route, j, DIRECTION_SPAN_M * 2.0);
             out.retain(|m| !(m.index >= j && m.index <= e));
-            let given = route.turns.iter().flatten().find(|t| (j..=e).contains(&t.index));
+            // The game may list the exit a point or two past the junction; a later turn on the stretch is not it.
+            let given = route.turns.iter().flatten().filter(|t| (j..=e).contains(&t.index)).min_by_key(|t| t.index);
             let roads = groups.iter().position(|g| g.contains(&j)).and_then(|g| route.junctions.get(g));
             let left = match (given, roads.and_then(exit_event)) {
                 (Some(t), _) => t.side == Side::Left,
