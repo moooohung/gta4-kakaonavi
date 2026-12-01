@@ -243,26 +243,26 @@ fn each_listed_kind_and_side_becomes_its_cue() {
         given(40, TurnKind::UTurn, Side::Left),
         given(99, TurnKind::Turn, Side::Left),
     ]);
-    let events: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let events: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(events, [Event::TurnRight, Event::KeepLeft, Event::ExitRight, Event::UTurn]);
 }
 
 #[test]
 fn highway_entries_and_exits_still_come_from_the_fast_stretches_with_a_game_turn_list() {
     let mut route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), turn(-40.0, 300.0)]);
-    let shape: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let shape: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(shape, [Event::HighwayEnter, Event::ExitRight]);
     route.turns = Some(Vec::new());
-    let listed: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let listed: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(listed, shape);
 }
 
 #[test]
 fn a_highway_exit_takes_the_side_of_the_game_turn_at_it() {
     let mut route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), turn(-40.0, 300.0)]);
-    let exit = maneuvers(&route).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
+    let exit = maneuvers(&route, |_| true).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
     route.turns = Some(vec![given(exit, TurnKind::Turn, Side::Left)]);
-    let events: Vec<(usize, Event)> = maneuvers(&route).iter().map(|m| (m.index, m.event)).collect();
+    let events: Vec<(usize, Event)> = maneuvers(&route, |_| true).iter().map(|m| (m.index, m.event)).collect();
     assert!(events.contains(&(exit, Event::ExitLeft)), "{events:?}");
     assert!(!events.iter().any(|(_, e)| *e == Event::ExitRight), "{events:?}");
 }
@@ -270,9 +270,9 @@ fn a_highway_exit_takes_the_side_of_the_game_turn_at_it() {
 #[test]
 fn a_highway_exit_takes_the_side_of_the_game_turn_nearest_it_not_a_later_one() {
     let mut route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), fast(turn(-40.0, 100.0)), leg(-40.0, 300.0)]);
-    let exit = maneuvers(&route).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
+    let exit = maneuvers(&route, |_| true).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
     route.turns = Some(vec![given(exit + 2, TurnKind::Turn, Side::Right), given(exit, TurnKind::Turn, Side::Left)]);
-    let events: Vec<(usize, Event)> = maneuvers(&route).iter().map(|m| (m.index, m.event)).collect();
+    let events: Vec<(usize, Event)> = maneuvers(&route, |_| true).iter().map(|m| (m.index, m.event)).collect();
     assert!(events.contains(&(exit, Event::ExitLeft)), "{events:?}");
     assert!(!events.iter().any(|(_, e)| *e == Event::ExitRight), "{events:?}");
 }
@@ -280,10 +280,10 @@ fn a_highway_exit_takes_the_side_of_the_game_turn_nearest_it_not_a_later_one() {
 #[test]
 fn a_highway_entry_replaces_only_the_game_turn_at_its_ramp() {
     let mut route = build(&[leg(0.0, 400.0), lanes(fast(leg(0.0, 800.0)), 2)]);
-    let enter = maneuvers(&route).iter().find(|m| m.event == Event::HighwayEnter).unwrap().index;
+    let enter = maneuvers(&route, |_| true).iter().find(|m| m.event == Event::HighwayEnter).unwrap().index;
     route.roads[enter - 2].lanes = 2;
     route.turns = Some(vec![given(enter - 2, TurnKind::Turn, Side::Right), given(enter, TurnKind::Turn, Side::Left)]);
-    let points = maneuvers(&route);
+    let points = maneuvers(&route, |_| true);
     let events: Vec<(usize, Event)> = points.iter().map(|m| (m.index, m.event)).collect();
     assert_eq!(events, [(enter - 2, Event::TurnRight), (enter, Event::HighwayEnter)]);
     assert_eq!(points[0].lanes, 2);
@@ -296,13 +296,13 @@ fn a_crossing_the_gps_draws_as_a_zigzag_is_one_maneuver_the_way_the_road_goes() 
         &[[940.0, 0.0], [1001.2, 113.6], [1086.1, 247.1], [1098.0, 247.1], [1099.2, 321.9], [1100.0, 400.0]],
         &[2, 3],
     );
-    let events: Vec<Event> = maneuvers(&bear_left).iter().map(|m| m.event).collect();
+    let events: Vec<Event> = maneuvers(&bear_left, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(events, [Event::KeepLeft]);
     let left_then_right = logged_route(
         &[[966.0, -200.0], [966.0, -84.9], [966.0, -7.1], [941.9, 14.4], [949.0, 16.2], [993.5, 95.9], [1020.0, 150.0]],
         &[2, 3, 4],
     );
-    let events: Vec<Event> = maneuvers(&left_then_right).iter().map(|m| m.event).collect();
+    let events: Vec<Event> = maneuvers(&left_then_right, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(events, [Event::KeepLeft, Event::TurnRight]);
 }
 
@@ -316,7 +316,7 @@ fn at_junction(bend: f32, roads: Option<(f32, &[f32])>) -> Vec<Event> {
         let roads = JunctionGeometry::new(unit(0.0), unit(selected), others.iter().map(|&d| unit(d)).collect());
         route.junctions = Junctions::for_route(&route, vec![(1, roads.unwrap())]).unwrap();
     }
-    maneuvers(&route).iter().map(|m| m.event).collect()
+    maneuvers(&route, |_| true).iter().map(|m| m.event).collect()
 }
 
 #[test]
@@ -358,11 +358,11 @@ fn a_junction_whose_roads_are_unknown_is_judged_by_the_route_bend() {
 fn a_highway_exit_is_on_the_side_of_the_road_that_continues_the_highway() {
     // The exit bends 10 degrees left, the highway 30 degrees left: the exit leaves on the right.
     let mut route = build(&[fast(leg(0.0, 400.0)), turn(10.0, 200.0)]);
-    let exit: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let exit: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(exit, [Event::ExitLeft]);
     let roads = JunctionGeometry::new(unit(0.0), unit(10.0), vec![unit(30.0)]).unwrap();
     route.junctions = Junctions::for_route(&route, vec![(20, roads)]).unwrap();
-    let exit: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let exit: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(exit, [Event::ExitRight]);
 }
 
@@ -536,6 +536,14 @@ fn a_fork_the_voice_cannot_say_leaves_the_keep_at_its_junction() {
     let said = drive(&route, &book(&[349]), CITY);
     assert_eq!(phrases(&said, Event::KeepRight), [vec![104, 304], vec![102, 304], vec![101, 304]]);
     assert!(phrases(&said, Event::Overpass).is_empty(), "{:?}", events(&said));
+}
+
+#[test]
+fn the_maneuvers_listed_for_a_voice_keep_the_turn_at_a_fork_it_cannot_say() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(-35.0, 300.0)]);
+    route.forks = fork(70, Structure::Overpass, Fork::Beside(Side::Right));
+    let events: Vec<Event> = maneuvers(&route, |id| id != 349).iter().map(|m| m.event).collect();
+    assert_eq!(events, [Event::KeepRight]);
 }
 
 #[test]

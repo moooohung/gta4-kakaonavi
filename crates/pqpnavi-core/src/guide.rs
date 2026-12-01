@@ -703,15 +703,15 @@ fn group_turn(route: &Route, group: &[usize]) -> f32 {
     }
 }
 
-/// The route's maneuvers in route order, for a voice that can say every fork cue: see `maneuvers_for`.
-pub fn maneuvers(route: &Route) -> Vec<Point> {
-    maneuvers_for(route, |_| true)
+/// A voice with the phrases `has` names can say the cue of fork `f`.
+fn says_fork(f: &GivenFork, has: &impl Fn(u16) -> bool) -> bool {
+    compose_with(f.structure.event(), When::Now, Detail::Fork(f.fork), has).is_some()
 }
 
-/// The route's maneuvers in route order: the game's own turns where it lists them, else turns at junctions;
-/// joining or leaving a highway; and the forks before tunnels, overpasses and underpasses `says` can be said
-/// of, in place of the maneuver at their place.
-pub fn maneuvers_for(route: &Route, says: impl Fn(&GivenFork) -> bool) -> Vec<Point> {
+/// The route's maneuvers in route order, for a voice with the phrases `has` names: the game's own turns where it
+/// lists them, else turns at junctions; joining or leaving a highway; and the forks before tunnels, overpasses
+/// and underpasses the voice can say, in place of the maneuver at their place.
+pub fn maneuvers(route: &Route, has: impl Fn(u16) -> bool) -> Vec<Point> {
     let p = &route.points;
     let cum = cumulative(p);
     let groups = junction_groups(route);
@@ -778,7 +778,7 @@ pub fn maneuvers_for(route: &Route, says: impl Fn(&GivenFork) -> bool) -> Vec<Po
             out.push(at(j, event, turn, route.road(j).lanes));
         }
     }
-    for f in route.forks.iter().filter(|f| f.index < p.len() && says(f)) {
+    for f in route.forks.iter().filter(|f| f.index < p.len() && says_fork(f, &has)) {
         out.retain(|m| !same_place(&groups, m.index, f.index));
         let turn = turn_at(route, f.index, DIRECTION_SPAN_M);
         out.push(Point {
@@ -1394,13 +1394,9 @@ impl Guide {
             return out;
         }
         // A fork cue the voice cannot say leaves the maneuver at the fork, and the structure's own cue, as they were.
-        let forks: Vec<GivenFork> = route
-            .forks
-            .iter()
-            .filter(|f| self.utter_with(f.structure.event(), When::Now, Detail::Fork(f.fork)).is_some())
-            .copied()
-            .collect();
-        let mans = maneuvers_for(route, |f| forks.contains(f));
+        let has = |id: u16| self.book.contains_key(&id);
+        let forks: Vec<GivenFork> = route.forks.iter().filter(|f| says_fork(f, &has)).copied().collect();
+        let mans = maneuvers(route, has);
         let ahead: Vec<&Point> = mans.iter().filter(|m| m.index > at.seg).collect();
         let next_key = ahead.first().map(|m| Key::new(m.node, m.event, None));
         if self.next_maneuver.is_some() && self.next_maneuver != next_key {

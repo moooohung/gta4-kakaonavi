@@ -674,7 +674,7 @@ mod tests {
 
     fn events(slot: &Slot, roads: &SlotRoads) -> Vec<Event> {
         let RouteState::Ready(r) = route_state(Some(slot), roads) else { panic!("no route") };
-        maneuvers(&r).iter().map(|m| m.event).collect()
+        maneuvers(&r, |_| true).iter().map(|m| m.event).collect()
     }
 
     #[test]

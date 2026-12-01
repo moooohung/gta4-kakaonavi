@@ -638,7 +638,7 @@ mod tests {
     }
 
     fn events(route: &Route) -> Vec<Event> {
-        maneuvers(route).iter().map(|m| m.event).collect()
+        maneuvers(route, |_| true).iter().map(|m| m.event).collect()
     }
 
     /// North to a junction at 0,100 (node 1), then the route's road 10 degrees right (node 2) and another road 40
