@@ -277,24 +277,21 @@ fn parse_node(raw: &[u8; p::NODE_SIZE]) -> Node {
     }
 }
 
-/// `node` with its links; None when a link index is impossible.
+/// `node` with all its links; None when they cannot all be read: its region's link array is unreadable, a link
+/// lies outside that array, or a link's bytes cannot be read.
 pub fn with_links(img: &Image, mut node: Node) -> Option<Node> {
-    let links_at = region(img, node.addr & 0xFFFF).and_then(|reg| mem::ptr(reg + p::REGION_LINKS));
-    let addrs: Vec<usize> = match links_at {
-        None => Vec::new(),
-        Some(at) => (0..node.link_count).map(|k| link_at(at, node.link_base, k)).collect::<Option<_>>()?,
-    };
-    node.links = addrs
-        .into_iter()
-        .filter_map(|at| {
+    let reg = region(img, node.addr & 0xFFFF)?;
+    let (links, count) = (mem::ptr(reg + p::REGION_LINKS)?, mem::read::<u16>(reg + p::REGION_LINK_COUNT)?);
+    node.links = (0..node.link_count)
+        .map(|k| {
             let mut l = [0u8; p::LINK_SIZE];
-            mem::read_bytes(at, &mut l).then(|| Link {
+            mem::read_bytes(link_at(links, count, node.link_base, k)?, &mut l).then(|| Link {
                 to: u32::from_le_bytes(l[p::LINK_TO..p::LINK_TO + 4].try_into().unwrap()),
                 flags: u32::from_le_bytes(l[p::LINK_FLAGS..p::LINK_FLAGS + 4].try_into().unwrap()),
                 lanes_forward: l[p::LINK_LANES_FORWARD],
             })
         })
-        .collect();
+        .collect::<Option<_>>()?;
     Some(node)
 }
 
@@ -310,10 +307,10 @@ pub fn region_nodes_bare(img: &Image, r: u32) -> Option<Vec<Node>> {
     mem::read_bytes(nodes, &mut raw).then(|| raw.as_chunks().0.iter().map(parse_node).collect())
 }
 
-/// The address of a node's `k`th link in a region whose links start at `links`: the node's link base plus `k`
-/// entries in. None for a negative index or an address past the end of memory, which no real node has.
-fn link_at(links: usize, base: i16, k: u8) -> Option<usize> {
-    let index = usize::try_from(i32::from(base) + i32::from(k)).ok()?;
+/// The address of a node's `k`th link in a region whose `count` links start at `links`: the node's link base plus
+/// `k` entries in. None for an index outside the region's links, which a node read stale or torn can hold.
+fn link_at(links: usize, count: u16, base: i16, k: u8) -> Option<usize> {
+    let index = usize::try_from(i32::from(base) + i32::from(k)).ok().filter(|&i| i < usize::from(count))?;
     links.checked_add(index.checked_mul(p::LINK_SIZE)?)
 }
 
@@ -375,13 +372,16 @@ mod tests {
     }
 
     #[test]
-    fn a_link_index_below_zero_or_past_the_address_space_gives_no_address() {
-        assert_eq!(link_at(0x1000, 2, 1), Some(0x1000 + 3 * p::LINK_SIZE));
-        assert_eq!(link_at(0x1000, -1, 1), Some(0x1000));
-        assert_eq!(link_at(0x1000, -2, 1), None);
-        assert_eq!(link_at(0x1000, i16::MIN, 255), None);
-        assert_eq!(link_at(usize::MAX - 8, 0, 1), None);
-        assert_eq!(link_at(usize::MAX - 8, i16::MAX, 255), None);
+    fn a_link_index_outside_the_regions_links_or_past_the_address_space_gives_no_address() {
+        assert_eq!(link_at(0x1000, 4, 2, 1), Some(0x1000 + 3 * p::LINK_SIZE));
+        assert_eq!(link_at(0x1000, 4, -1, 1), Some(0x1000));
+        assert_eq!(link_at(0x1000, 4, -2, 1), None);
+        assert_eq!(link_at(0x1000, 4, i16::MIN, 255), None);
+        // A stale node's base past its region's 4 links, which would read another array's bytes as links.
+        assert_eq!(link_at(0x1000, 4, 3, 1), None);
+        assert_eq!(link_at(0x1000, 0, 0, 0), None);
+        assert_eq!(link_at(usize::MAX - 8, 2, 0, 1), None);
+        assert_eq!(link_at(usize::MAX - 8, u16::MAX, i16::MAX, 255), None);
     }
 
     #[test]

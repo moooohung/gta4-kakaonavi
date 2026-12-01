@@ -122,6 +122,8 @@ pub mod path {
     pub const REGION_NODES: usize = 0x00;
     pub const REGION_NODE_COUNT: usize = 0x08;
     pub const REGION_LINKS: usize = 0x10;
+    /// u16; in `nodes1396..1398` it is 26, 28 and 38, the link block's size over `LINK_SIZE` (evidence 2.1).
+    pub const REGION_LINK_COUNT: usize = 0x18;
     pub const NODE_SIZE: usize = 0x34;
     pub const NODE_FLAGS: usize = 0x0C;
     pub const NODE_ADDRESS: usize = 0x14;

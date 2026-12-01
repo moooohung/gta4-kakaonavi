@@ -38,6 +38,11 @@ pub struct GameTurn {
 }
 
 impl GameTurn {
+    /// Points from `index` to the junction in driving order.
+    fn step(self) -> u32 {
+        u32::from(self.flag != 1)
+    }
+
     /// The maneuver as the guide takes it, at its junction's point counted from route point `from`; None for an
     /// entry that is invalid, no maneuver, or before `from`.
     fn given(self, from: usize) -> Option<GivenTurn> {
@@ -53,7 +58,7 @@ impl GameTurn {
             2 => Side::Left,
             _ => return None,
         };
-        let junction = self.index as usize + usize::from(self.flag != 1);
+        let junction = self.index.wrapping_add(self.step()) as usize;
         Some(GivenTurn { index: junction.checked_sub(from)?, kind, side })
     }
 }
@@ -75,8 +80,11 @@ impl Slot {
         if reversed {
             let last = self.points.len() - 1;
             self.points.reverse();
+            // The junction is what flips, not the entry's own point; stepping back after lets `given` step onto
+            // it again. A junction flipped onto the first point leaves u32::MAX, which `given` wraps back to 0.
             for t in self.turns.iter_mut().flatten() {
-                t.index = (last as u32).wrapping_sub(t.index);
+                let junction = (last as u32).wrapping_sub(t.index.wrapping_add(t.step()));
+                t.index = junction.wrapping_sub(t.step());
             }
         }
         reversed
@@ -272,11 +280,22 @@ mod tests {
         // The car is past point 3: the left turn listed at point 1 has its junction at point 2, behind it; the
         // right turn listed at point 3 has its junction at point 4, next.
         assert_eq!(r.turns, Some(vec![GivenTurn { index: 1, kind: TurnKind::Turn, side: Side::Right }]));
-        let mut reversed = Slot { turns: Some(vec![turn(1, 2, 5, 2)]), ..s.clone() };
+        // Stored the other way round, the entries keep naming the point before their junction in the stored
+        // order: the junction of a flag-2 entry at stored point 1 is stored point 2, and a flag-1 entry's is its
+        // own point. Once oriented, each turn must land on its junction's position.
+        let mut reversed = Slot { turns: Some(vec![turn(1, 2, 5, 2), turn(3, 1, 4, 1)]), ..s.clone() };
         reversed.points.reverse();
+        let junctions = [reversed.points[2], reversed.points[3]];
         reversed.orient();
         let RouteState::Ready(r) = route_state(Some(&reversed), &[], [1.0, 50.0, 0.0]) else { panic!("not ready") };
-        assert_eq!(r.turns, Some(vec![GivenTurn { index: 5, kind: TurnKind::Turn, side: Side::Left }]));
+        let at: Vec<V3> = r.turns.unwrap().iter().map(|t| r.points[t.index]).collect();
+        assert_eq!(at, junctions);
+        // A junction flipped onto the first point stays there.
+        let mut first = Slot { turns: Some(vec![turn(4, 2, 5, 2)]), ..s.clone() };
+        first.points.reverse();
+        first.orient();
+        let RouteState::Ready(r) = route_state(Some(&first), &[], [1.0, 50.0, 0.0]) else { panic!("not ready") };
+        assert_eq!(r.turns, Some(vec![GivenTurn { index: 0, kind: TurnKind::Turn, side: Side::Left }]));
         // Without a turn table the guide reads turns from the route's shape.
         let RouteState::Ready(r) = route_state(Some(&slot(&points, [0.0, 510.0, 0.0])), &[], [0.0; 3]) else {
             panic!("not ready")
