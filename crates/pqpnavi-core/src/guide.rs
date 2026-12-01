@@ -937,16 +937,12 @@ fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
     best
 }
 
-/// Route `new` takes another path near the car than `old`.
-fn changed(old: &[V3], new: &[V3]) -> bool {
-    !old.is_empty()
-        && new.iter().skip(1).take(REROUTE_WINDOW).any(|p| !old.iter().any(|o| dist2d(*o, *p) < SAME_NODE_M))
-}
-
 /// The game rerouted the car at `pos`: it had left route `old`, and `new` takes another path near it. A game
 /// also moves a route's first points as the car drives along it, which is no reroute.
 fn rerouted(old: &[V3], new: &[V3], pos: V3) -> bool {
-    changed(old, new) && progress(old, &cumulative(old), pos).off_m > LEFT_ROUTE_M
+    !old.is_empty()
+        && progress(old, &cumulative(old), pos).off_m > LEFT_ROUTE_M
+        && new.iter().skip(1).take(REROUTE_WINDOW).any(|p| !old.iter().any(|o| dist2d(*o, *p) < SAME_NODE_M))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1221,7 +1217,7 @@ impl Guide {
     /// A new route leads the car to its maneuvers anew, so they are announced again; the destination's and the
     /// road's cues stand.
     fn forget_maneuver_cues(&mut self) {
-        self.played.retain(|k| k.event.and_then().is_none());
+        self.played.retain(|k| k.event.and_then().is_none() && k.event.and_then_of().is_none());
     }
 
     fn track(&mut self, route: &Route, pos: V3, now: u32) {
@@ -1231,12 +1227,10 @@ impl Guide {
             self.dest = Some(route.dest);
             self.announce(Event::Start, now);
             self.continue_since = Some(now);
-        } else if self.recalculating {
-            if changed(&self.last_points, &route.points) {
-                self.forget_maneuver_cues();
-            }
         } else if !self.arrived && rerouted(&self.last_points, &route.points, pos) {
-            self.recompute(now);
+            if !self.recalculating {
+                self.recompute(now);
+            }
             self.forget_maneuver_cues();
         }
         self.recalculating = false;
