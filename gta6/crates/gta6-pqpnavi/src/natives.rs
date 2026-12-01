@@ -874,6 +874,21 @@ impl VehiclePool {
     }
 }
 
+/// Test runs: the world position of every vehicle of `model` in the vehicle pool, read from memory only; None when
+/// the pool does not have the expected layout.
+pub fn vehicles_of_model(image: &Image, model: u64) -> Option<Vec<V3>> {
+    let pool = VehiclePool::read(image.base)?;
+    let states = pool.slot_states()?;
+    Some(
+        states
+            .into_iter()
+            .enumerate()
+            .filter(|&(slot, state)| pool.holds(slot, state, model))
+            .filter_map(|(slot, _)| world::position(pool.entity(slot)))
+            .collect(),
+    )
+}
+
 /// How far from the requested point a new vehicle of the model may stand and still count as ours. The request
 /// asks for a 3 m placement radius (`+0x54`, gta6master); z is left out because 0x4AB8920 moves the point to
 /// the ground (0xFDBA70).

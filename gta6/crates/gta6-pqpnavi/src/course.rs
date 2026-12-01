@@ -329,7 +329,19 @@ fn spawn(img: &Image, clock: &Clock, name: &str) -> Option<(ScriptRef, V3, f32, 
             Some((car, at, heading, key))
         }
         Err(e) => {
-            log!("COURSE {} spawn failed: {e}; course ends", clock.at());
+            let nearest =
+                natives::vehicles_of_model(img, key).map_or("the vehicle pool is unreadable".to_owned(), |cars| {
+                    let mut cars: Vec<(f32, V3)> = cars.into_iter().map(|p| (dist2d(p, at), p)).collect();
+                    cars.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let shown: Vec<String> =
+                        cars.iter().take(5).map(|(d, p)| format!("{d:.1} m at {}", v3(*p))).collect();
+                    format!(
+                        "{} vehicles of the model in the pool; nearest the spawn point: [{}]",
+                        cars.len(),
+                        shown.join("; ")
+                    )
+                });
+            log!("COURSE {} spawn failed: {e}; {nearest}; course ends", clock.at());
             None
         }
     }
