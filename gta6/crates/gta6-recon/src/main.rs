@@ -44,6 +44,8 @@ fn main() {
         "disp" => cmd_disp(&dir, &args[1..]),
         "lsns-match" => cmd_lsns_match(&dir, &args[1], &args[2]),
         "nodes-dump" => cmd_nodes_dump(&dir, &args[1]),
+        "course-route" => cmd_course_route(&dir, &args[1], &args[2]),
+        "course-scan" => cmd_course_scan(&dir, &args[1..]),
         "map-check" => cmd_map_check(&dir, &args[1], &args[2..]),
         "rpf-dump-all" => cmd_rpf_dump_all(&dir, &args[1], Path::new(&args[2])),
         "func" => {
@@ -1417,6 +1419,267 @@ fn cmd_nodes_dump(dir: &Path, out_path: &str) {
         .unwrap();
     }
     println!("{} nodes -> {out_path}", nodes.len());
+}
+
+/// The car road graph: nodes without the footpath flag (`0x1000`) or the blocked flag (`0x40`, evidence 2.1), and
+/// each link a car may take from its node (`+0x1B` lanes, link flag 4 clear), with its length.
+struct RoadGraph {
+    nodes: Vec<RoadNode>,
+    next: Vec<Vec<(usize, f64)>>,
+}
+
+const FOOTPATH: u32 = 0x1000;
+const NODE_BLOCKED: u32 = 0x40;
+const LINK_BLOCKED: u32 = 4;
+/// Class of the 70/60/65 mph three-lane one-way carriageways (`nodes-dump`, speed `+0x24`).
+const FREEWAY_CLASS: u8 = 0;
+
+fn car_node(n: &RoadNode) -> bool {
+    n.flags & (FOOTPATH | NODE_BLOCKED) == 0
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f64 {
+    f64::from(a[0] - b[0]).hypot(f64::from(a[1] - b[1]))
+}
+
+/// The heading from `a` to `b` in the game's convention: 0 along +y, counter-clockwise, degrees.
+fn bearing(a: [f32; 3], b: [f32; 3]) -> f64 {
+    f64::from(a[0] - b[0]).atan2(f64::from(b[1] - a[1])).to_degrees()
+}
+
+/// `d` in [-180, 180): positive turns left.
+fn wrap(d: f64) -> f64 {
+    (d + 540.0).rem_euclid(360.0) - 180.0
+}
+
+impl RoadGraph {
+    fn new(nodes: Vec<RoadNode>) -> Self {
+        let index: std::collections::HashMap<u32, usize> =
+            nodes.iter().enumerate().filter(|(_, n)| car_node(n)).map(|(i, n)| (n.addr, i)).collect();
+        let next = nodes
+            .iter()
+            .map(|n| {
+                if !car_node(n) {
+                    return Vec::new();
+                }
+                n.out
+                    .iter()
+                    .filter(|l| l.2 > 0 && l.3 & LINK_BLOCKED == 0)
+                    .filter_map(|l| index.get(&l.0).map(|&j| (j, dist2(n.pos, nodes[j].pos))))
+                    .collect()
+            })
+            .collect();
+        RoadGraph { nodes, next }
+    }
+
+    /// The quickest path by each node's speed limit, as node indices.
+    fn path(&self, from: usize, to: usize) -> Option<Vec<usize>> {
+        use std::cmp::Reverse;
+        let mut cost = vec![f64::INFINITY; self.nodes.len()];
+        let mut prev = vec![usize::MAX; self.nodes.len()];
+        let mut heap = std::collections::BinaryHeap::new();
+        cost[from] = 0.0;
+        heap.push(Reverse((0f64.to_bits(), from)));
+        while let Some(Reverse((c, i))) = heap.pop() {
+            let c = f64::from_bits(c);
+            if c > cost[i] {
+                continue;
+            }
+            if i == to {
+                break;
+            }
+            let speed = f64::from(self.nodes[i].speed).max(5.0);
+            for &(j, len) in &self.next[i] {
+                let nc = c + len / speed;
+                if nc < cost[j] {
+                    cost[j] = nc;
+                    prev[j] = i;
+                    heap.push(Reverse((nc.to_bits(), j)));
+                }
+            }
+        }
+        if cost[to].is_infinite() {
+            return None;
+        }
+        let mut path = vec![to];
+        while *path.last().unwrap() != from {
+            path.push(prev[*path.last().unwrap()]);
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// What a driver meets along `path` starting with heading `heading`: (metres from the start, node index, what).
+    /// A turn is a heading change of 30° or more between 20 m before and 20 m after a junction node; a keep is a
+    /// junction the path leaves within 30° while another forward branch leaves within 50°.
+    fn events(&self, path: &[usize], heading: f64) -> Vec<(f64, usize, String)> {
+        let pts: Vec<[f32; 3]> = path.iter().map(|&i| self.nodes[i].pos).collect();
+        let mut cum = vec![0.0];
+        for w in pts.windows(2) {
+            cum.push(cum.last().unwrap() + dist2(w[0], w[1]));
+        }
+        let back = |k: usize| (0..k).rev().find(|&b| cum[k] - cum[b] >= 20.0).unwrap_or(0);
+        let ahead = |k: usize| (k + 1..pts.len()).find(|&f| cum[f] - cum[k] >= 20.0).unwrap_or(pts.len() - 1);
+        let mut out = Vec::new();
+        let first = bearing(pts[0], pts[ahead(0)]);
+        if wrap(first - heading).abs() > 135.0 {
+            out.push((0.0, path[0], format!("uturn-start (path {first:.0}, car {heading:.0})")));
+        }
+        let mut last_turn: Option<(f64, f64)> = None;
+        for k in 1..pts.len() - 1 {
+            let (n, before) = (&self.nodes[path[k]], &self.nodes[path[k - 1]]);
+            if before.class != FREEWAY_CLASS && n.class == FREEWAY_CLASS {
+                out.push((cum[k], path[k], format!("freeway-on from class {}", before.class)));
+            }
+            if before.class == FREEWAY_CLASS && n.class != FREEWAY_CLASS {
+                out.push((cum[k], path[k], format!("freeway-off to class {}", n.class)));
+            }
+            if n.out.len() < 3 {
+                continue;
+            }
+            let into = bearing(pts[back(k)], pts[k]);
+            let turn = wrap(bearing(pts[k], pts[ahead(k)]) - into);
+            if turn.abs() >= 30.0 {
+                if last_turn.is_some_and(|(at, t)| cum[k] - at < 25.0 && t.signum() == turn.signum()) {
+                    continue;
+                }
+                last_turn = Some((cum[k], turn));
+                let side = if turn > 0.0 { "L" } else { "R" };
+                let sharp = if turn.abs() >= 110.0 { " sharp" } else { "" };
+                out.push((cum[k], path[k], format!("turn-{side}{sharp} {turn:+.0}")));
+                continue;
+            }
+            let own = wrap(bearing(pts[k], pts[k + 1]) - into);
+            let other = self.next[path[k]]
+                .iter()
+                .filter(|&&(j, _)| j != path[k + 1] && j != path[k - 1])
+                .map(|&(j, _)| wrap(bearing(pts[k], self.nodes[j].pos) - into))
+                .filter(|o| o.abs() < 50.0)
+                .min_by(|a, b| a.abs().total_cmp(&b.abs()));
+            if let Some(o) = other {
+                let side = if own > o { "L" } else { "R" };
+                out.push((cum[k], path[k], format!("keep-{side} {own:+.0} (other {o:+.0})")));
+            }
+        }
+        out
+    }
+
+    fn nearest_car_node(&self, p: [f64; 2]) -> Option<usize> {
+        NodeGrid::new(&self.nodes).nearest(p, 200.0, |n| car_node(n) && n.class != FREEWAY_CLASS).map(|(i, _)| i)
+    }
+
+    fn length(&self, path: &[usize]) -> f64 {
+        path.windows(2).map(|w| dist2(self.nodes[w[0]].pos, self.nodes[w[1]].pos)).sum()
+    }
+
+    fn freeway_m(&self, path: &[usize]) -> f64 {
+        path.windows(2)
+            .filter(|w| self.nodes[w[0]].class == FREEWAY_CLASS && self.nodes[w[1]].class == FREEWAY_CLASS)
+            .map(|w| dist2(self.nodes[w[0]].pos, self.nodes[w[1]].pos))
+            .sum()
+    }
+
+    /// The heading along the first forward link of node `i`.
+    fn heading_at(&self, i: usize) -> Option<f64> {
+        self.next[i].first().map(|&(j, _)| bearing(self.nodes[i].pos, self.nodes[j].pos))
+    }
+}
+
+fn parse_floats(s: &str) -> Vec<f64> {
+    s.split(',').map(|v| v.trim().parse().expect("number")).collect()
+}
+
+/// `course-route sx,sy[,heading] dx,dy`: the quickest car path between the nodes nearest two points, what a driver
+/// meets on it, and the `PqpNavi.test.ini` course keys for it. Without a heading the car faces along the road.
+fn cmd_course_route(dir: &Path, from: &str, to: &str) {
+    let g = RoadGraph::new(read_road_nodes(dir));
+    let (f, t) = (parse_floats(from), parse_floats(to));
+    let s = g.nearest_car_node([f[0], f[1]]).expect("no car node near the start");
+    let d = g.nearest_car_node([t[0], t[1]]).expect("no car node near the destination");
+    let heading = f.get(2).copied().or_else(|| g.heading_at(s)).unwrap_or(0.0);
+    let Some(path) = g.path(s, d) else {
+        println!("no path from {:08x} to {:08x}", g.nodes[s].addr, g.nodes[d].addr);
+        return;
+    };
+    let (sn, dn) = (&g.nodes[s], &g.nodes[d]);
+    println!(
+        "start {:08x} class {} at {:.1},{:.1},{:.1}; destination {:08x} class {} at {:.1},{:.1},{:.1}",
+        sn.addr, sn.class, sn.pos[0], sn.pos[1], sn.pos[2], dn.addr, dn.class, dn.pos[0], dn.pos[1], dn.pos[2]
+    );
+    println!("path: {} nodes, {:.0} m, {:.0} m on freeway", path.len(), g.length(&path), g.freeway_m(&path));
+    for (at, i, what) in g.events(&path, heading) {
+        let n = &g.nodes[i];
+        println!(
+            "  {at:7.0} m  {:08x} class {:2} {:5.2} m/s  ({:.1},{:.1})  {what}",
+            n.addr, n.class, n.speed, n.pos[0], n.pos[1]
+        );
+    }
+    println!(
+        "spawn_at={:.1},{:.1},{:.1},{heading:.0}\nwaypoint={:.1},{:.1},{:.1}",
+        sn.pos[0],
+        sn.pos[1],
+        sn.pos[2] + 1.0,
+        dn.pos[0],
+        dn.pos[1],
+        dn.pos[2]
+    );
+}
+
+/// `course-scan cx,cy radius pairs seed [min_m max_m]`: random start and destination nodes within `radius` of a
+/// centre (the start mid-road, facing along it), one line per path between `min_m` and `max_m` long with counts of
+/// what it meets.
+fn cmd_course_scan(dir: &Path, args: &[String]) {
+    let g = RoadGraph::new(read_road_nodes(dir));
+    let c = parse_floats(&args[0]);
+    let radius: f64 = args[1].parse().expect("radius");
+    let pairs: usize = args[2].parse().expect("pairs");
+    let mut seed: u64 = args[3].parse().expect("seed");
+    let (min_m, max_m) = (
+        args.get(4).map_or(1000.0, |v| v.parse().expect("min_m")),
+        args.get(5).map_or(3000.0, |v| v.parse().expect("max_m")),
+    );
+    let mut rand = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    let near = |n: &RoadNode| {
+        car_node(n) && f64::from(n.pos[0] - c[0] as f32).hypot(f64::from(n.pos[1] - c[1] as f32)) <= radius
+    };
+    let starts: Vec<usize> = (0..g.nodes.len())
+        .filter(|&i| near(&g.nodes[i]) && g.nodes[i].class != FREEWAY_CLASS && g.nodes[i].out.len() == 2)
+        .filter(|&i| !g.next[i].is_empty())
+        .collect();
+    let ends: Vec<usize> =
+        (0..g.nodes.len()).filter(|&i| near(&g.nodes[i]) && g.nodes[i].class != FREEWAY_CLASS).collect();
+    println!("{} start nodes, {} destination nodes", starts.len(), ends.len());
+    for _ in 0..pairs {
+        let (s, d) = (starts[rand(starts.len())], ends[rand(ends.len())]);
+        let Some(path) = g.path(s, d) else { continue };
+        let len = g.length(&path);
+        if !(min_m..=max_m).contains(&len) {
+            continue;
+        }
+        let heading = g.heading_at(s).unwrap_or(0.0);
+        let events = g.events(&path, heading);
+        let count = |p: &str| events.iter().filter(|e| e.2.starts_with(p)).count();
+        let sharp_r = events.iter().filter(|e| e.2.starts_with("turn-R sharp")).count();
+        let (sn, dn) = (&g.nodes[s], &g.nodes[d]);
+        println!(
+            "{:.1},{:.1},{:.1},{heading:.0} -> {:.1},{:.1},{:.1} len={len:.0} fw={:.0} L={} R={} sharpR={sharp_r} keep={} on={} off={}",
+            sn.pos[0],
+            sn.pos[1],
+            sn.pos[2] + 1.0,
+            dn.pos[0],
+            dn.pos[1],
+            dn.pos[2],
+            g.freeway_m(&path),
+            count("turn-L"),
+            count("turn-R"),
+            count("keep"),
+            count("freeway-on"),
+            count("freeway-off"),
+        );
+    }
 }
 
 /// Open GTA 6 Map's stated transform from its map units (0..1024) to game metres.
