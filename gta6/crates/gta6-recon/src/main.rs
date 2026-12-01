@@ -126,6 +126,45 @@ fn main() {
                 println!("class {cls:08x}: {n} handlers (e.g. {}), resolvers {}", ex.join(","), fns.join(","));
             }
         }
+        "reach-counts" => {
+            // For the functions listed in a file (first hex word per line), the functions each reaches within
+            // `depth` direct calls; prints the most shared ones, so a common helper of a handler group shows up.
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            let depth: usize = args[1].parse().expect("depth");
+            let roots: Vec<u64> = std::fs::read_to_string(&args[2])
+                .expect("function list")
+                .lines()
+                .filter_map(|l| u64::from_str_radix(l.split_whitespace().next()?.trim_start_matches("0x"), 16).ok())
+                .collect();
+            let mut cache: std::collections::HashMap<u64, Vec<u64>> = Default::default();
+            let mut counts: std::collections::HashMap<u64, usize> = Default::default();
+            for &root in &roots {
+                let mut seen: HashSet<u64> = HashSet::from([root]);
+                let mut frontier = vec![root];
+                for _ in 0..depth {
+                    let mut next = Vec::new();
+                    for f in frontier {
+                        for c in cache.entry(f).or_insert_with(|| pe.callees(f)).clone() {
+                            if pe.function_of(c).is_some_and(|(b, _)| b == c) && seen.insert(c) {
+                                next.push(c);
+                            }
+                        }
+                    }
+                    frontier = next;
+                }
+                for f in seen {
+                    if f != root {
+                        *counts.entry(f).or_default() += 1;
+                    }
+                }
+            }
+            let mut rows: Vec<_> = counts.into_iter().collect();
+            rows.sort_by_key(|&(f, n)| (std::cmp::Reverse(n), f));
+            println!("{} roots", roots.len());
+            for (f, n) in rows.into_iter().take(40) {
+                println!("{f:08x} {n}");
+            }
+        }
         "joaat" => {
             for n in &args[1..] {
                 println!("{:08x} {n}", rpf9::joaat(n));
