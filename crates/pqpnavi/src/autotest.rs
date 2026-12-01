@@ -1,10 +1,10 @@
 //! Test driver, only active when PqpNavi.test.ini exists: an AI chauffeur drives the player's car along the
 //! GPS route to targets around the map, logging the car every tick so the spoken cues can be checked against it.
 
-use crate::log;
 use crate::natives::{self as n, V3};
 use crate::navi::key_pressed;
 use crate::world;
+use pqpnavi_core::log;
 use std::path::{Path, PathBuf};
 
 const VK_F9: i32 = 0x78;
