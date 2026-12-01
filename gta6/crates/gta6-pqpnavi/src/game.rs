@@ -2,6 +2,7 @@
 //! speaks its cues in the voice of the car the player drives.
 
 use crate::autodrive::{self, AutoDrive, Seen};
+use crate::course::{self, Course};
 use crate::gps::{self, Slot};
 use crate::mem::{self, Image};
 use crate::navi::{Brain, Car, Frame, cue_text, frame_line, route_line};
@@ -82,7 +83,8 @@ fn launch(token: Option<&str>, pending: Option<&str>) -> Launch {
 /// `PqpNavi.test.ini`, read only in a game the runner started: probe dumps, the search for the game's clock, a
 /// trace of every tick, the voices folder, the test pad that gets past the first screen, and when after the
 /// player appears it makes its probe moves, or takes the car over into the game's Auto Drive whenever the user
-/// leaves it idle (autodrive.rs); and the game's own turn data logged raw.
+/// leaves it idle (autodrive.rs); the game's own turn data logged raw; and a course driven through the game's
+/// script commands (course.rs).
 struct TestIni {
     probe_every_ms: Option<u32>,
     clock_scan: bool,
@@ -92,6 +94,7 @@ struct TestIni {
     pad_probe_after_ms: Option<u32>,
     autodrive: bool,
     turns: bool,
+    course: Option<Course>,
 }
 
 impl TestIni {
@@ -104,6 +107,7 @@ impl TestIni {
         pad_probe_after_ms: None,
         autodrive: false,
         turns: false,
+        course: None,
     };
 
     fn load(path: &Path) -> TestIni {
@@ -120,6 +124,10 @@ impl TestIni {
             pad_probe_after_ms: get("pad_probe_after_ms").and_then(|v| v.parse().ok()),
             autodrive: get("autodrive") == Some("1"),
             turns: get("turns") == Some("1"),
+            course: Course::parse(get).unwrap_or_else(|e| {
+                log!("COURSE not run: {e}");
+                None
+            }),
         }
     }
 }
@@ -172,6 +180,7 @@ pub fn run(module: usize) {
     };
     let mut drive = AutoDrive::default();
     let mut turns = test.turns.then(probe::TurnLog::default);
+    let mut course = test.course.filter(|_| course::install(&img));
     while !STOP.load(Ordering::Relaxed) {
         std::thread::sleep(TICK);
         let now = clock.elapsed().as_millis() as u32;
@@ -186,6 +195,9 @@ pub fn run(module: usize) {
                 t.tick(&img, now);
             }
             let Some(player) = world::player(&img) else { return };
+            if let Some(c) = course.take() {
+                course::start(img.clone(), c, &STOP);
+            }
             navi.get_or_insert_with(|| Navi::start(&dir.join("PqpNavi.ini"), &voices, test.trace))
                 .tick(&img, &player, now);
         }));
@@ -221,6 +233,7 @@ fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> Pa
                 (false, None) => PadPhase::Done,
             }
         }
+        PadPhase::AutoDrive if !course::pad_may_drive() => return phase,
         PadPhase::AutoDrive => {
             let seen = player.as_ref().map(|p| Seen {
                 in_car: p.vehicle.is_some(),

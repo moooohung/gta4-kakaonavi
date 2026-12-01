@@ -3,10 +3,12 @@
 //! `pqpnavi-core` guide.
 
 mod autodrive;
+mod course;
 mod game;
 pub mod gps;
 mod input;
 mod mem;
+pub mod natives;
 pub mod navi;
 mod offsets;
 mod probe;

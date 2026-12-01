@@ -59,6 +59,8 @@ pub mod ped {
     pub const IN_VEHICLE: usize = 0x10;
     pub const IN_VEHICLE_BIT: u8 = 0x20;
     pub const VEHICLE: usize = 0x898;
+    /// The car the ped last drove, read by `GET_PLAYERS_LAST_VEHICLE` (0x4AB1610) when the ped is in none.
+    pub const LAST_VEHICLE: usize = 0x8A8;
 }
 
 pub mod vehicle {
