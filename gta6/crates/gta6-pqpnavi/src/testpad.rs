@@ -1,7 +1,8 @@
 //! The XInput pad a runner-launched test plays on (user 0), so a run gets where its probes need it without
 //! anyone at the keyboard: A until the title's first screen ("계정 고르기 (Y)  PLAYER (A)") gives way to the
 //! world, then, when the test asks for it, a pause, a short walk and a minute of roaming the probes are read
-//! against. It exists only in a game the runner started.
+//! against, or the presses that switch on the game's Auto Drive (autodrive.rs). It exists only in a game the runner
+//! started, and it also tells when the user last touched a key, the mouse or a real pad.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -27,7 +28,6 @@ impl Pad {
 
 pub const A: u16 = 0x1000;
 pub const B: u16 = 0x2000;
-pub const Y: u16 = 0x8000;
 /// Menu on an Xbox pad.
 pub const START: u16 = 0x0010;
 pub const DPAD_DOWN: u16 = 0x0002;
@@ -86,6 +86,46 @@ pub fn set(pad: Option<Pad>) {
     }
 }
 
+/// `GetTickCount` when a real pad last showed input, as the proxy saw it.
+static REAL_PAD_AT: AtomicU32 = AtomicU32::new(0);
+
+/// XInput's own dead zones and trigger threshold: a real pad resting in them is untouched.
+const LEFT_DEAD_ZONE: i32 = 7_849;
+const RIGHT_DEAD_ZONE: i32 = 8_689;
+const TRIGGER_THRESHOLD: u8 = 30;
+
+/// Whether a real pad's state is someone using it: a button held, a trigger pressed or a stick out of its dead
+/// zone.
+pub fn touched(buttons: u16, triggers: [u8; 2], left: [i16; 2], right: [i16; 2]) -> bool {
+    let out = |s: [i16; 2], dead: i32| (s[0] as i32).abs() > dead || (s[1] as i32).abs() > dead;
+    buttons != 0
+        || triggers.iter().any(|&t| t > TRIGGER_THRESHOLD)
+        || out(left, LEFT_DEAD_ZONE)
+        || out(right, RIGHT_DEAD_ZONE)
+}
+
+/// Called by the proxy when a real pad shows input.
+pub fn real_pad_used() {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    REAL_PAD_AT.store(unsafe { GetTickCount() }.max(1), Ordering::Relaxed);
+}
+
+/// Milliseconds since the last input of the user's own: keyboard and mouse anywhere in the session, or a real
+/// pad. The test pad's input is neither.
+pub fn user_idle_ms() -> u32 {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    let keyboard_mouse = (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime);
+    let pad = Some(REAL_PAD_AT.load(Ordering::Relaxed)).filter(|&t| t != 0);
+    idle_ms(unsafe { GetTickCount() }, keyboard_mouse, pad)
+}
+
+/// Milliseconds at tick `now` since the later of two input ticks (either may be missing); `u32::MAX` with none.
+fn idle_ms(now: u32, keyboard_mouse: Option<u32>, pad: Option<u32>) -> u32 {
+    [keyboard_mouse, pad].into_iter().flatten().map(|t| now.wrapping_sub(t)).min().unwrap_or(u32::MAX)
+}
+
 /// The pad as user `user` sees it, and its packet number; None when it is not connected.
 pub fn read(user: u32) -> Option<(Pad, u32)> {
     let bits = STATE.load(Ordering::Relaxed);
@@ -123,6 +163,25 @@ mod tests {
     fn in_a_car_forward_is_the_accelerator_and_the_stick_only_steers() {
         assert_eq!(FORWARD_RIGHT.driving(), Pad { lx: i16::MAX, ly: 0, rt: u8::MAX, buttons: 0 });
         assert_eq!(PRESS_START.driving(), PRESS_START);
+    }
+
+    #[test]
+    fn a_real_pad_counts_as_touched_only_outside_its_dead_zones() {
+        assert!(!touched(0, [0, 0], [0, 0], [0, 0]));
+        // Stick drift and a resting trigger, as worn pads report them.
+        assert!(!touched(0, [12, 0], [7_000, -7_849], [-8_689, 300]));
+        assert!(touched(B, [0, 0], [0, 0], [0, 0]));
+        assert!(touched(0, [0, 31], [0, 0], [0, 0]));
+        assert!(touched(0, [0, 0], [0, 7_850], [0, 0]));
+        assert!(touched(0, [0, 0], [0, 0], [-8_690, 0]));
+    }
+
+    #[test]
+    fn idle_time_runs_from_the_later_input_across_the_tick_counter_wrapping() {
+        assert_eq!(idle_ms(10_000, Some(4_000), Some(9_000)), 1_000);
+        assert_eq!(idle_ms(10_000, Some(9_500), None), 500);
+        assert_eq!(idle_ms(500, Some(u32::MAX - 499), None), 1_000);
+        assert_eq!(idle_ms(10_000, None, None), u32::MAX);
     }
 
     #[test]
