@@ -98,6 +98,11 @@ pub const SET_MAX_WANTED_LEVEL: Command =
 /// `(entity reference, bool)`; 0x3C26990.
 pub const SET_ENTITY_INVINCIBLE: Command =
     Command { name: "SET_ENTITY_INVINCIBLE", rva: 0x3C1_4370, id: 0x3BD9_0347_5A3C_78C9, id_at: 0x4D };
+/// `(entity reference, bool)` -> 16-byte world position. 0x350100 resolves the reference as an entity (class
+/// `B1389614`); with the bool false a ped (`[entity+0x30] == 3`) in a vehicle gives the vehicle's position
+/// (0x350210). 0x3501B0 turns the position row `+0x70` into world coordinates (0x4DC3790).
+pub const GET_ENTITY_COORDS: Command =
+    Command { name: "GET_ENTITY_COORDS", rva: 0x3C0_9D00, id: 0x6C66_0BB2_5792_A0F9, id_at: 0x64 };
 
 /// The driving style the title's own drive tasks default to.
 pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
@@ -105,7 +110,8 @@ pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
 pub const SEAT_DRIVER: i32 = -1;
 pub const SEAT_ANY_FREE: i32 = -2;
 
-const COMMANDS: [Command; 16] = [
+const COMMANDS: [Command; 17] = [
+    GET_ENTITY_COORDS,
     GET_PLAYER_PED,
     SET_ENTITY_COORDS,
     SET_WAYPOINT,
@@ -496,8 +502,10 @@ impl OnScriptThread {
     }
 
     /// The road-following drive. `speed` in m/s; `style` is a driving-style bit set (`DEFAULT_DRIVING_STYLE`);
-    /// `stop_m` is the stop range `[추정]`. Slot 7 is 0 (2 would add style bit `0x400`); slot 11 is -1, which
-    /// makes 0x44DA850 use its default.
+    /// `stop_m` (slot 10) goes to the mission parameters' `+0x5C`, the field the navmesh task's last argument
+    /// fills and 0x1945420 defaults to 4.0, read as the arrival distance (unverified). Slot 7 is 0 (2 would add
+    /// style bit `0x400`). Slot 11 is -1, which 0x44DA850 replaces with its default 20.0, a distance only the car
+    /// goto task reads (task `+0x414`), meaning unknown. A target `z` at or below -200 is moved to the ground.
     pub fn task_vehicle_drive_to_coord(
         &self,
         ped: ScriptRef,
@@ -581,6 +589,12 @@ impl OnScriptThread {
 
     pub fn set_max_wanted_level(&self, level: i32) {
         self.call(SET_MAX_WANTED_LEVEL, &mut [u64::from(level.cast_unsigned())]);
+    }
+
+    /// `entity`'s world position; for a ped in a vehicle, its own rather than the vehicle's.
+    pub fn entity_coords(&self, entity: ScriptRef) -> [f32; 3] {
+        let [xy, z] = self.call(GET_ENTITY_COORDS, &mut [entity.0[0], entity.0[1], 1]);
+        [f32::from_bits(xy as u32), f32::from_bits((xy >> 32) as u32), f32::from_bits(z as u32)]
     }
 
     pub fn set_entity_invincible(&self, entity: ScriptRef, on: bool) {
@@ -939,7 +953,15 @@ pub fn spawn_vehicle(
                 let new =
                     pool.new_vehicles_near(&before, model, at).ok_or("the vehicle pool slots could not be read")?;
                 match new[..] {
-                    [(slot, state)] if pool.holds(slot, state, model) => Ok(Some(t.script_ref(pool.entity(slot)))),
+                    [(slot, state)] if pool.holds(slot, state, model) => {
+                        let vehicle = t.script_ref(pool.entity(slot));
+                        let seen = t.entity_coords(vehicle);
+                        if dist2d(seen, at) <= SPAWN_MATCH_M {
+                            Ok(Some(vehicle))
+                        } else {
+                            Err(format!("the reference made for the new vehicle reads position {seen:?}"))
+                        }
+                    }
                     [] | [_] => Ok(None),
                     _ => Err(format!(
                         "{} new vehicles of the model within {SPAWN_MATCH_M} m; which one is request {id} is unknown",
