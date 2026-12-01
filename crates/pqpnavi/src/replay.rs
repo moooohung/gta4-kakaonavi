@@ -265,6 +265,8 @@ const AT_TURN_ROOM_M: f32 = 45.0;
 struct Pass {
     time_ms: u32,
     turn_deg: f32,
+    /// The heading change from before the span to its end.
+    net_deg: f32,
     index: usize,
     heading_before: f32,
 }
@@ -311,7 +313,8 @@ fn pass_span(ticks: &[&Tick], from: usize, node: V3, before_m: f32, after_m: f32
         turned[j - before] = turned[j - 1 - before] + wrap(ticks[j].snap.heading_deg - ticks[j - 1].snap.heading_deg);
     }
     let turn_deg = turned[i - before..].iter().copied().max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
-    Some(Pass { time_ms: ticks[i].snap.time_ms, turn_deg, index: i, heading_before: h0 })
+    let net_deg = turned[after - before];
+    Some(Pass { time_ms: ticks[i].snap.time_ms, turn_deg, net_deg, index: i, heading_before: h0 })
 }
 
 /// The point `dist` metres along `route` after its point nearest to `node`.
@@ -609,12 +612,30 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
         }
         for (node, seen_at, room) in seen {
             let from = ticks.iter().position(|t| t.snap.time_ms >= seen_at).unwrap_or(0);
-            let Some(p) = pass(&ticks, from, node) else { continue };
-            let Some(route) = route_at(&ticks, ticks[p.index].snap.time_ms) else { continue };
-            if p.turn_deg.abs() < MUST_ANNOUNCE_DEG || !followed(&ticks, &p, route, node) {
+            let Some(first) = pass(&ticks, from, node) else { continue };
+            let Some(route) = route_at(&ticks, ticks[first.index].snap.time_ms) else { continue };
+            // A crossing of several junction nodes is one maneuver: the way the car came out of it, from the first.
+            let (group, _, after_m) = turn_group(route, node);
+            if dist2d(group[0], node) > 1.0 {
                 continue;
             }
-            let want = if p.turn_deg > 0.0 { Event::TurnLeft } else { Event::TurnRight };
+            let (p, turn) = match group.len() {
+                1 => {
+                    let turn = first.turn_deg;
+                    (first, turn)
+                }
+                _ => match pass_span(&ticks, from, node, 0.0, after_m) {
+                    Some(p) => {
+                        let turn = p.net_deg;
+                        (p, turn)
+                    }
+                    None => continue,
+                },
+            };
+            if turn.abs() < MUST_ANNOUNCE_DEG || !followed(&ticks, &p, route, node) {
+                continue;
+            }
+            let want = if turn > 0.0 { Event::TurnLeft } else { Event::TurnRight };
             let last_stage = *CITY_STAGES.last().unwrap() as f32;
             let needed = match (can(want, When::Now), can(want, When::Stage(last_stage))) {
                 (true, _) => AT_TURN_ROOM_M,
@@ -624,19 +645,14 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
             if room < needed {
                 continue;
             }
-            let (group, _, _) = turn_group(route, node);
             let announced = run_said.iter().any(|s| {
                 s.time_ms <= p.time_ms
                     && s.say.node.is_some_and(|n| group.iter().any(|g| dist2d(n, *g) < 3.0))
-                    && (direction(s.say.event)
-                        .is_some_and(|d| [p.turn_deg, wrap(p.turn_deg)].iter().any(|t| d * t > 0.0))
-                        || (base(s.say.event) == Event::UTurn && p.turn_deg.abs() >= UTURN_MATCH_DEG))
+                    && (direction(s.say.event).is_some_and(|d| [turn, wrap(turn)].iter().any(|t| d * t > 0.0))
+                        || (base(s.say.event) == Event::UTurn && turn.abs() >= UTURN_MATCH_DEG))
             });
             if !announced {
-                r.fail(format!(
-                    "run {run}: car turned {:+.0} at {:.1},{:.1} without a cue",
-                    p.turn_deg, node[0], node[1]
-                ));
+                r.fail(format!("run {run}: car turned {turn:+.0} at {:.1},{:.1} without a cue", node[0], node[1]));
             }
         }
     }
