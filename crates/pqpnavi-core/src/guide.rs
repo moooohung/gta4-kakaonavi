@@ -53,6 +53,8 @@ const RAMP_RISE_M: f32 = 3.0;
 const RAMP_LOOK_M: f32 = 120.0;
 /// Contexts of one kind closer than this are one.
 const CONTEXT_MERGE_M: f32 = 150.0;
+/// The speed (m/s, about 11 km/h) at which a car counts as moved off; getting in can nudge a car below it.
+const MOVED_OFF_SPEED: f32 = 3.0;
 const SPEEDING_MS: u32 = 5_000;
 const SPEEDING_REPEAT_MS: u32 = 60_000;
 /// Crime and Consequence's TrafficLaw.IsHighway: a street is a highway when a whole word of its name is one of
@@ -663,6 +665,8 @@ pub struct Guide {
     fog_said: Option<u32>,
     speeding_since: Option<u32>,
     speeding_said: Option<u32>,
+    /// The car has moved off since the player got in.
+    moved_off: bool,
     /// What plays, as far as cutting it short goes.
     playing: Playing,
     /// Route distance until the next maneuver's next cue comes due; a cue of lesser importance that would
@@ -696,6 +700,7 @@ impl Guide {
             fog_said: None,
             speeding_since: None,
             speeding_said: None,
+            moved_off: false,
             playing: Playing::Guidance,
             maneuver_cue_in_m: None,
         }
@@ -1075,7 +1080,14 @@ impl Guide {
         self.maneuver_cue_in_m = None;
         if !s.driving {
             self.forget_route();
+            self.moved_off = false;
         } else {
+            if !self.moved_off && s.speed >= MOVED_OFF_SPEED {
+                self.moved_off = true;
+                if s.route == RouteState::None && self.dest.is_none() {
+                    self.announce(Event::SafeStart, now);
+                }
+            }
             match &s.route {
                 RouteState::Calculating { dest } => self.off_route(*dest, s.pos, now),
                 RouteState::None => {
