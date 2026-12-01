@@ -186,14 +186,24 @@ fn highway_drive(speed: f32) -> Replayed {
 
 #[test]
 fn highway_exit_cues_count_down_in_order_from_start_to_arrival() {
-    let r = highway_drive(kmh(100.0));
-    let said = events(&r.said);
-    assert_eq!(said.first(), Some(&Event::Start), "{said:?}");
-    assert_eq!(said.last(), Some(&Event::Arrive), "{said:?}");
-    assert_eq!(said.iter().filter(|e| **e == Event::Start).count(), 1, "{said:?}");
-    let exit: Vec<Option<u32>> =
-        r.said.iter().filter(|(_, s)| s.event == Event::ExitRight).map(|(_, s)| s.at_m).collect();
-    assert_eq!(exit, [Some(2_100), Some(1_100), Some(550), Some(330), None], "{said:?}");
+    for speed in [kmh(60.0), kmh(100.0), kmh(140.0)] {
+        let r = highway_drive(speed);
+        let said = events(&r.said);
+        assert_eq!(said.first(), Some(&Event::Start), "{said:?}");
+        assert_eq!(said.last(), Some(&Event::Arrive), "{said:?}");
+        assert_eq!(said.iter().filter(|e| **e == Event::Start).count(), 1, "{said:?}");
+        let exit: Vec<(u32, Option<u32>)> =
+            r.said.iter().filter(|(_, s)| s.event == Event::ExitRight).map(|(t, s)| (*t, s.at_m)).collect();
+        let stages: Vec<Option<u32>> = exit.iter().map(|e| e.1).collect();
+        if speed < kmh(70.0) {
+            // Every KakaoNavi stage fits 12 s apart at this speed.
+            assert_eq!(stages, [Some(2_100), Some(1_100), Some(550), Some(330), None], "{said:?}");
+        }
+        assert_eq!((stages.first(), stages.last()), (Some(&Some(2_100)), Some(&None)), "{stages:?}");
+        assert!(stages[..stages.len() - 1].windows(2).all(|w| w[0] > w[1]), "{stages:?}");
+        // One place's cues start at least 12 s apart (a tick of slack for when the guide looked).
+        assert!(exit.windows(2).all(|w| w[1].0 - w[0].0 >= 12_000 - TICK_MS), "{exit:?}");
+    }
 }
 
 #[test]
@@ -209,22 +219,33 @@ fn spoken_distance_is_never_more_than_the_distance_left() {
     }
 }
 
-/// Drives a straight 6 km street at `speed` with no route, on a street the game marks as a highway or not.
-fn free_drive(speed: f32, highway: bool) -> Vec<u32> {
+/// Drives a straight 6 km street at `speed` with no route, on a street the game marks as a highway or not;
+/// returns what was said, timed from moving off.
+fn free_drive(speed: f32, highway: bool) -> Vec<(u32, Event)> {
     let mut d = Drive::new([0.0, 0.0, 0.0]);
     d.highway = highway;
     d.get_in(0x0202, false);
     let start = d.t;
     d.go(&[[0.0, 0.0, 0.0], [0.0, 6_000.0, 0.0]], speed);
-    d.replay().said.iter().filter(|(_, s)| s.event == Event::Speeding).map(|(t, _)| t - start).collect()
+    d.replay().said.iter().map(|(t, s)| (t - start, s.event)).collect()
+}
+
+fn speeding(said: &[(u32, Event)]) -> Vec<u32> {
+    said.iter().filter(|(_, e)| *e == Event::Speeding).map(|(t, _)| *t).collect()
+}
+
+#[test]
+fn moving_off_without_a_destination_says_safe_driving_once() {
+    let said = free_drive(kmh(50.0), false);
+    assert_eq!(said, [(0, Event::SafeStart)]);
 }
 
 #[test]
 fn speeding_is_warned_after_5_s_over_80_or_110_and_at_most_once_a_minute() {
-    assert_eq!(free_drive(kmh(78.0), false), []);
-    assert_eq!(free_drive(kmh(108.0), true), []);
+    assert_eq!(speeding(&free_drive(kmh(78.0), false)), []);
+    assert_eq!(speeding(&free_drive(kmh(108.0), true)), []);
     for (speed, highway) in [(kmh(90.0), false), (kmh(120.0), true)] {
-        let warnings = free_drive(speed, highway);
+        let warnings = speeding(&free_drive(speed, highway));
         assert!(warnings.len() >= 2, "{warnings:?}");
         assert!((5_000..5_000 + 2 * TICK_MS).contains(&warnings[0]), "{warnings:?}");
         assert!(warnings.windows(2).all(|w| w[1] - w[0] >= 60_000), "{warnings:?}");
