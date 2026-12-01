@@ -1,6 +1,6 @@
-//! Test runs only: calls the title's own script command handlers, the functions its scripts call to move an
-//! entity or set the map waypoint, from inside a script command call on a script thread, as the GTA IV port's
-//! `autotest.rs` does with natives. Handler RVAs, ids and argument layouts: docs/gta6-natives.md.
+//! Calls the title's own script command handlers (the functions its scripts call to move entities, set the
+//! waypoint, seat peds and give driving tasks) from inside a script command call on a script thread, as GTA IV
+//! and V natives are called. Handler RVAs, ids and argument layouts: docs/gta6-natives.md.
 
 use crate::mem::{self, Image};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -29,6 +29,40 @@ pub const SET_ENTITY_COORDS: Command =
 /// the waypoint blip and starts the GPS slot 0 route (0x22B3820 -> 0x2A780B0).
 pub const SET_WAYPOINT: Command =
     Command { name: "SET_WAYPOINT", rva: 0x44C_3730, id: 0x43D5_F41A_ED04_7FF0, id_at: 0x4B };
+/// `()` -> vehicle reference: the local player's vehicle while in one, else the last one (0x4AB1610 reads the
+/// player's vehicle component `+0x898`, then `+0x8A8`); a null reference when there is none.
+pub const GET_PLAYERS_LAST_VEHICLE: Command =
+    Command { name: "GET_PLAYERS_LAST_VEHICLE", rva: 0x4A8_3E40, id: 0x4696_A1E6_56B0_C1F5, id_at: 0x4C };
+/// `(ped reference, vehicle reference, i32 seat)`; seat -1 is the driver, -2 the first free seat. 0x2145EF0
+/// checks the seat is in range and empty, then gives the ped a seat task (0x19DB670, flags `0x2_0000_0010`)
+/// through 0x1A5F680.
+pub const SET_PED_INTO_VEHICLE: Command =
+    Command { name: "SET_PED_INTO_VEHICLE", rva: 0x4BF_A240, id: 0xEE3A_097B_6582_F6EB, id_at: 0x58 };
+/// `(ped reference, vehicle reference, position, f32 speed, i32 driving style, f32)`; 0x44D8FA0 fills vehicle
+/// mission parameters (target `+0x110`, style `+0x40`, default `0x104083`, cruise speed `+0xD4` when > 0) and
+/// gives the ped a vehicle task (0x5749280 under 0x1854450, 0x1B7E490).
+pub const TASK_VEHICLE_DRIVE_TO_COORD: Command =
+    Command { name: "TASK_VEHICLE_DRIVE_TO_COORD", rva: 0x44C_9870, id: 0xC310_1D11_E6A5_114E, id_at: 0x7C };
+/// `(ped reference, vehicle reference, f32 speed, i32 driving style, bool)`; 0x1B7E0E0 builds the same vehicle
+/// task with mission 7 (0x1B7E470) and no target.
+pub const TASK_VEHICLE_DRIVE_WANDER: Command =
+    Command { name: "TASK_VEHICLE_DRIVE_WANDER", rva: 0x44C_9430, id: 0x62CC_82FF_B7FE_BD6A, id_at: 0x69 };
+
+/// The driving style the title's own drive tasks default to.
+pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
+/// `SET_PED_INTO_VEHICLE` seats.
+pub const SEAT_DRIVER: i32 = -1;
+pub const SEAT_ANY_FREE: i32 = -2;
+
+const COMMANDS: [Command; 7] = [
+    GET_PLAYER_PED,
+    SET_ENTITY_COORDS,
+    SET_WAYPOINT,
+    GET_PLAYERS_LAST_VEHICLE,
+    SET_PED_INTO_VEHICLE,
+    TASK_VEHICLE_DRIVE_TO_COORD,
+    TASK_VEHICLE_DRIVE_WANDER,
+];
 
 /// Where jobs run: the entry of `GET_PLAYER_PED`, which scripts call to reach the local player. Its first 14
 /// bytes are whole instructions without RIP-relative operands, so `stub` replays them unchanged.
@@ -123,7 +157,7 @@ fn verify(image: &Image, c: Command) -> Result<(), String> {
 pub fn install(image: &Image) -> Result<(), String> {
     INSTALLED
         .get_or_init(|| {
-            for c in [GET_PLAYER_PED, SET_ENTITY_COORDS, SET_WAYPOINT] {
+            for c in COMMANDS {
                 verify(image, c)?;
             }
             let site = image.at(HOOK.rva);
@@ -198,6 +232,46 @@ impl OnScriptThread {
 
     pub fn set_waypoint(&self, pos: [f32; 3]) {
         self.call(SET_WAYPOINT, &mut [f32_slot(pos[0]), f32_slot(pos[1]), f32_slot(pos[2]), 0]);
+    }
+
+    pub fn players_last_vehicle(&self) -> ScriptRef {
+        ScriptRef(self.call(GET_PLAYERS_LAST_VEHICLE, &mut []))
+    }
+
+    pub fn set_ped_into_vehicle(&self, ped: ScriptRef, vehicle: ScriptRef, seat: i32) {
+        let mut args = [ped.0[0], ped.0[1], vehicle.0[0], vehicle.0[1], u64::from(seat.cast_unsigned())];
+        self.call(SET_PED_INTO_VEHICLE, &mut args);
+    }
+
+    /// `speed` in m/s; `style` is a driving-style bit set (`DEFAULT_DRIVING_STYLE`); the last argument's use is
+    /// unknown and passed as `arrive_m`.
+    pub fn task_vehicle_drive_to_coord(
+        &self,
+        ped: ScriptRef,
+        vehicle: ScriptRef,
+        to: [f32; 3],
+        speed: f32,
+        style: u32,
+        arrive_m: f32,
+    ) {
+        let [v0, v1] = vector_slots(to);
+        let mut args = [
+            ped.0[0],
+            ped.0[1],
+            vehicle.0[0],
+            vehicle.0[1],
+            v0,
+            v1,
+            f32_slot(speed),
+            u64::from(style),
+            f32_slot(arrive_m),
+        ];
+        self.call(TASK_VEHICLE_DRIVE_TO_COORD, &mut args);
+    }
+
+    pub fn task_vehicle_drive_wander(&self, ped: ScriptRef, vehicle: ScriptRef, speed: f32, style: u32) {
+        let mut args = [ped.0[0], ped.0[1], vehicle.0[0], vehicle.0[1], f32_slot(speed), u64::from(style), 0];
+        self.call(TASK_VEHICLE_DRIVE_WANDER, &mut args);
     }
 }
 
