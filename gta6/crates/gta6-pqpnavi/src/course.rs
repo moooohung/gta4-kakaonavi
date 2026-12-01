@@ -2,7 +2,8 @@
 //! autotest drove its runs. The player gets a car: one spawned at a given spot (the player is put beside it
 //! first) or on the road nearest it, or the car it last drove, beside which it is put. It is seated at the
 //! wheel; once the player is seen driving that car, the map waypoint is set and the car gets the road-following
-//! drive task to it. A command that returns was only called: every step is checked by reading the game (the
+//! drive task, aimed at a point a little way along GPS slot 0's route and aimed anew as the car goes, so that it
+//! drives the route the game shows. A command that returns was only called: every step is checked by reading the game (the
 //! player's position, GPS slot 0, the car, its model and driver seat, the car's way along the route) and logged as
 //! a `COURSE` line, and the course ends with one `COURSE … verdict:` line. From the hook's install the test pad
 //! holds nothing ([`active`]); only a course whose two drive tasks both leave the car standing hands the player to
@@ -79,6 +80,11 @@ const REROUTE_M: f32 = 5.0;
 const STALL_M: f32 = 5.0;
 const STALL: Duration = Duration::from_secs(20);
 const DRIVE_LIMIT: Duration = Duration::from_secs(600);
+/// How far along GPS slot 0's route ahead of the car the drive task is aimed. Aimed at the destination itself, the
+/// task takes its own way there: on the first suite run it left the route 50 s in, before the freeway ramp.
+const AIM_AHEAD_M: f32 = 100.0;
+/// The task is aimed anew once the aim point has moved this far, which keeps it well beyond the stop range.
+const REAIM_M: f32 = 30.0;
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -208,6 +214,37 @@ fn dist3d(a: V3, b: V3) -> f32 {
 /// The 2D distance from `p` to the polyline through `points`; None without a segment.
 fn off_route(points: &[V3], p: V3) -> Option<f32> {
     points.windows(2).map(|w| gps::segment_dist(w[0], w[1], p)).min_by(f32::total_cmp)
+}
+
+/// The point `ahead` metres along the polyline through `points` (2D lengths) from where `p` meets its nearest
+/// segment; None when the polyline ends sooner or has no segment.
+fn along(points: &[V3], p: V3, ahead: f32) -> Option<V3> {
+    let seg = (0..points.len().checked_sub(1)?).min_by(|&a, &b| {
+        gps::segment_dist(points[a], points[a + 1], p).total_cmp(&gps::segment_dist(points[b], points[b + 1], p))
+    })?;
+    let (a, b) = (points[seg], points[seg + 1]);
+    let len = dist2d(a, b);
+    let t = if len > 0.0 {
+        (((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / (len * len)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut left = ahead + t * len;
+    for w in points[seg..].windows(2) {
+        let l = dist2d(w[0], w[1]);
+        if left <= l {
+            let f = if l > 0.0 { left / l } else { 0.0 };
+            return Some(core::array::from_fn(|i| w[0][i] + (w[1][i] - w[0][i]) * f));
+        }
+        left -= l;
+    }
+    None
+}
+
+/// Where the drive task is aimed: `AIM_AHEAD_M` along the route from the car, or the destination when the route
+/// ends sooner or there is none.
+fn aim(route: Option<&Slot>, car: V3, to: V3) -> V3 {
+    route.and_then(|s| along(&s.points, car, AIM_AHEAD_M)).unwrap_or(to)
 }
 
 /// The median, 90th percentile and largest of `v`; None without samples.
@@ -706,7 +743,7 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
         dist2d(route.points[0], car_now),
         off_route(&route.points, car_now).map_or("?".to_owned(), |d| format!("{d:.1}"))
     );
-    drive(img, clock, (ped, car, guid), to, course.speed)
+    drive(img, clock, (ped, car, guid), car_now, to, course.speed)
 }
 
 /// GPS slot 0's route to `to` as it stands, in driving order.
@@ -716,22 +753,32 @@ fn route_to(img: &Image, to: V3) -> Option<Slot> {
     Some(s)
 }
 
-/// Gives the road-following drive task, then watches the car until it arrives, stalls twice, the player stops
-/// driving it or `DRIVE_LIMIT` passes, measuring each second how far it keeps from GPS slot 0's route to `to` as
-/// it stands then, and logging when the game computes that route anew. Logs the arrival and on-route verdicts;
-/// true when both pass. `who` is the ped and car references and the car's guid.
-fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, speed: f32) -> bool {
+/// Gives the road-following drive task aimed along GPS slot 0's route (`aim`), then watches the car until it
+/// arrives, stalls twice, the player stops driving it or `DRIVE_LIMIT` passes, aiming the task anew as the car
+/// goes, measuring each second how far it keeps from that route as it stands then, and logging when the game
+/// computes the route anew. Logs the arrival and on-route verdicts; true when both pass. `who` is the ped and car
+/// references and the car's guid; `from` is where the car stands.
+fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3, to: V3, speed: f32) -> bool {
     let (ped, car, guid) = who;
-    let task = move |t: &natives::OnScriptThread| {
-        t.task_vehicle_drive_to_coord(ped, car, to, speed, DEFAULT_DRIVING_STYLE, ARRIVE_M);
+    let drive_to = move |target: V3| {
+        let task = move |t: &natives::OnScriptThread| {
+            t.task_vehicle_drive_to_coord(ped, car, target, speed, DEFAULT_DRIVING_STYLE, ARRIVE_M);
+        };
+        natives::run(task, JOB_TIMEOUT)
     };
+    let mut aimed = aim(route_to(img, to).as_ref(), from, to);
     let mut off: Vec<f32> = Vec::new();
     let (mut unread, mut no_route) = (0u32, 0u32);
     let start = Instant::now();
-    let arrival: Result<f32, String> = match natives::run(task, JOB_TIMEOUT) {
+    let arrival: Result<f32, String> = match drive_to(aimed) {
         Err(e) => Err(format!("the drive task failed: {e}")),
         Ok(()) => {
-            log!("COURSE {} called: TASK_VEHICLE_DRIVE_TO_COORD to {} at {speed} m/s", clock.at(), v3(to));
+            log!(
+                "COURSE {} called: TASK_VEHICLE_DRIVE_TO_COORD to {} at {speed} m/s, {AIM_AHEAD_M} m along the route to {}",
+                clock.at(),
+                v3(aimed),
+                v3(to)
+            );
             let mut wandered = false;
             let mut samples: Vec<(Instant, V3)> = Vec::new();
             let mut was: Option<(usize, f32)> = route_to(img, to).map(|s| (s.points.len(), s.remaining_m));
@@ -772,6 +819,19 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, s
                 }
                 if let Some(s) = &route {
                     was = Some((s.points.len(), s.remaining_m));
+                }
+                let target = aim(route.as_ref(), pos, to);
+                if dist2d(target, aimed) >= REAIM_M {
+                    if let Err(e) = drive_to(target) {
+                        break Err(format!("the drive task failed: {e}"));
+                    }
+                    aimed = target;
+                    log!(
+                        "COURSE {} aimed: TASK_VEHICLE_DRIVE_TO_COORD to {}, {:.0} m from the car",
+                        clock.at(),
+                        v3(target),
+                        dist2d(target, pos)
+                    );
                 }
                 let away = route.and_then(|s| off_route(&s.points, pos));
                 match away {
@@ -909,6 +969,20 @@ mod tests {
         ] {
             assert!(parse(ini).is_err(), "accepted: {ini:?}");
         }
+    }
+
+    #[test]
+    fn the_drive_is_aimed_along_the_route_from_the_car_and_at_the_destination_near_its_end() {
+        let route = [[0.0, 0.0, 0.0], [0.0, 100.0, 10.0], [100.0, 100.0, 10.0]];
+        assert_eq!(along(&route, [1.0, 50.0, 0.0], 100.0), Some([50.0, 100.0, 10.0]));
+        // Round the corner: 10 m up to it, 20 m along the next leg.
+        assert_eq!(along(&route, [0.0, 90.0, 0.0], 30.0), Some([20.0, 100.0, 10.0]));
+        assert_eq!(along(&route, [1.0, 50.0, 0.0], 200.0), None);
+        let to = [100.0, 110.0, 10.0];
+        let slot = Slot { points: route.to_vec(), ..Slot::default() };
+        assert_eq!(aim(Some(&slot), [0.0, 0.0, 0.0], to), [0.0, 100.0, 10.0]);
+        assert_eq!(aim(Some(&slot), [60.0, 100.0, 0.0], to), to);
+        assert_eq!(aim(None, [0.0, 0.0, 0.0], to), to);
     }
 
     #[test]
