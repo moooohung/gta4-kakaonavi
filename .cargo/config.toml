@@ -1,0 +1,6 @@
+# GTAIV.exe is 32-bit and the plugin hooks it with thiscall functions, which only exist on x86.
+[build]
+target = "i686-pc-windows-msvc"
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

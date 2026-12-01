@@ -1,0 +1,610 @@
+//! Reads PqpNavi.log of GTA IV test drives back into guide snapshots, replays them through the guide, and
+//! checks the cues against what the car then did: its heading change where it passed each announced junction,
+//! and how each run ended.
+
+use crate::gps::{Slot, pick_slot, route_state};
+use crate::guide::{
+    CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, Limits, Phrasebook, Route,
+    RouteState, Say, Snapshot, V3, cumulative, dist2d, junction_groups,
+};
+use navpack::{Event, Utterance, When, compose};
+
+pub struct Tick {
+    pub run: u32,
+    pub snap: Snapshot,
+    /// The game's own off-route distance for the selected slot (slot +0xD9C), -1 without a route.
+    pub off_route: f32,
+}
+
+pub struct RunEnd {
+    pub run: u32,
+    pub time_ms: u32,
+    pub reason: String,
+    pub dist: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Said {
+    pub time_ms: u32,
+    pub run: u32,
+    pub say: Say,
+}
+
+#[derive(Default)]
+pub struct Session {
+    pub ticks: Vec<Tick>,
+    pub ends: Vec<RunEnd>,
+    /// Cues the plugin logged as spoken (CUE lines), for checking in-game runs.
+    pub logged: Vec<Said>,
+    /// The voice each run spoke in, from its CUE lines.
+    pub run_voices: Vec<(u32, String)>,
+    /// When a voice switch played its preview, which cuts whatever was playing.
+    pub previews: Vec<u32>,
+}
+
+fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
+}
+
+fn floats(s: &str) -> Vec<f32> {
+    s.split(',').filter_map(|v| v.parse().ok()).collect()
+}
+
+fn v3(s: &str) -> Option<V3> {
+    let v = floats(s);
+    (v.len() == 3).then(|| [v[0], v[1], v[2]])
+}
+
+fn bracket<'a>(line: &'a str, key: &str) -> &'a str {
+    let Some(start) = line.find(key) else { return "" };
+    let rest = &line[start + key.len()..];
+    &rest[..rest.find(']').unwrap_or(rest.len())]
+}
+
+/// A logged route slot with the road data logged for its points (empty in logs that predate it).
+#[derive(Clone, Default)]
+pub struct LoggedSlot {
+    pub slot: Slot,
+    pub node_flags: Vec<[u8; 4]>,
+    pub crossings: Vec<Crossing>,
+}
+
+pub fn parse_slot(line: &str) -> Option<(usize, LoggedSlot)> {
+    let index: usize = field(line, "slot")?.parse().ok()?;
+    let slot = Slot {
+        state: field(line, "state")?.parse().ok()?,
+        dest: v3(field(line, "dest")?)?,
+        off_route: field(line, "off")?.parse().ok()?,
+        points: bracket(line, "pts=[").split(';').filter_map(v3).collect(),
+        flags: bracket(line, "flags=[").split_whitespace().filter_map(|f| u8::from_str_radix(f, 16).ok()).collect(),
+    };
+    let node_flags = bracket(line, "nf=[")
+        .split_whitespace()
+        .filter_map(|w| u32::from_str_radix(w, 16).ok().map(|v| v.to_be_bytes()))
+        .collect();
+    let crossings = bracket(line, "cross=[")
+        .split(';')
+        .filter_map(|c| {
+            let mut it = c.split(':');
+            Some(Crossing { seg: it.next()?.parse().ok()?, t: it.next()?.parse().ok()?, z: it.next()?.parse().ok()? })
+        })
+        .collect();
+    Some((index, LoggedSlot { slot, node_flags, crossings }))
+}
+
+fn logged_route(slots: &[LoggedSlot]) -> RouteState {
+    let plain: Vec<Slot> = slots.iter().map(|s| s.slot.clone()).collect();
+    let Some(picked) = pick_slot(&plain) else { return RouteState::None };
+    let l = &slots[plain.iter().position(|s| std::ptr::eq(s, picked)).unwrap_or(0)];
+    route_state(Some(picked), &l.node_flags, l.crossings.clone())
+}
+
+impl Session {
+    pub fn parse(text: &str) -> Session {
+        let mut s = Session::default();
+        let mut slots = vec![LoggedSlot::default(); 2];
+        let mut run = 0;
+        let (mut last_time, mut run_base) = (0u32, 0u32);
+        let mut last_snap: Option<Snapshot> = None;
+        for line in text.lines() {
+            let kind = line.split_whitespace().next().unwrap_or("");
+            match kind {
+                // Cues after a series come from driving outside the test, which has no car log to check against.
+                "SERIES" => run = 0,
+                "RUN" => {
+                    let mut words = line.split_whitespace().skip(1);
+                    let no: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                    match words.next() {
+                        Some("start") => {
+                            run = no;
+                            run_base = last_time + 1000;
+                        }
+                        Some("end:") => {
+                            let reason = words.next().unwrap_or("").to_owned();
+                            let dist = field(line, "dist").and_then(|d| d.parse().ok()).unwrap_or(f32::NAN);
+                            last_time += 1;
+                            s.ends.push(RunEnd { run: no, time_ms: last_time, reason, dist });
+                            // The test driver removes the route blip when a run ends.
+                            for slot in &mut slots {
+                                *slot = LoggedSlot::default();
+                            }
+                            if let Some(mut snap) = last_snap.take() {
+                                snap.time_ms = last_time;
+                                snap.route = RouteState::None;
+                                s.ticks.push(Tick { run: no, snap, off_route: -1.0 });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "ROUTE" => {
+                    if let Some((i, slot)) = parse_slot(line)
+                        && i < slots.len()
+                    {
+                        slots[i] = slot;
+                    }
+                }
+                "T" => {
+                    let (Some(pos), Some(hdg), Some(spd)) = (
+                        field(line, "pos").and_then(v3),
+                        field(line, "hdg").and_then(|v| v.parse().ok()),
+                        field(line, "spd").and_then(|v| v.parse().ok()),
+                    ) else {
+                        continue;
+                    };
+                    let time = match field(line, "gt").and_then(|v| v.parse().ok()) {
+                        Some(gt) => gt,
+                        None => run_base + field(line, "t").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
+                    };
+                    last_time = time;
+                    let route = logged_route(&slots);
+                    let off_route = slots.iter().find(|l| l.slot.state == 3).map_or(-1.0, |l| l.slot.off_route);
+                    let foggy = field(line, "fog") == Some("1");
+                    let snap =
+                        Snapshot { time_ms: time, driving: true, pos, heading_deg: hdg, speed: spd, route, foggy };
+                    last_snap = Some(snap.clone());
+                    s.ticks.push(Tick { run, snap, off_route });
+                }
+                "PREVIEW" => s.previews.extend(field(line, "gt").and_then(|v| v.parse::<u32>().ok())),
+                "CUE" => {
+                    let say = (|| {
+                        Some(Say {
+                            event: Event::from_name(field(line, "event")?)?,
+                            at_m: field(line, "at").and_then(|v| v.parse().ok()),
+                            duration_ms: field(line, "dur")?.parse().ok()?,
+                            remaining_m: field(line, "rem").and_then(|v| v.parse().ok()),
+                            node: field(line, "node").and_then(v3),
+                            utterance: Utterance::from_ids(
+                                &field(line, "phrases")
+                                    .unwrap_or("")
+                                    .split(',')
+                                    .filter_map(|i| i.parse().ok())
+                                    .collect::<Vec<u16>>(),
+                            ),
+                        })
+                    })();
+                    let time = field(line, "gt").and_then(|v| v.parse().ok());
+                    if let (Some(say), Some(time_ms)) = (say, time) {
+                        s.logged.push(Said { time_ms, run, say });
+                    }
+                    if let Some(voice) = field(line, "voice")
+                        && !s.run_voices.iter().any(|(r, _)| *r == run)
+                    {
+                        s.run_voices.push((run, voice.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    /// Feeds every tick through a fresh guide speaking `voice` with the default speed limits; returns what it
+    /// said and what it dropped.
+    pub fn replay(&self, voice: &Phrasebook) -> (Vec<Said>, Vec<Said>) {
+        self.replay_with(voice, Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH))
+    }
+
+    pub fn replay_with(&self, voice: &Phrasebook, limits: Limits) -> (Vec<Said>, Vec<Said>) {
+        let mut guide = Guide::new(voice.clone(), limits);
+        let (mut said, mut dropped) = (Vec::new(), Vec::new());
+        for t in &self.ticks {
+            let step = guide.step(&t.snap);
+            let at = |say| Said { time_ms: t.snap.time_ms, run: t.run, say };
+            said.extend(step.say.map(at));
+            dropped.extend(step.dropped.into_iter().map(at));
+        }
+        (said, dropped)
+    }
+}
+
+fn wrap(deg: f32) -> f32 {
+    (deg + 540.0).rem_euclid(360.0) - 180.0
+}
+
+const PASS_M: f32 = 15.0;
+const TURN_SPAN_M: f32 = 25.0;
+/// The car followed the route through a junction when it came this close to the route point 25 m past it.
+const FOLLOW_M: f32 = 12.0;
+const FOLLOW_DETOUR_M: f32 = 30.0;
+const APPROACH_DEG: f32 = 60.0;
+/// A turn cue matches a car that clearly turned its way; the car's own heading change is only a lower bound,
+/// as it cuts corners and the road may bend just before the junction.
+const CLEAR_TURN_DEG: f32 = 25.0;
+/// Real turns the guide must announce: the car turned at least this much at a junction it saw this far ahead.
+const MUST_ANNOUNCE_DEG: f32 = 60.0;
+const MUST_ANNOUNCE_SEEN_M: f32 = 80.0;
+/// Route length before a junction that leaves room for an at-maneuver cue at city speeds.
+const AT_TURN_ROOM_M: f32 = 45.0;
+
+struct Pass {
+    time_ms: u32,
+    turn_deg: f32,
+    index: usize,
+    heading_before: f32,
+}
+
+/// The route junctions that make one maneuver with the junction at `node` (see `SAME_TURN_M`), in route order,
+/// and the route distances from the first of them to `node` and from `node` to the last.
+fn turn_group(route: &Route, node: V3) -> (Vec<V3>, f32, f32) {
+    let p = &route.points;
+    let cum = cumulative(p);
+    let Some(k) = (0..p.len()).find(|&k| dist2d(p[k], node) < 1.0) else { return (vec![node], 0.0, 0.0) };
+    let group = junction_groups(route).into_iter().find(|g| g.contains(&k)).unwrap_or(vec![k]);
+    let (first, last) = (group[0], group[group.len() - 1]);
+    (group.iter().map(|&j| p[j]).collect(), cum[k] - cum[first], cum[last] - cum[k])
+}
+
+/// Where the car (ticks of one run, from `from`) passed `node`, and its largest heading change over the 25 m
+/// (plus `after_m`) after it, against its heading 25 m (plus `before_m`) before (largest, so a turn followed by
+/// an opposite bend still counts).
+fn pass(ticks: &[&Tick], from: usize, node: V3) -> Option<Pass> {
+    pass_span(ticks, from, node, 0.0, 0.0)
+}
+
+fn pass_span(ticks: &[&Tick], from: usize, node: V3, before_m: f32, after_m: f32) -> Option<Pass> {
+    let mut path = vec![0.0f32; ticks.len()];
+    for i in 1..ticks.len() {
+        path[i] = path[i - 1] + dist2d(ticks[i - 1].snap.pos, ticks[i].snap.pos);
+    }
+    let mut best: Option<(usize, f32)> = None;
+    for (i, t) in ticks.iter().enumerate().skip(from) {
+        let d = dist2d(t.snap.pos, node);
+        if d < PASS_M && best.is_none_or(|(_, b)| d < b) {
+            best = Some((i, d));
+        } else if best.is_some_and(|(_, b)| d > b + 10.0) {
+            break;
+        }
+    }
+    let (i, _) = best?;
+    let before = (0..=i).rev().find(|&j| path[j] <= path[i] - TURN_SPAN_M - before_m).unwrap_or(0);
+    let after = (i..ticks.len()).find(|&j| path[j] >= path[i] + TURN_SPAN_M + after_m)?;
+    let h0 = ticks[before].snap.heading_deg;
+    // Summed tick by tick, so two left turns in a row read +180, not a wrapped -180.
+    let mut turned = vec![0.0f32; after + 1 - before];
+    for j in before + 1..=after {
+        turned[j - before] = turned[j - 1 - before] + wrap(ticks[j].snap.heading_deg - ticks[j - 1].snap.heading_deg);
+    }
+    let turn_deg = turned[i - before..].iter().copied().max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
+    Some(Pass { time_ms: ticks[i].snap.time_ms, turn_deg, index: i, heading_before: h0 })
+}
+
+/// The point `dist` metres along `route` after its point nearest to `node`.
+fn ahead_of(route: &Route, node: V3, dist: f32) -> Option<V3> {
+    let p = &route.points;
+    let k = (0..p.len()).min_by(|&a, &b| dist2d(p[a], node).total_cmp(&dist2d(p[b], node)))?;
+    let mut left = dist;
+    for w in p[k..].windows(2) {
+        let len = dist2d(w[0], w[1]);
+        if len >= left {
+            let t = left / len;
+            return Some([w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t, w[1][2]]);
+        }
+        left -= len;
+    }
+    None
+}
+
+/// The car came in along the route's segment into the junction at `node` (the first of its turn group) and
+/// went on to the route point 25 m past the group's last junction, without a detour.
+fn followed(ticks: &[&Tick], pass: &Pass, route: &Route, node: V3) -> bool {
+    let (group, _, after_m) = turn_group(route, node);
+    let Some(next) = ahead_of(route, *group.last().unwrap_or(&node), TURN_SPAN_M) else { return false };
+    let p = &route.points;
+    let Some(k) = (1..p.len()).find(|&k| dist2d(p[k], group[0]) < 1.0) else { return false };
+    let incoming = (p[k][1] - p[k - 1][1]).atan2(p[k][0] - p[k - 1][0]).to_degrees();
+    let h = pass.heading_before.to_radians();
+    let car = h.cos().atan2(-h.sin()).to_degrees();
+    if wrap(car - incoming).abs() > APPROACH_DEG {
+        return false;
+    }
+    let mut path = 0.0;
+    for w in ticks[pass.index..].windows(2) {
+        if dist2d(w[0].snap.pos, next) < FOLLOW_M {
+            return true;
+        }
+        path += dist2d(w[0].snap.pos, w[1].snap.pos);
+        if path > TURN_SPAN_M + after_m + FOLLOW_DETOUR_M {
+            return false;
+        }
+    }
+    false
+}
+
+/// The maneuver an "이어서" cue announces.
+fn base(event: Event) -> Event {
+    match event {
+        Event::AndThenTurnLeft => Event::TurnLeft,
+        Event::AndThenTurnRight => Event::TurnRight,
+        Event::AndThenKeepLeft => Event::KeepLeft,
+        Event::AndThenKeepRight => Event::KeepRight,
+        Event::AndThenUTurn => Event::UTurn,
+        Event::AndThenExitLeft => Event::ExitLeft,
+        Event::AndThenExitRight => Event::ExitRight,
+        Event::AndThenHighwayEnter => Event::HighwayEnter,
+        e => e,
+    }
+}
+
+fn direction(event: Event) -> Option<f32> {
+    match base(event) {
+        Event::TurnLeft | Event::KeepLeft | Event::ExitLeft => Some(1.0),
+        Event::TurnRight | Event::KeepRight | Event::ExitRight => Some(-1.0),
+        _ => None,
+    }
+}
+
+fn is_maneuver(event: Event) -> bool {
+    direction(event).is_some() || base(event) == Event::UTurn
+}
+
+fn is_context(event: Event) -> bool {
+    matches!(event, Event::SharpCurve | Event::Tunnel | Event::Overpass | Event::Underpass | Event::HighwayEnter)
+}
+
+/// A car turning back swings wide, so a U-turn is measured over this much more road.
+const UTURN_EXTRA_M: f32 = 35.0;
+/// A U-turn cue matches a car that turned at least this much.
+const UTURN_MATCH_DEG: f32 = 120.0;
+
+/// A sharp-curve cue matches a car that then changed heading this much around the curve.
+const CURVE_TURN_DEG: f32 = 40.0;
+
+#[derive(Default)]
+pub struct Report {
+    pub lines: Vec<String>,
+    pub failures: Vec<String>,
+    pub turns_checked: usize,
+    pub turns_skipped: usize,
+}
+
+impl Report {
+    fn fail(&mut self, msg: String) {
+        self.lines.push(format!("FAIL {msg}"));
+        self.failures.push(msg);
+    }
+}
+
+fn route_at<'a>(ticks: &[&'a Tick], time: u32) -> Option<&'a Route> {
+    ticks.iter().rev().find(|t| t.snap.time_ms <= time).and_then(|t| match &t.snap.route {
+        RouteState::Ready(r) => Some(r),
+        _ => None,
+    })
+}
+
+fn fmt_say(s: &Said) -> String {
+    let at = s.say.at_m.map_or("now".to_owned(), |m| format!("{m}m"));
+    let rem = s.say.remaining_m.map_or(String::new(), |r| format!(" rem={r:.0}"));
+    format!("run {} t={} {:?}@{at}{rem}", s.run, s.time_ms, s.say.event)
+}
+
+/// Checks spoken cues (`said`, in time order); `voice_of` gives the phrases of each run's voice.
+pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook, said: &[Said]) -> Report {
+    let mut r = Report::default();
+
+    for w in said.windows(2) {
+        let (first, next) = (w[0].say.event, w[1].say.event);
+        let cuts_greeting = match first {
+            Event::Start => is_maneuver(next) || next == Event::Arrive,
+            Event::Arrive => is_maneuver(next) || next == Event::Start,
+            _ => false,
+        };
+        let cut_by_preview = session.previews.iter().any(|&t| t >= w[0].time_ms && t <= w[1].time_ms);
+        if w[1].time_ms < w[0].time_ms + w[0].say.duration_ms && !cuts_greeting && !cut_by_preview {
+            r.fail(format!("overlap: {} starts before {} ends", fmt_say(&w[1]), fmt_say(&w[0])));
+        }
+    }
+
+    let runs: Vec<u32> = {
+        let mut v: Vec<u32> = session.ticks.iter().map(|t| t.run).collect();
+        v.dedup();
+        v
+    };
+    for &run in &runs {
+        let ticks: Vec<&Tick> = session.ticks.iter().filter(|t| t.run == run).collect();
+        let run_said: Vec<&Said> = said.iter().filter(|s| s.run == run).collect();
+        let end = session.ends.iter().find(|e| e.run == run);
+        let voice = voice_of(run);
+        let can = |e: Event, when: When| compose(e, when, |id| voice.contains_key(&id)).is_some();
+        r.lines.push(format!(
+            "== run {run}: {} ticks, end {}",
+            ticks.len(),
+            end.map_or("none".to_owned(), |e| format!("{} at {:.0} m", e.reason, e.dist))
+        ));
+        for s in &run_said {
+            r.lines.push(format!("  {}", fmt_say(s)));
+        }
+
+        let first_ready = ticks.iter().find(|t| matches!(t.snap.route, RouteState::Ready(_)));
+        if can(Event::Start, When::Now)
+            && let Some(first) = first_ready
+        {
+            let starts: Vec<&&Said> = run_said.iter().filter(|s| s.say.event == Event::Start).collect();
+            // The start cue gives way to guidance that is due as soon as the route appears.
+            let busy_at_once =
+                run_said.iter().any(|s| is_maneuver(s.say.event) && s.time_ms <= first.snap.time_ms + 8_000);
+            let ok = match starts.as_slice() {
+                [] => busy_at_once,
+                [s] => s.time_ms <= first.snap.time_ms + 8_000,
+                _ => false,
+            };
+            if !ok {
+                r.fail(format!("run {run}: {} start cues, expected one within 8 s of the route", starts.len()));
+            }
+        }
+        if can(Event::Arrive, When::Now)
+            && let Some(e) = end
+        {
+            let arrives = run_said.iter().filter(|s| s.say.event == Event::Arrive).count()
+                + said
+                    .iter()
+                    .filter(|s| {
+                        s.say.event == Event::Arrive
+                            && s.run != run
+                            && s.time_ms > e.time_ms
+                            && s.time_ms <= e.time_ms + 8_000
+                    })
+                    .count();
+            if e.reason == "arrived" && arrives != 1 {
+                r.fail(format!("run {run} arrived but {arrives} arrive cues"));
+            }
+            if e.dist > 100.0 && arrives != 0 {
+                r.fail(format!("run {run} ended {:.0} m away but {arrives} arrive cues", e.dist));
+            }
+        }
+
+        for s in &run_said {
+            if let (Some(m), Some(rem)) = (s.say.at_m, s.say.remaining_m)
+                && (rem > m as f32 + 1.0 || rem < m as f32 * 0.7 - 1.0)
+            {
+                r.fail(format!("{}: distance cue outside its window", fmt_say(s)));
+            }
+            if let (Some(named), Some(rem)) = (s.say.utterance.distance_m(), s.say.remaining_m)
+                && named as f32 > rem + 1.0
+            {
+                r.fail(format!("{}: says {named} m with {rem:.0} m left", fmt_say(s)));
+            }
+            if let Some(node) = s.say.node.filter(|_| is_context(s.say.event)) {
+                let from = ticks.iter().position(|t| t.snap.time_ms >= s.time_ms).unwrap_or(ticks.len());
+                match pass(&ticks, from, node) {
+                    None => r.lines.push(format!("    car never reached {:.1},{:.1}", node[0], node[1])),
+                    Some(p) => {
+                        r.lines.push(format!(
+                            "    car passed {:.1},{:.1} {} ms after the cue, turning {:+.0}",
+                            node[0],
+                            node[1],
+                            p.time_ms - s.time_ms,
+                            p.turn_deg
+                        ));
+                        if s.say.event == Event::SharpCurve && p.turn_deg.abs() < CURVE_TURN_DEG {
+                            r.fail(format!("{}: car turned only {:+.0}", fmt_say(s), p.turn_deg));
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(node) = s.say.node.filter(|_| is_maneuver(s.say.event)) else { continue };
+            let Some(route) = route_at(&ticks, s.time_ms) else { continue };
+            let (_, before_m, mut after_m) = turn_group(route, node);
+            if base(s.say.event) == Event::UTurn {
+                after_m += UTURN_EXTRA_M;
+            }
+            let from = ticks.iter().position(|t| t.snap.time_ms >= s.time_ms).unwrap_or(ticks.len());
+            let Some(p) = pass_span(&ticks, from, node, before_m, after_m) else {
+                r.turns_skipped += 1;
+                r.lines.push(format!("    car never reached {:.1},{:.1}", node[0], node[1]));
+                continue;
+            };
+            if !followed(&ticks, &p, route, node) {
+                r.turns_skipped += 1;
+                r.lines.push(format!(
+                    "    car left the route at {:.1},{:.1} (turned {:+.0})",
+                    node[0], node[1], p.turn_deg
+                ));
+                continue;
+            }
+            r.turns_checked += 1;
+            r.lines.push(format!(
+                "    car turned {:+.0} at {:.1},{:.1}, {} ms after the cue",
+                p.turn_deg,
+                node[0],
+                node[1],
+                p.time_ms - s.time_ms
+            ));
+            let ok = match (base(s.say.event), direction(s.say.event)) {
+                (Event::UTurn, _) => p.turn_deg.abs() >= UTURN_MATCH_DEG,
+                // The way the car turned, or the way it ended up facing after a loop ramp.
+                (Event::TurnLeft | Event::TurnRight, Some(sign)) => {
+                    [p.turn_deg, wrap(p.turn_deg)].iter().any(|d| d * sign >= CLEAR_TURN_DEG)
+                }
+                (_, Some(sign)) => {
+                    p.turn_deg.abs() < 15.0 || [p.turn_deg, wrap(p.turn_deg)].iter().any(|d| d * sign > 0.0)
+                }
+                _ => true,
+            };
+            if !ok {
+                r.fail(format!("{}: car turned {:+.0}", fmt_say(s), p.turn_deg));
+            }
+            if s.say.at_m.is_none() && s.time_ms + s.say.duration_ms > p.time_ms + 500 {
+                r.fail(format!(
+                    "{}: clip ends {} ms after the car passed the junction",
+                    fmt_say(s),
+                    s.time_ms + s.say.duration_ms - p.time_ms
+                ));
+            }
+        }
+
+        // Every sharp turn the car made at a route junction while following the route was announced, when the
+        // route left room for one of the voice's cues after the junction before it.
+        let mut seen: Vec<(V3, u32, f32)> = Vec::new();
+        for t in &ticks {
+            let RouteState::Ready(route) = &t.snap.route else { continue };
+            let p = &route.points;
+            let junction = |k: usize| route.roads.get(k).is_some_and(|r| r.junction);
+            for k in 1..p.len().saturating_sub(1) {
+                if !junction(k)
+                    || seen.iter().any(|(n, _, _)| dist2d(*n, p[k]) < 1.0)
+                    || dist2d(t.snap.pos, p[k]) < MUST_ANNOUNCE_SEEN_M
+                {
+                    continue;
+                }
+                let prev = (1..k).rev().find(|&j| junction(j)).unwrap_or(0);
+                let room: f32 = p[prev..=k].windows(2).map(|w| dist2d(w[0], w[1])).sum();
+                seen.push((p[k], t.snap.time_ms, room));
+            }
+        }
+        for (node, seen_at, room) in seen {
+            let from = ticks.iter().position(|t| t.snap.time_ms >= seen_at).unwrap_or(0);
+            let Some(p) = pass(&ticks, from, node) else { continue };
+            let Some(route) = route_at(&ticks, ticks[p.index].snap.time_ms) else { continue };
+            if p.turn_deg.abs() < MUST_ANNOUNCE_DEG || !followed(&ticks, &p, route, node) {
+                continue;
+            }
+            let want = if p.turn_deg > 0.0 { Event::TurnLeft } else { Event::TurnRight };
+            let last_stage = *CITY_STAGES.last().unwrap() as f32;
+            let needed = match (can(want, When::Now), can(want, When::Stage(last_stage))) {
+                (true, _) => AT_TURN_ROOM_M,
+                (false, true) => last_stage,
+                (false, false) => f32::INFINITY,
+            };
+            if room < needed {
+                continue;
+            }
+            let (group, _, _) = turn_group(route, node);
+            let announced = run_said.iter().any(|s| {
+                s.time_ms <= p.time_ms
+                    && s.say.node.is_some_and(|n| group.iter().any(|g| dist2d(n, *g) < 3.0))
+                    && (direction(s.say.event)
+                        .is_some_and(|d| [p.turn_deg, wrap(p.turn_deg)].iter().any(|t| d * t > 0.0))
+                        || (base(s.say.event) == Event::UTurn && p.turn_deg.abs() >= UTURN_MATCH_DEG))
+            });
+            if !announced {
+                r.fail(format!(
+                    "run {run}: car turned {:+.0} at {:.1},{:.1} without a cue",
+                    p.turn_deg, node[0], node[1]
+                ));
+            }
+        }
+    }
+    r
+}
