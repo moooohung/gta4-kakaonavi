@@ -9,7 +9,7 @@
 //! - 0x8E57C0 queues a phrase (14 entries of token, delay, flag) on the GPS speech entity; tokens index the
 //!   name table at 0x1032FE8. It only copies the phrase into the entity, and both callers ignore its result.
 
-use crate::guide::{Crossing, RoadPoint, Route, RouteState, V3};
+use crate::guide::{Crossing, Landmark, RoadPoint, Route, RouteState, V3};
 use crate::log;
 use crate::mem;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,6 +33,28 @@ const JUNCTION_MIN: u8 = 3;
 /// expressways (see world.rs).
 const TUNNEL_BIT: u8 = 0x80;
 const FAST_CLASS: u8 = 2;
+/// Path link byte +5 (see world.rs): the lanes towards the linked node, and the traffic-light group.
+const LINK_LANES: u8 = 0x07;
+const LINK_SIGNAL: u8 = 0xC0;
+/// The toll booths of Liberty City by site, from the positions of the booth objects.
+const TOLL_SITES: &[&[V3]] = &[
+    // East Borough Bridge.
+    &[[540.6, 755.0, 0.0], [548.6, 754.1, 0.0], [551.6, 763.2, 0.0], [559.4, 763.2, 0.0]],
+    // Dukes Bay Bridge.
+    &[[1364.8, 1005.9, 0.0], [1360.1, 1000.8, 0.0]],
+    // Francis International Airport.
+    &[[2302.2, 337.4, 0.0], [2309.4, 337.4, 0.0]],
+];
+/// A path node this close to a booth is a toll lane: those lie 3 to 7 m from the booths, and the road under
+/// the East Borough plaza passes 9 m from one.
+const TOLL_LANE_M: f32 = 8.0;
+
+/// The centre of the toll booth site whose lanes include the path node at `node`.
+pub fn toll_site(node: V3) -> Option<V3> {
+    let site = TOLL_SITES.iter().find(|site| site.iter().any(|&b| crate::guide::dist2d(b, node) < TOLL_LANE_M))?;
+    let n = site.len() as f32;
+    Some(site.iter().fold([0.0; 3], |c, b| [c[0] + b[0] / n, c[1] + b[1] / n, c[2] + b[2] / n]))
+}
 
 /// The slot to follow: the first with a ready route, else the first with a destination.
 pub fn pick_slot(slots: &[Slot]) -> Option<&Slot> {
@@ -42,25 +64,52 @@ pub fn pick_slot(slots: &[Slot]) -> Option<&Slot> {
         .or_else(|| slots.iter().find(|s| matches!(s.state, 1 | 2)))
 }
 
-/// The route state of `slot` (from `pick_slot`), with the path node flag bytes +0x1C..+0x1F of its points
-/// (empty when not known) and the roads crossing it.
-pub fn route_state(slot: Option<&Slot>, node_flags: &[[u8; 4]], crossings: Vec<Crossing>) -> RouteState {
+/// The path network along a slot's points, each list empty when not known.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlotRoads {
+    /// The path node flag bytes +0x1C..+0x1F of each point.
+    pub node_flags: Vec<[u8; 4]>,
+    /// The English name of each point's street.
+    pub streets: Vec<String>,
+    /// Link byte +5 of the last link into each point (0 for the first).
+    pub links: Vec<u8>,
+    pub crossings: Vec<Crossing>,
+    pub signals: Vec<Landmark>,
+    pub tolls: Vec<Landmark>,
+}
+
+/// Whether a path link with byte +5 `link` leads to traffic lights.
+pub fn signalled(link: u8) -> bool {
+    link & LINK_SIGNAL != 0
+}
+
+/// The route state of `slot` (from `pick_slot`) on the path network `roads` along it.
+pub fn route_state(slot: Option<&Slot>, roads: &SlotRoads) -> RouteState {
     match slot {
         Some(s) if s.state == READY => {
-            let roads = s
+            let points = s
                 .flags
                 .iter()
                 .enumerate()
                 .map(|(i, f)| {
-                    let nf = node_flags.get(i).copied().unwrap_or_default();
+                    let nf = roads.node_flags.get(i).copied().unwrap_or_default();
                     RoadPoint {
                         junction: f & 0x0F >= JUNCTION_MIN,
                         fast: (nf[2] >> 4) & 3 >= FAST_CLASS,
                         tunnel: nf[1] & TUNNEL_BIT != 0,
+                        lanes: roads.links.get(i).map_or(0, |l| l & LINK_LANES),
+                        highway: roads.streets.get(i).filter(|s| !s.is_empty()).map(|s| crate::guide::is_highway(s)),
                     }
                 })
                 .collect();
-            RouteState::Ready(Route { dest: s.dest, points: s.points.clone(), roads, crossings })
+            RouteState::Ready(Route {
+                dest: s.dest,
+                points: s.points.clone(),
+                roads: points,
+                crossings: roads.crossings.clone(),
+                signals: roads.signals.clone(),
+                tolls: roads.tolls.clone(),
+            })
         }
         Some(s) => RouteState::Calculating { dest: s.dest },
         None => RouteState::None,
@@ -224,4 +273,20 @@ pub fn init(base: usize) -> bool {
     hook_sites("phrase queue", &QUEUE_PHRASE_SITES, QUEUE_PHRASE, queue_phrase_hook as *const () as usize, &ORIG_QUEUE);
     log!("gps: slots at {:08X}", va(SLOTS));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toll_lane_nodes_find_their_site_and_nearby_roads_do_not() {
+        // Path nodes from a node dump: toll lanes at each site, and the road under the East Borough plaza.
+        let east = toll_site([545.0, 756.375, 19.906]).unwrap();
+        assert!((east[0] - 550.05).abs() < 0.01 && (east[1] - 758.875).abs() < 0.01, "{east:?}");
+        assert!(toll_site([1363.5, 1009.625, 12.594]).is_some());
+        assert!(toll_site([2312.5, 337.125, 4.891]).is_some());
+        assert_eq!(toll_site([565.375, 770.125, 12.0]), None);
+        assert_eq!(toll_site([2325.1, 337.4, 4.9]), None);
+    }
 }

@@ -11,6 +11,7 @@ mod natives;
 mod navi;
 pub mod replay;
 mod settings;
+mod text;
 pub mod voice;
 mod world;
 
@@ -65,7 +66,12 @@ impl Plugin {
         let now = natives::game_timer();
         let module = &self.module;
         let navi = self.navi.get_or_insert_with(|| {
-            navi::Navi::start(&module.with_extension("ini"), &module.with_extension("").join("voices"))
+            let game = module_path(core::ptr::null_mut()).with_file_name("");
+            navi::Navi::start(
+                &module.with_extension("ini"),
+                &module.with_extension("").join("voices"),
+                &game.join("common").join("text").join("american.gxt"),
+            )
         });
         if let Some(test) = &mut self.test {
             test.tick(player, ped, now);
@@ -159,6 +165,9 @@ fn install(module: *mut c_void) {
     );
 }
 
+/// # Safety
+///
+/// Only the Windows loader calls this, with the module handle of this DLL in `module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
     if reason == DLL_PROCESS_ATTACH {
