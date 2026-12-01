@@ -148,6 +148,45 @@ pub struct Route {
     pub tolls: Vec<Landmark>,
     /// The roads at the route's junction groups, where the map knows them.
     pub junctions: Junctions,
+    /// The maneuvers the game itself lists, where it has such a list; they replace the turns read from the
+    /// route's junctions and shape. An empty list means the game names no maneuver. Highway entries and exits
+    /// still come from the route's fast stretches.
+    pub turns: Option<Vec<GivenTurn>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnKind {
+    Turn,
+    Keep,
+    Exit,
+    UTurn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// A maneuver at route point `index` from the game's own turn list. Indices past the route's points are
+/// ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GivenTurn {
+    pub index: usize,
+    pub kind: TurnKind,
+    pub side: Side,
+}
+
+impl GivenTurn {
+    fn event(self) -> Event {
+        let side = |left, right| if self.side == Side::Left { left } else { right };
+        match self.kind {
+            TurnKind::Turn => side(Event::TurnLeft, Event::TurnRight),
+            TurnKind::Keep => side(Event::KeepLeft, Event::KeepRight),
+            TurnKind::Exit => side(Event::ExitLeft, Event::ExitRight),
+            TurnKind::UTurn => Event::UTurn,
+        }
+    }
 }
 
 /// A plan-view direction, kept as given so a logged one replays bit for bit; finite with a length.
@@ -578,36 +617,52 @@ fn group_turn(route: &Route, group: &[usize]) -> f32 {
     }
 }
 
-/// The route's maneuvers in route order: turns at junctions, and joining or leaving a highway.
+/// The route's maneuvers in route order: the game's own turns where it lists them, else turns at junctions;
+/// and joining or leaving a highway.
 pub fn maneuvers(route: &Route) -> Vec<Point> {
     let p = &route.points;
     let cum = cumulative(p);
-    let mut out: Vec<Point> = Vec::new();
     let groups = junction_groups(route);
-    for (g, group) in groups.iter().enumerate() {
-        let turn = group_turn(route, group);
-        // The cue belongs to the node where the route bends most.
-        let k = *group
+    let mut out: Vec<Point> = match &route.turns {
+        Some(turns) => turns
             .iter()
-            .max_by(|&&a, &&b| {
-                turn_at(route, a, DIRECTION_SPAN_M).abs().total_cmp(&turn_at(route, b, DIRECTION_SPAN_M).abs())
-            })
-            .unwrap();
-        let event = match route.junctions.get(g) {
-            Some(roads) => classify_junction(roads),
-            None => classify(turn),
-        };
-        if let Some(event) = event {
-            out.push(Point {
-                index: k,
-                node: p[k],
-                event,
-                turn_deg: turn,
-                lanes: route.road(group[0]).lanes,
+            .filter(|t| t.index < p.len())
+            .map(|t| Point {
+                index: t.index,
+                node: p[t.index],
+                event: t.event(),
+                turn_deg: turn_at(route, t.index, DIRECTION_SPAN_M),
+                lanes: route.road(t.index).lanes,
                 ahead_m: 0.0,
-            });
-        }
-    }
+            })
+            .collect(),
+        None => groups
+            .iter()
+            .enumerate()
+            .filter_map(|(g, group)| {
+                let turn = group_turn(route, group);
+                // The cue belongs to the node where the route bends most.
+                let k = *group
+                    .iter()
+                    .max_by(|&&a, &&b| {
+                        turn_at(route, a, DIRECTION_SPAN_M).abs().total_cmp(&turn_at(route, b, DIRECTION_SPAN_M).abs())
+                    })
+                    .unwrap();
+                let event = match route.junctions.get(g) {
+                    Some(roads) => classify_junction(roads),
+                    None => classify(turn),
+                }?;
+                Some(Point {
+                    index: k,
+                    node: p[k],
+                    event,
+                    turn_deg: turn,
+                    lanes: route.road(group[0]).lanes,
+                    ahead_m: 0.0,
+                })
+            })
+            .collect(),
+    };
     for (s, e) in runs(route, &cum, HIGHWAY_MIN_M, |i| route.fast(i)) {
         if s > 0 {
             out.retain(|m| !(m.index <= s && cum[s] - cum[m.index] <= RAMP_M));
