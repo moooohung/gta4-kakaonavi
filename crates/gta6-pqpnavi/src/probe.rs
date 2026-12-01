@@ -152,7 +152,13 @@ impl ClockScan {
             }
             Some(c) if self.intervals < CLOCK_INTERVALS => {
                 c.retain(|&i| CLOCK_RATIO.contains(&ratio(i as usize)));
-                Some(format!("candidates={}", c.len()))
+                let line = format!("candidates={}", c.len());
+                self.intervals += 1;
+                // Nothing ticked yet (the title was still loading): start over from this snapshot.
+                if c.is_empty() {
+                    (self.candidates, self.intervals) = (None, 0);
+                }
+                Some(line)
             }
             Some(c) => {
                 let shown: Vec<String> = c
@@ -163,7 +169,6 @@ impl ClockScan {
                 Some(format!("dt={dt} n={} [{}]", c.len(), shown.join(" ")))
             }
         };
-        self.intervals += 1;
         (self.prev, self.prev_ms) = (words, now);
         line
     }

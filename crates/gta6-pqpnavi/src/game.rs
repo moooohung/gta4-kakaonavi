@@ -5,6 +5,7 @@ use crate::gps::{self, Slot};
 use crate::mem::{self, Image};
 use crate::navi::{Brain, Car, Frame, cue_text, frame_line, route_line};
 use crate::offsets::gps::SLOT_COUNT;
+use crate::testpad;
 use crate::world::{self, Player};
 use crate::{probe, profile};
 use pqpnavi_core::guide::{Phrasebook, RoadPoint, V3, dist2d};
@@ -27,25 +28,51 @@ const ROADS_REFRESH_MS: u32 = 5_000;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// Where the test pad is in a test run.
+#[derive(Clone, Copy, PartialEq)]
+enum PadPhase {
+    /// Pressing A until the player ped exists, then waiting `probe_after_ms` (if any) before the probe moves.
+    FirstScreen {
+        probe_after_ms: Option<u32>,
+    },
+    WaitProbe {
+        start_at: u32,
+    },
+    Probe {
+        start_at: u32,
+    },
+    Done,
+}
+
 /// Called on DLL_PROCESS_DETACH: the worker ends and the game's GPS voice is given back.
 pub fn stop() {
     STOP.store(true, Ordering::Relaxed);
     gps::unmute();
 }
 
-/// `PqpNavi.test.ini`, present only in test runs: probe dumps, the search for the game's clock, a trace of
-/// every tick, and the voices folder.
+/// `PqpNavi.test.ini`, present only in runner-launched tests: probe dumps, the search for the game's clock, a
+/// trace of every tick, the voices folder, the test pad that gets past the first screen, and when after the
+/// player appears it makes its probe moves.
 struct TestIni {
     probe_every_ms: Option<u32>,
     clock_scan: bool,
     trace: bool,
     voices: Option<PathBuf>,
+    pass_first_screen: bool,
+    pad_probe_after_ms: Option<u32>,
 }
 
 impl TestIni {
     fn load(path: &Path) -> TestIni {
         let Ok(text) = std::fs::read_to_string(path) else {
-            return TestIni { probe_every_ms: None, clock_scan: false, trace: false, voices: None };
+            return TestIni {
+                probe_every_ms: None,
+                clock_scan: false,
+                trace: false,
+                voices: None,
+                pass_first_screen: false,
+                pad_probe_after_ms: None,
+            };
         };
         let get = |key: &str| {
             text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()))
@@ -55,6 +82,8 @@ impl TestIni {
             clock_scan: get("clock_scan") == Some("1"),
             trace: get("trace") != Some("0"),
             voices: get("voices").map(PathBuf::from),
+            pass_first_screen: get("pass_first_screen") != Some("0"),
+            pad_probe_after_ms: get("pad_probe_after_ms").and_then(|v| v.parse().ok()),
         }
     }
 }
@@ -87,10 +116,17 @@ pub fn run(module: usize) {
     let mut navi: Option<Navi> = None;
     let voices = test.voices.clone().unwrap_or_else(|| dir.join("PqpNavi").join("voices"));
     let clock = Instant::now();
+    let mut pad = match test.pass_first_screen {
+        true => PadPhase::FirstScreen { probe_after_ms: test.pad_probe_after_ms },
+        false => PadPhase::Done,
+    };
     while !STOP.load(Ordering::Relaxed) {
         std::thread::sleep(TICK);
         let now = clock.elapsed().as_millis() as u32;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if pad != PadPhase::Done {
+                pad = test_pad(&img, pad, now);
+            }
             if let Some(p) = &mut probe {
                 p.tick(&img, now);
             }
@@ -100,11 +136,56 @@ pub fn run(module: usize) {
         }));
         if r.is_err() {
             log!("worker panicked; PqpNavi disabled");
+            testpad::set(None);
             gps::unmute();
             return;
         }
     }
     gps::unmute();
+}
+
+/// Moves the test pad on: A until the first screen gives way to the player ped (the first screen has none),
+/// then the probe moves, each logged with the player's position and heading row so they can be read against
+/// the clocks and the walk.
+fn test_pad(img: &Image, phase: PadPhase, now: u32) -> PadPhase {
+    let player = world::player(img);
+    let next = match phase {
+        PadPhase::FirstScreen { probe_after_ms } if player.is_some() => {
+            log!("TESTPAD gt={now} player ped present; first screen passed");
+            probe_after_ms.map_or(PadPhase::Done, |after| PadPhase::WaitProbe { start_at: now + after })
+        }
+        PadPhase::FirstScreen { .. } => {
+            testpad::set(Some(testpad::first_screen(now)));
+            return phase;
+        }
+        PadPhase::WaitProbe { start_at } if now >= start_at => PadPhase::Probe { start_at },
+        PadPhase::Probe { start_at } => match testpad::probe_moves(now - start_at) {
+            None => PadPhase::Done,
+            Some((name, held)) => {
+                testpad::set(Some(held));
+                if let (Some(n), Some(p)) = (name, &player) {
+                    let axes = [0x40, 0x50].map(|o| mem::v3(p.ped + o).unwrap_or_default());
+                    log!(
+                        "TESTPAD gt={now} move={n} pos={:.2},{:.2},{:.2} fwd_hdg={:.1} right_hdg={:.1}",
+                        p.pos[0],
+                        p.pos[1],
+                        p.pos[2],
+                        world::heading_deg(axes[1]),
+                        world::heading_deg(axes[0])
+                    );
+                }
+                PadPhase::Probe { start_at }
+            }
+        },
+        other => other,
+    };
+    if matches!(next, PadPhase::Done | PadPhase::WaitProbe { .. }) {
+        testpad::set(None);
+    }
+    if next == PadPhase::Done && phase != PadPhase::Done {
+        log!("TESTPAD gt={now} done; pad disconnected");
+    }
+    next
 }
 
 fn game_focused() -> bool {

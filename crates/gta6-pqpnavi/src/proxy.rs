@@ -2,10 +2,10 @@
 //! from its own folder. Every XInput export forwards to the system's DLL, loaded on first use, and DllMain only
 //! starts the worker thread.
 
-use crate::game;
+use crate::{game, testpad};
 use core::ffi::c_void;
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::{ERROR_DEVICE_NOT_CONNECTED, HMODULE};
+use windows_sys::Win32::Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_SUCCESS, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
@@ -29,6 +29,20 @@ fn resolve(name: &'static str) -> usize {
     }
 }
 
+/// Calls the system's export `$export`, or answers that no pad is connected when it has none.
+macro_rules! call_system {
+    ($export:expr, ($($arg:ident: $ty:ty),*)) => {{
+        static REAL: OnceLock<usize> = OnceLock::new();
+        match *REAL.get_or_init(|| resolve($export)) {
+            0 => ERROR_DEVICE_NOT_CONNECTED,
+            f => {
+                let f: unsafe extern "system" fn($($ty),*) -> u32 = unsafe { core::mem::transmute(f) };
+                unsafe { f($($arg),*) }
+            }
+        }
+    }};
+}
+
 macro_rules! forward {
     ($name:ident($($arg:ident: $ty:ty),* $(,)?)) => {
         /// # Safety
@@ -36,21 +50,69 @@ macro_rules! forward {
         /// The XInput contract: the caller passes what the system's export of the same name takes.
         #[unsafe(no_mangle)]
         pub unsafe extern "system" fn $name($($arg: $ty),*) -> u32 {
-            static REAL: OnceLock<usize> = OnceLock::new();
-            match *REAL.get_or_init(|| resolve(concat!(stringify!($name), "\0"))) {
-                0 => ERROR_DEVICE_NOT_CONNECTED,
-                f => {
-                    let f: unsafe extern "system" fn($($ty),*) -> u32 = unsafe { core::mem::transmute(f) };
-                    unsafe { f($($arg),*) }
-                }
-            }
+            call_system!(concat!(stringify!($name), "\0"), ($($arg: $ty),*))
         }
     };
 }
 
-forward!(XInputGetState(user: u32, state: *mut c_void));
 forward!(XInputSetState(user: u32, vibration: *mut c_void));
-forward!(XInputGetCapabilities(user: u32, flags: u32, caps: *mut c_void));
+
+/// `XINPUT_STATE`.
+#[repr(C)]
+#[derive(Default)]
+struct PadState {
+    packet: u32,
+    buttons: u16,
+    triggers: [u8; 2],
+    lx: i16,
+    ly: i16,
+    right: [i16; 2],
+}
+
+/// `XINPUT_CAPABILITIES`.
+#[repr(C)]
+struct PadCaps {
+    kind: u8,
+    sub_kind: u8,
+    flags: u16,
+    rest: [u8; 16],
+}
+
+/// # Safety
+///
+/// The XInput contract: `state` points to an `XINPUT_STATE`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn XInputGetState(user: u32, state: *mut c_void) -> u32 {
+    let rc = call_system!("XInputGetState\0", (user: u32, state: *mut c_void));
+    let Some((pad, packet)) = testpad::read(user) else { return rc };
+    let state = state.cast::<PadState>();
+    if rc != ERROR_SUCCESS {
+        unsafe { state.write(PadState::default()) };
+    }
+    unsafe {
+        (*state).packet = (*state).packet.wrapping_add(packet);
+        (*state).buttons |= pad.buttons;
+        if pad.ly != 0 {
+            (*state).ly = pad.ly;
+        }
+    }
+    ERROR_SUCCESS
+}
+
+/// # Safety
+///
+/// The XInput contract: `caps` points to an `XINPUT_CAPABILITIES`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn XInputGetCapabilities(user: u32, flags: u32, caps: *mut c_void) -> u32 {
+    const XINPUT_DEVTYPE_GAMEPAD: u8 = 1;
+    let rc = call_system!("XInputGetCapabilities\0", (user: u32, flags: u32, caps: *mut c_void));
+    if rc == ERROR_SUCCESS || testpad::read(user).is_none() {
+        return rc;
+    }
+    let pad = PadCaps { kind: XINPUT_DEVTYPE_GAMEPAD, sub_kind: XINPUT_DEVTYPE_GAMEPAD, flags: 0, rest: [0; 16] };
+    unsafe { caps.cast::<PadCaps>().write(pad) };
+    ERROR_SUCCESS
+}
 forward!(XInputGetBatteryInformation(user: u32, kind: u8, info: *mut c_void));
 forward!(XInputGetKeystroke(user: u32, reserved: u32, keystroke: *mut c_void));
 forward!(

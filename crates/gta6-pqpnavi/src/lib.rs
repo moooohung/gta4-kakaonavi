@@ -11,4 +11,5 @@ mod probe;
 pub mod profile;
 mod proxy;
 pub mod replay;
+mod testpad;
 mod world;
