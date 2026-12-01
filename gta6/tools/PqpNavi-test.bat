@@ -4,11 +4,13 @@ rem Runs GTA 6 once with PqpNavi's test settings and then puts the user's own fi
 rem ends. The game starts the way Foxhound's README says (Foxhound.exe --play): the saved launcher.ini settings and
 rem the shader and pipeline caches built with them. The title's saves and storage (%LOCALAPPDATA%\victory\data, the
 rem story progress among them) are mirrored first and mirrored back afterwards, so a test drive changes no save. If an
-rem earlier run never got to put the files back, they go back before anything else.
-rem The test files are applied, the game run and the files put back by a supervisor this launcher starts in a
-rem console of its own, so closing or killing this launcher still restores them when the game exits. The supervisor
-rem inherits the lock, and the game gets this run's token (PQPNAVI_TEST_RUN, also in the pending mark): PqpNavi
-rem turns its test behaviour on only when the two match, so test files left behind do nothing in a normal launch.
+rem earlier run never got to put the files back, they go back before anything else; the saves as they are then (a
+rem normal launch may have saved since) are first copied to _pqpnavi-test\kept-saves\<date-time>, so no save is lost.
+rem The test files are applied, the game run and the files put back by a supervisor this launcher starts without a
+rem window (its output goes to _pqpnavi-test\supervisor.log, shown here when it ends), so closing or killing this
+rem launcher still restores them when the game exits. The supervisor inherits the lock, and the game gets this run's
+rem token (PQPNAVI_TEST_RUN, also in the pending mark): PqpNavi turns its test behaviour on only when the two match,
+rem so test files left behind do nothing in a normal launch.
 rem   PqpNavi-test.bat           run with _pqpnavi-test\PqpNavi.test.ini (requires it unless dry-run)
 rem   PqpNavi-test.bat dry-run   back up, apply and restore the files without starting the game
 rem   PqpNavi-test.bat restore   only put back what an interrupted run left
@@ -65,7 +67,9 @@ exit /b %RC%
 :main
 call :wait_game || exit /b 1
 if exist "%PENDING%" (
+    set "KEEP_CURRENT=1"
     call :restore || exit /b 1
+    set "KEEP_CURRENT="
 )
 if /i "%~1"=="restore" exit /b 0
 
@@ -106,8 +110,15 @@ if exist "%TITLE_DATA_DIR%\data\" (
 set "PQPNAVI_TEST_RUN=%RANDOM%%RANDOM%-%RANDOM%%RANDOM%-%RANDOM%%RANDOM%"
 (echo %PQPNAVI_TEST_RUN%)>"%PENDING%" || goto backup_failed
 
-start "PqpNavi GTA 6 test run" /wait /min cmd /d /c ""%~f0" __supervise"
-exit /b %ERRORLEVEL%
+rem The supervisor runs with no window and no tie to this console (CreateNoWindow), and inherits this launcher's
+rem handles, the lock among them (.NET starts it with handle inheritance on).
+set "PQPNAVI_SELF=%~f0"
+set "SUPERVISOR_LOG=%STATE%\supervisor.log"
+if exist "%SUPERVISOR_LOG%" del /f /q "%SUPERVISOR_LOG%"
+pwsh -NoProfile -NonInteractive -Command "$q = [char]34; $si = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c ' + $q + $q + $env:PQPNAVI_SELF + $q + ' __supervise >' + $q + $env:SUPERVISOR_LOG + $q + ' 2>&1' + $q); $si.UseShellExecute = $false; $si.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($si); $p.WaitForExit(); exit $p.ExitCode"
+set "RC=%ERRORLEVEL%"
+if exist "%SUPERVISOR_LOG%" type "%SUPERVISOR_LOG%"
+exit /b %RC%
 
 :supervise
 set "MARK="
@@ -171,6 +182,10 @@ pwsh -NoProfile -NonInteractive -Command "$d = [IO.Path]::GetFullPath($env:GAME_
 exit /b 0
 
 :restore
+call :keep_current || (
+    echo Could not keep a copy of the current saves; nothing was put back, and the test settings stay marked pending.
+    exit /b 1
+)
 set "FAILED="
 if exist "%GAME_DIR%\PqpNavi.log" copy /y "%GAME_DIR%\PqpNavi.log" "%STATE%\last-run.log" >nul
 
@@ -206,6 +221,20 @@ if exist "%PENDING%" (
     echo Restored the previous files but could not clear the pending mark: %PENDING%
     exit /b 1
 )
+exit /b 0
+
+rem Before a recovery puts the saves of an earlier run back, copies the saves as they are now (a normal launch may
+rem have saved since that run) to _pqpnavi-test\kept-saves\<date-time>.
+:keep_current
+if not defined KEEP_CURRENT exit /b 0
+if not exist "%TITLE_DATA_DIR%\data\" exit /b 0
+set "STAMP="
+for /f "usebackq delims=" %%T in (`pwsh -NoProfile -NonInteractive -Command "Get-Date -Format yyyyMMdd-HHmmss"`) do set "STAMP=%%T"
+if not defined STAMP exit /b 1
+set "KEPT=%STATE%\kept-saves\%STAMP%"
+robocopy "%TITLE_DATA_DIR%\data" "%KEPT%" /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 exit /b 1
+echo Recovering an earlier test run: the saves as they were before it are kept in "%KEPT%".
 exit /b 0
 
 :restore_one
