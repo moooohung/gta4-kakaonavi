@@ -76,9 +76,10 @@ const MEASURED_SHARE: f32 = 0.8;
 /// A route to the same destination counts as computed anew when it gains points or its remaining length grows
 /// by more than this (on the 03:02 drive it never grew by more than 5 m without a recalculation, evidence 7.6).
 const REROUTE_M: f32 = 5.0;
-/// A driving car that moves less than this over `STALL` is stalled.
+/// A driving car that moves less than this over `STALL` is stalled. On the first suite runs the car stood 15 to
+/// 35 s at junctions (lights, queues) and then drove on, so `STALL` is longer than that.
 const STALL_M: f32 = 5.0;
-const STALL: Duration = Duration::from_secs(20);
+const STALL: Duration = Duration::from_secs(45);
 const DRIVE_LIMIT: Duration = Duration::from_secs(600);
 /// How far along GPS slot 0's route ahead of the car the drive task is aimed. Aimed at the destination itself, the
 /// task takes its own way there: on the first suite run it left the route 50 s in, before the freeway ramp.
