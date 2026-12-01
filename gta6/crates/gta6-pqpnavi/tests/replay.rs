@@ -140,7 +140,7 @@ impl Drive {
 
     fn replay(&self) -> Replayed {
         let limits = Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH);
-        replay(&parse(&self.log), profile::config(limits), PORORO, &books(), |n| n - 1)
+        replay(&parse(&self.log).unwrap(), profile::config(limits), PORORO, &books(), |n| n - 1)
     }
 }
 
@@ -364,7 +364,7 @@ fn leaving_the_route_announces_a_recalculation_and_guides_on_the_new_route() {
 
 fn replay_log(log: &str) -> Replayed {
     let limits = Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH);
-    replay(&parse(log), profile::config(limits), PORORO, &books(), |n| n - 1)
+    replay(&parse(log).unwrap(), profile::config(limits), PORORO, &books(), |n| n - 1)
 }
 
 /// The turn cues said within 10 m of `at`.

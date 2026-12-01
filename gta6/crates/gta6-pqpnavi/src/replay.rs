@@ -25,35 +25,60 @@ fn hex_words<T>(s: &str, parse: impl Fn(&str) -> Option<T>) -> Vec<T> {
     s.split_whitespace().filter_map(parse).collect()
 }
 
-pub fn parse_route(line: &str) -> Option<(usize, Slot, Vec<RoadPoint>)> {
-    let num = |k| field(line, k)?.parse::<u8>().ok();
+/// A `turns=` field: `?` for a table that could not be read, `[index:flag:maneuver:side ...]` for one that was;
+/// None for a line written before the field existed. A malformed entry is an error.
+fn parse_turns(line: &str) -> Result<Option<Vec<GameTurn>>, String> {
+    let Some(text) = field(line, "turns") else { return Ok(None) };
+    if text == "?" {
+        return Ok(None);
+    }
+    if !text.starts_with('[') {
+        return Err(format!("turns={text}: not ? or [...]"));
+    }
+    bracket(line, "turns=[")
+        .split_whitespace()
+        .map(|w| {
+            let v: Vec<u32> = w.split(':').map(|n| n.parse().ok()).collect::<Option<_>>().unwrap_or_default();
+            match v[..] {
+                [index, flag, maneuver, side] => Ok(GameTurn { index, flag, maneuver, side }),
+                _ => Err(format!("turn entry {w:?}: not index:flag:maneuver:side")),
+            }
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// A `ROUTE` line: the slot it is for, the slot, and the road at each point. A line some field of which is
+/// missing or malformed is an error.
+pub fn parse_route(line: &str) -> Result<(usize, Slot, Vec<RoadPoint>), String> {
+    let missing = |k: &str| format!("ROUTE line without a valid {k}");
+    let num = |k| field(line, k).and_then(|v| v.parse::<u8>().ok()).ok_or_else(|| missing(k));
     let slot = Slot {
         state: num("state")?,
         active: num("active")?,
         calc: num("calc")?,
         dirty: num("dirty")?,
-        dest: v3(field(line, "dest")?)?,
-        remaining_m: field(line, "rem")?.parse().ok()?,
+        dest: field(line, "dest").and_then(v3).ok_or_else(|| missing("dest"))?,
+        remaining_m: field(line, "rem").and_then(|v| v.parse().ok()).ok_or_else(|| missing("rem"))?,
         points: bracket(line, "pts=[").split(';').filter_map(v3).collect(),
         nodes: hex_words(bracket(line, "nodes=["), |w| u32::from_str_radix(w, 16).ok()),
-        turns: hex_words(bracket(line, "turns=["), |w| {
-            let v: Vec<u32> = w.split(':').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-            let [index, flag, maneuver, side] = v[..] else { return None };
-            Some(GameTurn { index, flag, maneuver, side })
-        }),
+        turns: parse_turns(line)?,
     };
     let roads = hex_words(bracket(line, "road=["), |w| u16::from_str_radix(w, 16).ok().map(road_of));
-    Some((field(line, "slot")?.parse().ok()?, slot, roads))
+    let i = field(line, "slot").and_then(|v| v.parse().ok()).ok_or_else(|| missing("slot"))?;
+    Ok((i, slot, roads))
 }
 
-/// The frames of a log, each with the route its slots held at that tick.
-pub fn parse(text: &str) -> Vec<Frame> {
+/// The frames of a log, each with the route its slots held at that tick; an error names the first `ROUTE` line
+/// that does not parse.
+pub fn parse(text: &str) -> Result<Vec<Frame>, String> {
     let mut slots: Vec<(Slot, Vec<RoadPoint>)> = vec![Default::default(); 4];
     let mut frames = Vec::new();
-    for line in text.lines() {
+    for (n, line) in text.lines().enumerate() {
         match line.split_whitespace().next() {
             Some("ROUTE") => {
-                if let Some((i, slot, roads)) = parse_route(line).filter(|r| r.0 < slots.len()) {
+                let (i, slot, roads) = parse_route(line).map_err(|e| format!("line {}: {e}", n + 1))?;
+                if i < slots.len() {
                     slots[i] = (slot, roads);
                 }
             }
@@ -90,7 +115,7 @@ pub fn parse(text: &str) -> Vec<Frame> {
             _ => {}
         }
     }
-    frames
+    Ok(frames)
 }
 
 #[derive(Default)]
@@ -123,4 +148,35 @@ pub fn replay(
         r.switched.extend(out.switched.map(|v| (t, v)));
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROUTE: &str = "ROUTE slot=0 state=4 active=1 calc=0 dirty=0 n=2 rev=0 dest=0.00,100.00,0.00 rem=100.0 \
+                         pts=[0.00,0.00,0.00;0.00,100.00,0.00] nodes=[00000001 00000002] road=[0 0]";
+
+    #[test]
+    fn a_route_line_keeps_its_turn_table_or_its_absence() {
+        let turns = |tail: &str| parse_route(&format!("{ROUTE} {tail}")).map(|r| r.1.turns);
+        let entry = GameTurn { index: 1, flag: 2, maneuver: 4, side: 2 };
+        assert_eq!(
+            turns("turns=[1:2:4:2 1:1:7:0]"),
+            Ok(Some(vec![entry, GameTurn { flag: 1, maneuver: 7, side: 0, ..entry }]))
+        );
+        assert_eq!(turns("turns=[]"), Ok(Some(Vec::new())));
+        assert_eq!(turns("turns=?"), Ok(None));
+        assert_eq!(parse_route(ROUTE).map(|r| r.1.turns), Ok(None));
+    }
+
+    #[test]
+    fn a_malformed_turn_entry_rejects_the_line_and_the_log() {
+        for tail in ["turns=[1:2:4]", "turns=[1:2:4:2:9]", "turns=[1:2:x:2]", "turns=[1:2:4:2 -1:2:4:2]", "turns=nope"]
+        {
+            assert!(parse_route(&format!("{ROUTE} {tail}")).is_err(), "accepted: {tail}");
+        }
+        let log = format!("T gt=1 car=0 pos=0.00,0.00,0.00 hdg=0.0 spd=0.00 fog=0 hw=0 key=0\n{ROUTE} turns=[1:2:4]\n");
+        assert_eq!(parse(&log).map(|f| f.len()).map_err(|e| e.starts_with("line 2: ")), Err(true));
+    }
 }
