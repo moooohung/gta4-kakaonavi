@@ -531,6 +531,15 @@ fn a_fork_beside_an_overpass_replaces_the_keep_at_its_junction() {
 }
 
 #[test]
+fn a_fork_the_voice_cannot_say_leaves_the_keep_at_its_junction() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(-35.0, 300.0)]);
+    route.forks = fork(70, Structure::Overpass, Fork::Beside(Side::Right));
+    let said = drive(&route, &book(&[349]), CITY);
+    assert_eq!(phrases(&said, Event::KeepRight), [vec![104, 304], vec![102, 304], vec![101, 304]]);
+    assert!(phrases(&said, Event::Overpass).is_empty(), "{:?}", events(&said));
+}
+
+#[test]
 fn the_tunnel_a_fork_leads_into_gets_no_cue_of_its_own() {
     let underground = tunnel(Leg { z: -20.0, ..leg(-15.0, 300.0) });
     let mut route = build(&[leg(0.0, 1_400.0), turn(-15.0, 100.0), underground, leg(-15.0, 300.0)]);
