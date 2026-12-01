@@ -1,0 +1,15 @@
+//! PqpNavi for GTA 6 under victory.exe: an `xinput1_4.dll` proxy whose worker thread reads the GPS route,
+//! the car and the roads from the title image and speaks KakaoNavi-style Korean guidance with the shared
+//! `pqpnavi-core` guide.
+
+mod game;
+pub mod gps;
+mod mem;
+pub mod navi;
+mod offsets;
+mod probe;
+pub mod profile;
+mod proxy;
+pub mod replay;
+mod testpad;
+mod world;
