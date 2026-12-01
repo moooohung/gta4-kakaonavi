@@ -1,0 +1,147 @@
+//! Replays route snapshots recorded in game (`tests/data`, AI-driven runs) through the guide in voices of
+//! each phrase coverage the app's voices have, and checks the composed cues against the car's actual turns,
+//! the curves it drove and how each run ended. The voices are phrasebooks read from the app's archives
+//! (`tests/data/voices/<voice id>.tsv`: phrase id, longest take in ms), so no audio is needed.
+
+use navpack::{Event, effect, phrase};
+use pqpnavi::guide::{Limits, Phrasebook};
+use pqpnavi::replay::{Said, Session, evaluate};
+use std::path::Path;
+
+/// 여성 (every phrase), 뽀로로 (alternate takes, long greetings) and `SPARSE`. Every shipped voice has every
+/// phrase the composition uses, so the sparse voice is 여성 without some of them.
+const VOICES: [&str; 3] = ["snd_default_woman_kor", "20150514-00033", SPARSE];
+const SPARSE: &str = "sparse";
+/// No "잠시 후", "전방에", "직진입니다", tunnel or speed-limit phrase.
+const SPARSE_MISSING: [u16; 5] = [phrase::SOON, 200, phrase::STRAIGHT, phrase::ENTER_TUNNEL, phrase::CHECK_SPEED_LIMIT];
+
+fn load(root: &Path, id: &str) -> Phrasebook {
+    if id == SPARSE {
+        let mut voice = load(root, "snd_default_woman_kor");
+        SPARSE_MISSING.iter().for_each(|p| _ = voice.remove(p));
+        return voice;
+    }
+    let mut voice: Phrasebook = std::fs::read_to_string(root.join("tests/data/voices").join(format!("{id}.tsv")))
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            let (id, ms) = l.split_once('\t')?;
+            Some((id.parse().ok()?, ms.parse().ok()?))
+        })
+        .collect();
+    // The shared effects (the app's snd_0, snd_3 and snd_5).
+    voice.extend([(effect::ARRIVE, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
+    voice
+}
+
+fn sessions(root: &Path) -> Vec<Session> {
+    let mut paths: Vec<_> = std::fs::read_dir(root.join("tests/data"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "log"))
+        .collect();
+    paths.sort();
+    paths.iter().map(|p| Session::parse(&std::fs::read_to_string(p).unwrap())).collect()
+}
+
+#[test]
+fn cues_match_the_turns_the_car_took_in_every_voice() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sessions = sessions(root);
+    assert!(!sessions.is_empty());
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for id in VOICES {
+        let voice = load(root, id);
+        for (i, session) in sessions.iter().enumerate() {
+            let (said, _) = session.replay(&voice);
+            let report = evaluate(session, &|_| &voice, &said);
+            println!("#### {id} session {i}");
+            for line in &report.lines {
+                println!("{line}");
+            }
+            checked += report.turns_checked;
+            failures.extend(report.failures.into_iter().map(|f| format!("{id} session {i}: {f}")));
+        }
+    }
+    assert!(checked > 0, "no announced junction was driven through");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn all_said(root: &Path, id: &str) -> Vec<Said> {
+    let voice = load(root, id);
+    sessions(root).iter().flat_map(|s| s.replay(&voice).0).collect()
+}
+
+#[test]
+fn every_completed_run_gets_its_start_greeting() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for id in VOICES {
+        let voice = load(root, id);
+        for (i, session) in sessions(root).iter().enumerate() {
+            let (said, _) = session.replay(&voice);
+            for run in session.ends.iter().filter(|e| e.reason == "arrived").map(|e| e.run) {
+                assert!(said.iter().any(|s| s.run == run && s.say.event == Event::Start), "{id} session {i} run {run}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_phrase_spoken_is_one_the_voice_has() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for id in VOICES {
+        let voice = load(root, id);
+        for s in all_said(root, id) {
+            assert!(s.say.utterance.ids().iter().all(|p| voice.contains_key(p)), "{id}: {:?}", s.say);
+        }
+    }
+}
+
+#[test]
+fn korean_voice_composes_distance_and_soon() {
+    let said = all_said(Path::new(env!("CARGO_MANIFEST_DIR")), "snd_default_woman_kor");
+    let turns: Vec<&[u16]> =
+        said.iter().filter(|s| s.say.event == Event::TurnLeft).map(|s| s.say.utterance.ids()).collect();
+    assert!(turns.contains(&[effect::LAST_STAGE, phrase::SOON, phrase::TURN_LEFT].as_slice()), "{turns:?}");
+    assert!(turns.iter().any(|t| t.len() == 2 && phrase::DISTANCES.iter().any(|d| d.1 == t[0])), "{turns:?}");
+    assert!(said.iter().any(|s| s.say.utterance.ids().first() == Some(&phrase::AND_THEN)));
+    let starts: Vec<&[u16]> =
+        said.iter().filter(|s| s.say.event == Event::Start).map(|s| s.say.utterance.ids()).collect();
+    assert!(!starts.is_empty() && starts.iter().all(|s| *s == [effect::START, phrase::START]), "{starts:?}");
+}
+
+#[test]
+fn sparse_voice_says_bare_maneuvers_at_the_turn_and_skips_what_it_cannot_say() {
+    let said = all_said(Path::new(env!("CARGO_MANIFEST_DIR")), SPARSE);
+    assert!(said.iter().all(|s| s.say.event != Event::Tunnel));
+    let at_turn: Vec<&[u16]> = said
+        .iter()
+        .filter(|s| s.say.event == Event::TurnLeft && s.say.at_m.is_none())
+        .map(|s| s.say.utterance.ids())
+        .collect();
+    assert!(
+        !at_turn.is_empty() && at_turn.iter().all(|t| t.ends_with(&[phrase::TURN_LEFT]) && t.len() <= 2),
+        "{at_turn:?}"
+    );
+    assert!(said.iter().filter(|s| s.say.at_m.is_some()).all(|s| s.say.utterance.distance_m().is_some()));
+}
+
+#[test]
+fn speeding_warning_is_said_only_by_voices_with_the_speed_limit_phrase() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The test drives ran at about 58 km/h; a 40 km/h limit makes them speed.
+    let slow = Limits::from_kmh(40, 60);
+    let warnings = |id| {
+        let voice = load(root, id);
+        sessions(root)
+            .iter()
+            .flat_map(|s| s.replay_with(&voice, slow).0)
+            .filter(|s| s.say.event == Event::Speeding)
+            .map(|s| s.say.utterance.ids().to_vec())
+            .collect::<Vec<_>>()
+    };
+    let korean = warnings("snd_default_woman_kor");
+    assert!(!korean.is_empty() && korean.iter().all(|w| *w == [phrase::CHECK_SPEED_LIMIT]), "{korean:?}");
+    assert!(warnings(SPARSE).is_empty());
+}
