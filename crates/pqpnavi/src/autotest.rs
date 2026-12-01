@@ -52,6 +52,9 @@ struct Config {
     detour_at_s: Option<u32>,
     /// Seconds into each run when the player leaves the car and takes another standing at the road, mid-route.
     jack_at_s: Option<u32>,
+    /// End the game once the series finishes, so PqpNavi-test.bat, which waits for the game to exit, puts the
+    /// user's settings back on its own.
+    quit_when_done: bool,
 }
 
 impl Config {
@@ -80,6 +83,7 @@ impl Config {
             owned_test: false,
             detour_at_s: None,
             jack_at_s: None,
+            quit_when_done: false,
         };
         let text = std::fs::read_to_string(path).unwrap_or_default();
         for line in text.lines() {
@@ -101,6 +105,7 @@ impl Config {
                 "arrive_radius" => c.arrive_radius = float().unwrap_or(c.arrive_radius),
                 "timeout_s" => c.timeout_ms = int().map_or(c.timeout_ms, |s| s * 1000),
                 "follow_gps" => c.follow_gps = v == "1",
+                "quit_when_done" => c.quit_when_done = v == "1",
                 "voices" => c.voices = v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
                 "diag" => c.diag = v == "1",
                 "model" => c.model = std::ffi::CString::new(v).unwrap_or(c.model.clone()),
@@ -895,5 +900,10 @@ impl AutoTest {
             n::release_weather();
         }
         log!("SERIES finished");
+        if self.cfg.quit_when_done {
+            log!("SERIES quitting the game");
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        }
     }
 }
