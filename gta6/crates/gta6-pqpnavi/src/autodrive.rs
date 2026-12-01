@@ -64,17 +64,31 @@ enum Phase {
     Driving,
 }
 
-/// What the pad holds this tick (None: disconnected), whether a takeover starts (the pad is armed first), and what
-/// happened.
+/// What the pad holds this tick (None: disconnected), whether a takeover starts (the pad is armed first), what
+/// happened, and, when it changed, what a player in a car keeps the takeover waiting for.
 #[derive(Debug, Default, PartialEq)]
 pub struct Step {
     pub pad: Option<Pad>,
     pub arm: bool,
     pub note: Option<String>,
+    pub waiting: Option<&'static str>,
+}
+
+/// Why a player in a car is not taken over; None once nothing stands in the way.
+fn waiting_for(s: &Seen, armed: bool, still: bool) -> Option<&'static str> {
+    match () {
+        _ if !s.route => Some("a ready route"),
+        _ if !armed => Some("the user to act again after the failed attempts"),
+        _ if s.idle_ms < IDLE_MS => Some("5 s without user input"),
+        _ if !still => Some("the car to stand still for 3 s"),
+        _ => None,
+    }
 }
 
 pub struct AutoDrive {
     phase: Phase,
+    /// The last reason logged for not taking over.
+    waiting: Option<&'static str>,
     /// When the current takeover started: input since then is the user taking control back.
     took_at: u32,
     /// The car's recent positions.
@@ -99,7 +113,7 @@ fn press_note(attempt: u32) -> String {
 
 impl Default for AutoDrive {
     fn default() -> Self {
-        AutoDrive { phase: Phase::Watching { armed: true }, took_at: 0, recent: VecDeque::new() }
+        AutoDrive { phase: Phase::Watching { armed: true }, waiting: None, took_at: 0, recent: VecDeque::new() }
     }
 }
 
@@ -119,6 +133,7 @@ impl AutoDrive {
                 _ => Some("the player is not in a car; the pad is off".to_owned()),
             };
             self.phase = Phase::Watching { armed: true };
+            self.waiting = None;
             return Step { note, ..Step::default() };
         };
         self.recent.push_back((now, s.pos));
@@ -131,16 +146,24 @@ impl AutoDrive {
             Phase::Watching { armed } => {
                 let armed = armed || s.idle_ms < IDLE_MS || !s.route;
                 self.phase = Phase::Watching { armed };
+                let still = self.moved_over(now, STILL_MS).is_some_and(|m| m < STILL_M);
                 if armed && s.route && s.idle_ms >= IDLE_MS {
                     if self.moved_over(now, IDLE_MS).is_some_and(|m| m >= SELF_M) {
                         (self.phase, self.took_at) = (Phase::Driving, now);
                         step.note = Some("the car drives with nobody at the controls: Auto Drive is on".into());
-                    } else if self.moved_over(now, STILL_MS).is_some_and(|m| m < STILL_M) {
+                    } else if still {
                         (self.phase, self.took_at) = (Phase::Press { start: now, attempt: 0 }, now);
                         step.note = Some(format!("taking over after {} s idle; {}", IDLE_MS / 1000, press_note(0)));
                         step.pad = Some(held(presses(0).0, 0));
                         step.arm = true;
                     }
+                }
+                let why = match self.phase {
+                    Phase::Watching { .. } => waiting_for(&s, armed, still),
+                    _ => None,
+                };
+                if why != self.waiting {
+                    (step.waiting, self.waiting) = (why, why);
                 }
             }
             _ if acting => {
@@ -295,6 +318,24 @@ mod tests {
         assert_eq!(n[4], "Auto Drive did not start in 4 attempts; the pad waits until the user acts again");
         let user_acts = run(&mut a, 300_000, 320_000, |t| Some(Seen { idle_ms: t - 300_000, ..parked(t) }));
         assert!(user_acts.iter().any(|(_, s)| s.pad.is_some()));
+    }
+
+    #[test]
+    fn what_keeps_a_player_in_a_car_from_a_takeover_is_told_once_each_time_it_changes() {
+        let mut a = AutoDrive::default();
+        let waits = |steps: &[(u32, Step)]| -> Vec<(u32, &'static str)> {
+            steps.iter().filter_map(|(t, s)| s.waiting.map(|w| (*t, w))).collect()
+        };
+        let no_route = run(&mut a, 0, 2_000, |t| Some(Seen { route: false, ..parked(t) }));
+        assert_eq!(waits(&no_route), [(0, "a ready route")]);
+        let busy = run(&mut a, 2_000, 10_000, |t| Some(Seen { idle_ms: t % 1_000, ..parked(t) }));
+        assert_eq!(waits(&busy), [(2_000, "5 s without user input")]);
+        // Creeping at 1 m/s, the user's hands off since 9 s.
+        let creeping = run(&mut a, 10_000, 20_000, |t| {
+            Some(Seen { pos: [0.0, (t - 10_000) as f32 / 1_000.0, 0.0], idle_ms: t - 9_000, ..parked(t) })
+        });
+        assert_eq!(waits(&creeping), [(14_000, "the car to stand still for 3 s")]);
+        assert!(creeping.iter().all(|(_, s)| s.pad.is_none()));
     }
 
     #[test]

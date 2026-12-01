@@ -2,8 +2,9 @@
 //! anyone at the keyboard: A until the title's first screen ("계정 고르기 (Y)  PLAYER (A)") gives way to the
 //! world, then, when the test asks for it, a pause, a short walk and a minute of roaming the probes are read
 //! against, or the presses that switch on the game's Auto Drive (autodrive.rs). It exists only in a game the runner
-//! started, and it also tells when the user last touched a key, the mouse or a real pad.
+//! started, and it steps aside for the user's own input (input.rs).
 
+use crate::input;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,7 +98,7 @@ pub fn set(pad: Option<Pad>) {
 /// Starts a takeover: from now on the first key, mouse or real pad input the proxy sees on a poll disconnects the
 /// pad there and then, and it stays disconnected until the worker arms it again.
 pub fn arm() {
-    ARMED_AT.store(tick().max(1), Ordering::Release);
+    ARMED_AT.store(input::tick().max(1), Ordering::Release);
     CUT.store(false, Ordering::Release);
 }
 
@@ -107,20 +108,6 @@ fn cut() {
         PACKET.fetch_add(1, Ordering::Relaxed);
     }
 }
-
-fn tick() -> u32 {
-    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() }
-}
-
-/// The tick of the session's last key or mouse input.
-fn last_key_or_mouse() -> Option<u32> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
-}
-
-/// `GetTickCount` when a real pad last showed input, as the proxy saw it.
-static REAL_PAD_AT: AtomicU32 = AtomicU32::new(0);
 
 /// XInput's stick dead zones: a resting stick drifts inside them.
 const LEFT_DEAD_ZONE: i32 = 7_849;
@@ -138,41 +125,35 @@ fn after(t: u32, since: u32) -> bool {
     (t.wrapping_sub(since) as i32) > 0
 }
 
-/// What a poll that saw the real pad (`real_active`) and the last key or mouse input (`key_or_mouse`) does to a
+/// What a poll that saw the real pad (`real_active`), with the user's last input at `last` (input.rs), does to a
 /// pad armed at `armed_at` (0: not armed): cut it, and whether the poll returns the virtual pad.
-fn poll_rule(real_active: bool, armed_at: u32, key_or_mouse: impl FnOnce() -> Option<u32>) -> (bool, bool) {
+fn poll_rule(real_active: bool, armed_at: u32, last: Option<u32>) -> (bool, bool) {
     let armed = armed_at != 0;
-    let cut = armed && (real_active || key_or_mouse().is_some_and(|t| after(t, armed_at)));
+    let cut = armed && (real_active || last.is_some_and(|t| after(t, armed_at)));
     (cut, !real_active && !cut)
 }
 
 /// One XInput poll of user `user`, `real_active` telling whether a real pad there is in use: the virtual pad to
 /// return instead of the real state, whole, with its packet number; None to return the real state untouched. A real
-/// pad in use is never mixed with the virtual one, and on an armed pad it, or any key or mouse input since the arm,
-/// cuts the virtual pad on this very poll.
+/// pad in use is never mixed with the virtual one, and on an armed pad it, or any key, mouse or other pad input
+/// since the arm, cuts the virtual pad on this very poll.
 pub fn poll(user: u32, real_active: bool) -> Option<(Pad, u32)> {
     if real_active {
-        REAL_PAD_AT.store(tick().max(1), Ordering::Relaxed);
+        input::touched();
     }
     let connected = STATE.load(Ordering::Acquire) & CONNECTED != 0;
     let armed_at = if connected { ARMED_AT.load(Ordering::Acquire) } else { 0 };
-    let (cut_now, virtual_pad) = poll_rule(real_active, armed_at, last_key_or_mouse);
+    let (cut_now, virtual_pad) = poll_rule(real_active, armed_at, input::last());
     if cut_now {
         cut();
     }
     read(user).filter(|_| virtual_pad)
 }
 
-/// Milliseconds since the last input of the user's own: keyboard and mouse anywhere in the session, or a real
-/// pad. The test pad's input is neither.
+/// Milliseconds since the user's last input of their own (input.rs), `u32::MAX` before any. The test pad's input
+/// is not theirs.
 pub fn user_idle_ms() -> u32 {
-    let pad = Some(REAL_PAD_AT.load(Ordering::Relaxed)).filter(|&t| t != 0);
-    idle_ms(tick(), last_key_or_mouse(), pad)
-}
-
-/// Milliseconds at tick `now` since the later of two input ticks (either may be missing); `u32::MAX` with none.
-fn idle_ms(now: u32, keyboard_mouse: Option<u32>, pad: Option<u32>) -> u32 {
-    [keyboard_mouse, pad].into_iter().flatten().map(|t| now.wrapping_sub(t)).min().unwrap_or(u32::MAX)
+    input::last().map_or(u32::MAX, |t| input::tick().wrapping_sub(t))
 }
 
 /// The pad as user `user` sees it, and its packet number; None when it is not connected.
@@ -229,23 +210,15 @@ mod tests {
     fn on_an_armed_pad_real_pad_use_or_key_or_mouse_input_after_the_arm_cuts_it_on_the_poll() {
         let armed_at = 50_000;
         // (cut, virtual returned)
-        assert_eq!(poll_rule(false, armed_at, || Some(armed_at - 6_000)), (false, true));
-        assert_eq!(poll_rule(true, armed_at, || Some(armed_at - 6_000)), (true, false));
-        assert_eq!(poll_rule(false, armed_at, || Some(armed_at + 1)), (true, false));
-        assert_eq!(poll_rule(false, armed_at, || None), (false, true));
+        assert_eq!(poll_rule(false, armed_at, Some(armed_at - 6_000)), (false, true));
+        assert_eq!(poll_rule(true, armed_at, Some(armed_at - 6_000)), (true, false));
+        assert_eq!(poll_rule(false, armed_at, Some(armed_at + 1)), (true, false));
+        assert_eq!(poll_rule(false, armed_at, None), (false, true));
         // The tick counter wrapping between the arm and the input.
-        assert_eq!(poll_rule(false, u32::MAX - 10, || Some(5)), (true, false));
+        assert_eq!(poll_rule(false, u32::MAX - 10, Some(5)), (true, false));
         // Not armed (the first screen): a real pad in use gets its own state, nothing is cut.
-        assert_eq!(poll_rule(true, 0, || Some(armed_at + 1)), (false, false));
-        assert_eq!(poll_rule(false, 0, || Some(armed_at + 1)), (false, true));
-    }
-
-    #[test]
-    fn idle_time_runs_from_the_later_input_across_the_tick_counter_wrapping() {
-        assert_eq!(idle_ms(10_000, Some(4_000), Some(9_000)), 1_000);
-        assert_eq!(idle_ms(10_000, Some(9_500), None), 500);
-        assert_eq!(idle_ms(500, Some(u32::MAX - 499), None), 1_000);
-        assert_eq!(idle_ms(10_000, None, None), u32::MAX);
+        assert_eq!(poll_rule(true, 0, Some(armed_at + 1)), (false, false));
+        assert_eq!(poll_rule(false, 0, Some(armed_at + 1)), (false, true));
     }
 
     /// The one test of the shared pad state, so no other test races it.
