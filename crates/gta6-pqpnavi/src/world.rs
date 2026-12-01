@@ -57,9 +57,26 @@ pub fn entity_flags(img: &Image, guid: u32) -> Option<u8> {
     mem::read::<u8>(mem::ptr(img.at(veh::ENTITY_FLAGS))? + index as usize)
 }
 
-/// The 32 m cell an entity's position is in, as the game packs it.
-pub fn cell(entity: usize) -> Option<[i16; 2]> {
-    mem::read::<[i16; 2]>(entity + ped::CELL)
+/// An entity's position row: x, y, z within its 32 m cell, then the cell's x and y index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Located {
+    pub local: V3,
+    pub cell: [i16; 2],
+}
+
+impl Located {
+    /// The row as the game stores it at `+0x70..+0x80`: three f32, then two i16 in the w lane.
+    fn from_row(row: [u32; 4]) -> Option<Located> {
+        let local = [row[0], row[1], row[2]].map(f32::from_bits);
+        local
+            .iter()
+            .all(|c| c.is_finite())
+            .then_some(Located { local, cell: [row[3] as u16 as i16, (row[3] >> 16) as u16 as i16] })
+    }
+
+    pub fn world(&self) -> V3 {
+        in_world(self.local, self.cell)
+    }
 }
 
 /// The world position of a cell-local position.
@@ -67,9 +84,34 @@ pub fn in_world(local: V3, cell: [i16; 2]) -> V3 {
     [local[0] + cell[0] as f32 * ped::CELL_M, local[1] + cell[1] as f32 * ped::CELL_M, local[2]]
 }
 
+/// Reads a row the game may be rewriting until two reads in a row agree. One read can pair a frame's x, y, z
+/// with another frame's cell, 32 m off; reads microseconds apart rarely straddle two writes, so after three
+/// reads that never agreed this sample is given up.
+fn settled<T: PartialEq>(mut read: impl FnMut() -> Option<T>) -> Option<T> {
+    let mut last = read()?;
+    for _ in 1..3 {
+        let next = read()?;
+        if next == last {
+            return Some(next);
+        }
+        last = next;
+    }
+    None
+}
+
+/// An entity's position row, read whole and only once it holds still.
+pub fn located(entity: usize) -> Option<Located> {
+    Located::from_row(settled(|| mem::read::<[u32; 4]>(entity + ped::POSITION))?)
+}
+
+/// The 32 m cell an entity's position is in.
+pub fn cell(entity: usize) -> Option<[i16; 2]> {
+    located(entity).map(|l| l.cell)
+}
+
 /// An entity's world position.
 pub fn position(entity: usize) -> Option<V3> {
-    Some(in_world(mem::v3(entity + ped::POSITION)?, cell(entity)?))
+    located(entity).map(|l| l.world())
 }
 
 pub fn vehicle(img: &Image, ptr: usize) -> Option<Vehicle> {
@@ -84,10 +126,16 @@ pub fn vehicle(img: &Image, ptr: usize) -> Option<Vehicle> {
     })
 }
 
+/// The player, or None for this sample when it or its car cannot be read whole: a car read that fails is not
+/// the player getting out.
 pub fn player(img: &Image) -> Option<Player> {
     let ped = mem::ptr(img.at(ped::PLAYER))?;
     let guid = mem::read::<u32>(ped + ped::GUID)?;
-    Some(Player { ped, guid, pos: position(ped)?, vehicle: vehicle_of(img, guid).and_then(|v| vehicle(img, v)) })
+    let vehicle = match vehicle_of(img, guid) {
+        Some(v) => Some(vehicle(img, v)?),
+        None => None,
+    };
+    Some(Player { ped, guid, pos: position(ped)?, vehicle })
 }
 
 /// Heading in degrees, 0 facing +y and growing counter-clockwise, of a forward vector.
@@ -250,6 +298,29 @@ mod tests {
         let after = in_world([-20.16, 0.45, 3.4], [-40, 13]);
         assert!((after[1] - before[1] - 0.47).abs() < 1e-3);
         assert_eq!(before, [-20.08 - 1280.0, 31.98 + 384.0, 3.4]);
+    }
+
+    fn row(local: V3, cell: [i16; 2]) -> [u32; 4] {
+        let [x, y, z] = local.map(f32::to_bits);
+        [x, y, z, cell[0] as u16 as u32 | (cell[1] as u16 as u32) << 16]
+    }
+
+    #[test]
+    fn a_row_read_while_the_game_crosses_a_cell_is_not_used() {
+        let old = row([-20.08, 31.98, 3.4], [-40, 12]);
+        let new = row([-20.16, 0.45, 3.4], [-40, 13]);
+        // The new x, y, z with the old cell: 32 m short of where the player is.
+        let torn = row([-20.16, 0.45, 3.4], [-40, 12]);
+        let read = |rows: &[[u32; 4]]| {
+            let mut rows = rows.iter().copied();
+            settled(|| rows.next()).and_then(Located::from_row).map(|l| l.world())
+        };
+        let new_world = Located::from_row(new).unwrap().world();
+        assert_eq!(read(&[torn, new, new]), Some(new_world));
+        assert_eq!(read(&[old, torn, new, new]), None);
+        assert_eq!(read(&[torn, new]), None);
+        assert_eq!(read(&[old, old]), Located::from_row(old).map(|l| l.world()));
+        assert_eq!(Located::from_row(new).map(|l| l.cell), Some([-40, 13]));
     }
 
     #[test]
