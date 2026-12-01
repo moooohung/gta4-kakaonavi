@@ -26,6 +26,11 @@ pub mod gps {
     pub const CALC_STATE: usize = 0x2_FA10;
     pub const CALCULATING: u8 = 2;
     pub const DIRTY: usize = 0x2_FA14;
+    /// The slot's turn table (evidence 7.6): count, pointer, and 16-byte entries of four `u32`: route point
+    /// index, valid flag (0: invalid), maneuver code, side.
+    pub const TURN_COUNT: usize = 0x84;
+    pub const TURNS: usize = 0x88;
+    pub const TURN_SIZE: usize = 0x10;
     pub const NEXT_TURN_M: usize = 0x2_FA70;
     pub const REMAINING_M: usize = 0x2_FA78;
     /// 0x2A792B0: an override flag and the GPS voice setting it forces; 3 silences voice and turn indicators.

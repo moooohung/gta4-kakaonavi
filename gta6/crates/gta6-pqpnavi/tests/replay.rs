@@ -362,6 +362,37 @@ fn leaving_the_route_announces_a_recalculation_and_guides_on_the_new_route() {
     assert_eq!(said.last(), Some(&Event::Arrive), "{said:?}");
 }
 
+fn replay_log(log: &str) -> Replayed {
+    let limits = Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH);
+    replay(&parse(log), profile::config(limits), PORORO, &books(), |n| n - 1)
+}
+
+/// The turn cues said within 10 m of `at`.
+fn cues_at(r: &Replayed, at: V3) -> Vec<(u32, Event, Option<u32>)> {
+    r.said
+        .iter()
+        .filter(|(_, s)| s.node.is_some_and(|n| dist2d(n, at) <= 10.0))
+        .filter(|(_, s)| matches!(s.event, Event::TurnLeft | Event::TurnRight | Event::KeepLeft | Event::KeepRight))
+        .map(|(t, s)| (*t, s.event, s.at_m))
+        .collect()
+}
+
+#[test]
+fn the_left_turns_the_game_listed_on_the_0302_drive_are_announced_from_its_turn_table() {
+    // Where the car turned left (evidence 7.6): at the route start, game code (5, 2), and later (4, 2).
+    for (file, turn) in
+        [("gta6-0302-left-at-start.log", [-3074.6, -6516.0, 0.0]), ("gta6-0302-left-turn.log", [-2335.9, -5784.9, 0.0])]
+    {
+        let log = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(file)).unwrap();
+        let listed = cues_at(&replay_log(&log), turn);
+        assert!(!listed.is_empty() && listed.iter().all(|c| c.1 == Event::TurnLeft), "{file}: {listed:?}");
+        // The connector of that run had no turn table: no cue at either turn.
+        let without: String =
+            log.lines().map(|l| l.find(" turns=[").map_or(l, |i| &l[..i])).collect::<Vec<_>>().join("\n");
+        assert_eq!(cues_at(&replay_log(&without), turn), [], "{file}");
+    }
+}
+
 #[test]
 fn no_camera_warning_is_ever_given() {
     // Downtown: a junction every 100 m for 1.5 km, where GTA IV's cells would have put red-light cameras.

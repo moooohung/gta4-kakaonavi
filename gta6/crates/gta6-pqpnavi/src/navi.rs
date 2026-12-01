@@ -239,8 +239,10 @@ pub fn route_line(i: usize, s: &Slot, roads: &[RoadPoint], reversed: bool) -> St
     let pts: Vec<String> = s.points.iter().map(|p| v3_text(*p)).collect();
     let nodes: Vec<String> = s.nodes.iter().map(|n| format!("{n:08X}")).collect();
     let rd: Vec<String> = roads.iter().map(|r| format!("{:X}", road_code(r))).collect();
+    let turns: Vec<String> =
+        s.turns.iter().map(|t| format!("{}:{}:{}:{}", t.index, t.flag, t.maneuver, t.side)).collect();
     format!(
-        "ROUTE slot={i} state={} active={} calc={} dirty={} n={} rev={} dest={} rem={:.1} pts=[{}] nodes=[{}] road=[{}]",
+        "ROUTE slot={i} state={} active={} calc={} dirty={} n={} rev={} dest={} rem={:.1} pts=[{}] nodes=[{}] road=[{}] turns=[{}]",
         s.state,
         s.active,
         s.calc,
@@ -251,7 +253,8 @@ pub fn route_line(i: usize, s: &Slot, roads: &[RoadPoint], reversed: bool) -> St
         s.remaining_m,
         pts.join(";"),
         nodes.join(" "),
-        rd.join(" ")
+        rd.join(" "),
+        turns.join(" ")
     )
 }
 

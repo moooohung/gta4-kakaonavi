@@ -1,7 +1,7 @@
 //! Reads the `T` and `ROUTE` lines of PqpNavi.log back into frames and runs them through a fresh `Brain`,
 //! so a drive logged in game, or one written by a test, replays exactly.
 
-use crate::gps::{Slot, pick_slot, route_state};
+use crate::gps::{GameTurn, Slot, pick_slot, route_state};
 use crate::navi::{Brain, Car, Frame, VoiceChange, road_of};
 use pqpnavi_core::guide::{GuideConfig, Phrasebook, RoadPoint, Say, V3};
 use std::collections::HashMap;
@@ -36,6 +36,11 @@ pub fn parse_route(line: &str) -> Option<(usize, Slot, Vec<RoadPoint>)> {
         remaining_m: field(line, "rem")?.parse().ok()?,
         points: bracket(line, "pts=[").split(';').filter_map(v3).collect(),
         nodes: hex_words(bracket(line, "nodes=["), |w| u32::from_str_radix(w, 16).ok()),
+        turns: hex_words(bracket(line, "turns=["), |w| {
+            let v: Vec<u32> = w.split(':').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+            let [index, flag, maneuver, side] = v[..] else { return None };
+            Some(GameTurn { index, flag, maneuver, side })
+        }),
     };
     let roads = hex_words(bracket(line, "road=["), |w| u16::from_str_radix(w, 16).ok().map(road_of));
     Some((field(line, "slot")?.parse().ok()?, slot, roads))
