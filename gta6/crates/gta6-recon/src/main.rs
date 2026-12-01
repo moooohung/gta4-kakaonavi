@@ -6,6 +6,11 @@ use rpf9::{Archive, Crypto};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// The lock every script command handler holds around its body (7,755 references).
+const SCRIPT_COMMAND_LOCK: u64 = 0xAAD_44E0;
+/// Resolves a 16-byte script object reference to the object it names (0x526E340, 0xC51680, 0x350170 call it).
+const REF_RESOLVE: u64 = 0x43_72D0;
+
 fn game_dir() -> PathBuf {
     std::env::var_os("GTA6_DIR")
         .map(PathBuf::from)
@@ -16,7 +21,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         eprintln!(
-            "Usage: gta6-recon <rpf-check|rpf-list|rpf-search|gxt-entries|gxt-scan|gxt-en|nodes-scan|world-scan|disasm|xrefs|str-xrefs> ..."
+            "Usage: gta6-recon <rpf-check|rpf-list|rpf-search|gxt-entries|gxt-scan|gxt-en|nodes-scan|world-scan|disasm|xrefs|str-xrefs|native-handlers|handlers-reaching|ref-resolvers|func|...> ..."
         );
         std::process::exit(1);
     };
@@ -40,6 +45,217 @@ fn main() {
         "lsns-match" => cmd_lsns_match(&dir, &args[1], &args[2]),
         "nodes-dump" => cmd_nodes_dump(&dir, &args[1]),
         "map-check" => cmd_map_check(&dir, &args[1], &args[2..]),
+        "rpf-dump-all" => cmd_rpf_dump_all(&dir, &args[1], Path::new(&args[2])),
+        "func" => {
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            for a in &args[1..] {
+                let rva = u64::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex rva");
+                match pe.function_of(rva) {
+                    Some((b, e)) => {
+                        let callers: Vec<String> = pe
+                            .find_xrefs(b)
+                            .into_iter()
+                            .map(|(ip, k)| match pe.function_of(ip) {
+                                Some((cb, _)) => format!("{k} {ip:#x} (in {cb:#x})"),
+                                None => format!("{k} {ip:#x}"),
+                            })
+                            .collect();
+                        let data: Vec<String> = pe.data_pointers_to(b).iter().map(|a| format!("{a:#x}")).collect();
+                        println!(
+                            "{rva:#x} in {b:#x}..{e:#x}; refs: {}; data ptrs: {}",
+                            callers.join(", "),
+                            data.join(" ")
+                        );
+                    }
+                    None => println!("{rva:#x} not in a .pdata function"),
+                }
+            }
+        }
+        "lsns-ids" => cmd_lsns_ids(&dir, &args[1]),
+        "ref-resolvers" => {
+            // Functions that resolve a script object reference (`call 0x4372D0`) and then check its class with a
+            // 32-bit class id through vtable slot 1, and how many handlers reach each within two calls.
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            let mut by_fn: std::collections::BTreeMap<u64, u32> = Default::default();
+            for (ip, kind) in pe.find_xrefs(REF_RESOLVE) {
+                if kind != "CALL" {
+                    continue;
+                }
+                let Some((b, _)) = pe.function_of(ip) else { continue };
+                for l in pe.disasm(ip, 0x20) {
+                    if let Some(i) = l.find("mov edx,") {
+                        let v = l[i + 8..].trim().trim_end_matches('h');
+                        if let Ok(h) = u32::from_str_radix(v.split_whitespace().next().unwrap_or(""), 16) {
+                            by_fn.insert(b, h);
+                        }
+                        break;
+                    }
+                }
+            }
+            let mut uses: std::collections::HashMap<u32, (usize, Vec<u64>)> = Default::default();
+            let mut cache: std::collections::HashMap<u64, Vec<u64>> = Default::default();
+            for (h, _, _) in pe.native_handlers(SCRIPT_COMMAND_LOCK) {
+                let mut seen: HashSet<u32> = HashSet::new();
+                let first = cache.entry(h).or_insert_with(|| pe.callees(h)).clone();
+                let mut all = first.clone();
+                for c in first {
+                    all.extend(cache.entry(c).or_insert_with(|| pe.callees(c)).clone());
+                }
+                for c in all {
+                    if let Some(&cls) = by_fn.get(&c)
+                        && seen.insert(cls)
+                    {
+                        let e = uses.entry(cls).or_default();
+                        e.0 += 1;
+                        if e.1.len() < 3 {
+                            e.1.push(h);
+                        }
+                    }
+                }
+                if !seen.is_empty() {
+                    let cls: Vec<String> = seen.iter().map(|c| format!("{c:08x}")).collect();
+                    eprintln!("{h:08x} {}", cls.join(","));
+                }
+            }
+            let mut rows: Vec<_> = uses.into_iter().collect();
+            rows.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+            for (cls, (n, ex)) in rows {
+                let fns: Vec<String> =
+                    by_fn.iter().filter(|(_, c)| **c == cls).map(|(f, _)| format!("{f:x}")).collect();
+                let ex: Vec<String> = ex.iter().map(|h| format!("{h:x}")).collect();
+                println!("class {cls:08x}: {n} handlers (e.g. {}), resolvers {}", ex.join(","), fns.join(","));
+            }
+        }
+        "joaat" => {
+            for n in &args[1..] {
+                println!("{:08x} {n}", rpf9::joaat(n));
+            }
+        }
+        "hash-names" => cmd_hash_names(&args[1], &args[2..]),
+        "self-rel-to" => {
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            let t = u64::from_str_radix(args[1].trim_start_matches("0x"), 16).expect("hex") as i64;
+            for s in pe.sections.iter().filter(|s| s.name != ".text") {
+                let data = &pe.bytes[s.raw as usize..(s.raw + s.rsize) as usize];
+                for (i, w) in data.windows(4).enumerate() {
+                    let p = s.va as i64 + i as i64;
+                    let v = i32::from_le_bytes(w.try_into().unwrap()) as i64;
+                    if p + v == t || p + 4 + v == t {
+                        println!("{} {p:#x}: i32 {v:#x}", s.name);
+                    }
+                }
+            }
+        }
+        "handlers-reaching" => {
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            let depth: usize = args[1].parse().expect("depth");
+            let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+            let mut targets: HashSet<u64> = HashSet::new();
+            for a in &args[2..] {
+                // `refs:LO:HI:TEXT`: every function with an instruction that references [LO, HI) and contains TEXT.
+                if let Some(spec) = a.strip_prefix("refs:") {
+                    let p: Vec<&str> = spec.splitn(3, ':').collect();
+                    for l in pe.find_refs(hex(p[0]), hex(p[1])) {
+                        if l.contains(p.get(2).copied().unwrap_or(""))
+                            && let Some((b, _)) = pe.function_of(hex(&l[..8]))
+                        {
+                            targets.insert(b);
+                        }
+                    }
+                    eprintln!("{a}: {} functions", targets.len());
+                } else {
+                    targets.insert(hex(a));
+                }
+            }
+            let mut cache: std::collections::HashMap<u64, Vec<u64>> = Default::default();
+            for (h, id, _) in pe.native_handlers(SCRIPT_COMMAND_LOCK) {
+                let mut frontier = vec![(h, vec![h])];
+                let mut seen: HashSet<u64> = HashSet::from([h]);
+                'search: for _ in 0..depth {
+                    let mut next = Vec::new();
+                    for (f, path) in frontier {
+                        let cs = cache.entry(f).or_insert_with(|| pe.callees(f)).clone();
+                        for c in cs {
+                            let mut p = path.clone();
+                            p.push(c);
+                            if targets.contains(&c) {
+                                let p: Vec<String> = p.iter().map(|a| format!("{a:x}")).collect();
+                                println!("{h:08x} {:016x} {}", id.unwrap_or(0), p.join(" > "));
+                                break 'search;
+                            }
+                            if seen.insert(c) {
+                                next.push((c, p));
+                            }
+                        }
+                    }
+                    frontier = next;
+                }
+            }
+        }
+        "native-handlers" => {
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            let hs = pe.native_handlers(SCRIPT_COMMAND_LOCK);
+            let with_id = hs.iter().filter(|h| h.1.is_some()).count();
+            let distinct: HashSet<u64> = hs.iter().filter_map(|h| h.1).collect();
+            eprintln!("{} functions take the lock; {with_id} have an id, {} distinct", hs.len(), distinct.len());
+            for (b, id, calls) in &hs {
+                let calls: Vec<String> = calls.iter().filter(|&&c| c != 0x4b40).map(|c| format!("{c:x}")).collect();
+                let id = id.map_or("-".to_owned(), |id| format!("{id:016x}"));
+                println!("{b:08x} {id} [{}] {}", pe.handler_signature(*b), calls.join(","));
+            }
+        }
+        "switch-to" => {
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            let wanted: Vec<u64> =
+                args[1..].iter().map(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex")).collect();
+            for (ip, n, table) in pe.switches() {
+                if table == 0 || n > 100_000 {
+                    continue;
+                }
+                let Some(off) = pe.rva_to_off(table) else { continue };
+                for i in 0..n as usize {
+                    let Some(c) = pe.bytes.get(off + i * 4..off + i * 4 + 4) else { break };
+                    let t = (table as i64 + i32::from_le_bytes(c.try_into().unwrap()) as i64) as u64;
+                    if wanted.contains(&t) {
+                        println!("{t:#x} is case {i} of the switch at {ip:#x} (table {table:#x}, {n} cases)");
+                    }
+                }
+            }
+        }
+        "exe-find-u32" => {
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            let list = std::fs::read_to_string(&args[1]).expect("value list");
+            let wanted: std::collections::HashMap<u32, String> = list
+                .lines()
+                .filter_map(|l| {
+                    let mut it = l.split_whitespace();
+                    let v = u32::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+                    Some((v, it.next().unwrap_or("").to_owned()))
+                })
+                .collect();
+            for s in &pe.sections {
+                let data = &pe.bytes[s.raw as usize..(s.raw + s.rsize) as usize];
+                let mut hits: std::collections::BTreeMap<u32, Vec<u64>> = Default::default();
+                for (i, w) in data.windows(4).enumerate() {
+                    let v = u32::from_le_bytes(w.try_into().unwrap());
+                    if wanted.contains_key(&v) {
+                        hits.entry(v).or_default().push(s.va as u64 + i as u64);
+                    }
+                }
+                println!("SECTION {} {} of {} values found", s.name, hits.len(), wanted.len());
+                for (v, at) in hits.iter().take(60) {
+                    let shown: Vec<String> = at.iter().take(4).map(|a| format!("{a:#x}")).collect();
+                    println!("  {v:08x} {} x{} {}", wanted[v], at.len(), shown.join(" "));
+                }
+            }
+        }
+        "switches" => {
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            let min: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(64);
+            for (ip, n, table) in pe.switches().into_iter().filter(|&(_, n, _)| n >= min && n < 100_000) {
+                println!("{ip:#x} cases={n} table={table:#x}");
+            }
+        }
         "rpf-find-hash" => {
             let archives: Vec<&str> = args[1].split(',').collect();
             let dump = std::env::var("RECON_DUMP_DIR").ok();
@@ -433,7 +649,13 @@ fn cmd_gxt_scan(dir: &Path, archives: &[String]) {
 
 fn cmd_disasm(dir: &Path, args: &[String]) {
     let rva = u64::from_str_radix(args[0].trim_start_matches("0x"), 16).expect("hex rva");
-    let len = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(256);
+    let len = args
+        .get(1)
+        .and_then(|s| match s.strip_prefix("0x") {
+            Some(h) => usize::from_str_radix(h, 16).ok(),
+            None => s.parse().ok(),
+        })
+        .unwrap_or(256);
     let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
     for line in pe.disasm(rva, len) {
         println!("{line}");
@@ -653,6 +875,193 @@ fn cmd_rpf_find_hash(dir: &Path, archives: &[&str], names: &[String], dump_dir: 
             }
         });
     }
+}
+
+/// Matches the `LSNS` words of every `script.rpf` PSIN file, read after the chunk's 12-byte header
+/// (`u32 1`, `u32 0x101`, `u32 byte length`), against the handler ids listed in `handlers` (`native-handlers`
+/// output). Prints the header shapes seen and the hit counts.
+fn cmd_lsns_ids(dir: &Path, handlers: &str) {
+    use std::collections::HashMap;
+    let ids: HashMap<u64, String> = std::fs::read_to_string(handlers)
+        .expect("handler list")
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let rva = it.next()?.to_owned();
+            Some((u64::from_str_radix(it.next()?, 16).ok()?, rva))
+        })
+        .collect();
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let mut f = std::fs::File::open(dir.join("script.rpf")).expect("open rpf");
+    let len = f.metadata().expect("meta").len();
+    let mut heads: HashMap<(u32, u32, bool), usize> = HashMap::new();
+    let (mut words, mut hits, mut files) = (0usize, 0usize, 0usize);
+    let mut used: HashMap<u64, usize> = HashMap::new();
+    let first_file: std::cell::RefCell<Vec<u64>> = Default::default();
+    walk_rpf_entries(&mut f, &crypto, 0, len, "script.rpf", 0, &mut |label, _e, head, reader| {
+        if !head.starts_with(b"PSIN") {
+            return;
+        }
+        let Ok(data) = reader() else { return };
+        let mut off = 0usize;
+        while off + 8 <= data.len() {
+            let clen = u32::from_be_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+            if clen < 8 || off + clen > data.len() {
+                break;
+            }
+            if &data[off..off + 4] == b"LSNS" {
+                let body = &data[off + 8..off + clen];
+                let u = |i: usize| u32::from_le_bytes(body[i..i + 4].try_into().unwrap());
+                let n_bytes = u(8) as usize;
+                *heads.entry((u(0), u(4), n_bytes + 12 == body.len())).or_default() += 1;
+                let vals: Vec<u64> = body[12..].as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+                let h = vals.iter().filter(|v| ids.contains_key(v)).count();
+                for v in vals.iter().filter(|v| ids.contains_key(v)) {
+                    *used.entry(*v).or_default() += 1;
+                }
+                files += 1;
+                if files == 1 {
+                    *first_file.borrow_mut() = vals.clone();
+                }
+                if files <= 3 {
+                    println!("{label}: {} words, {h} handler ids", vals.len());
+                }
+                words += vals.len();
+                hits += h;
+            }
+            off += clen;
+        }
+    });
+    let first = first_file.borrow();
+    let id_list: Vec<u64> = ids.keys().copied().collect();
+    let mut xor: HashMap<u64, usize> = HashMap::new();
+    let mut sub: HashMap<u64, usize> = HashMap::new();
+    let mut rot = 0usize;
+    for (i, w) in first.iter().enumerate() {
+        for id in &id_list {
+            *xor.entry(w ^ id).or_default() += 1;
+            *sub.entry(w.wrapping_sub(*id)).or_default() += 1;
+        }
+        for r in 0..64 {
+            if ids.contains_key(&w.rotate_left(r)) {
+                rot += 1;
+                println!("  word {i} rotl {r} is a handler id");
+            }
+        }
+    }
+    let top = |m: &HashMap<u64, usize>| m.values().copied().max().unwrap_or(0);
+    println!("first file: best xor key covers {}, best add key covers {}, rotations hit {rot}", top(&xor), top(&sub));
+    println!("LSNS headers (version, flags, length matches): {heads:?}");
+    println!("{files} files, {words} words, {hits} are handler ids; {} of {} handlers used", used.len(), ids.len());
+}
+
+/// Tries 64-bit string hashes of every name in `name_files` (`0xHASH NAME NAMESPACE` lines, the GTA V / RDR2
+/// native lists), in several spellings, against the handler ids in `handlers`; prints each hit.
+fn cmd_hash_names(handlers: &str, name_files: &[String]) {
+    let ids: HashSet<u64> = std::fs::read_to_string(handlers)
+        .expect("handler list")
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.split_whitespace().nth(1)?, 16).ok())
+        .collect();
+    let fnv1a =
+        |s: &[u8]| s.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let fnv1 = |s: &[u8]| s.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| h.wrapping_mul(0x100_0000_01b3) ^ b as u64);
+    let oat = |s: &[u8]| {
+        let mut h = 0u64;
+        for &b in s {
+            h = h.wrapping_add(b as u64);
+            h = h.wrapping_add(h << 10);
+            h ^= h >> 6;
+        }
+        h = h.wrapping_add(h << 3);
+        h ^= h >> 11;
+        h.wrapping_add(h << 15)
+    };
+    let murmur64a = |s: &[u8], seed: u64| {
+        let m = 0xc6a4_a793_5bd1_e995u64;
+        let mut h = seed ^ (s.len() as u64).wrapping_mul(m);
+        let (chunks, rest) = s.as_chunks::<8>();
+        for c in chunks {
+            let mut k = u64::from_le_bytes(*c).wrapping_mul(m);
+            k ^= k >> 47;
+            h = (h ^ k.wrapping_mul(m)).wrapping_mul(m);
+        }
+        if !rest.is_empty() {
+            for (i, &b) in rest.iter().enumerate() {
+                h ^= (b as u64) << (8 * i);
+            }
+            h = h.wrapping_mul(m);
+        }
+        h ^= h >> 47;
+        h = h.wrapping_mul(m);
+        h ^ (h >> 47)
+    };
+    let crc64 = |s: &[u8], poly: u64| {
+        let mut c = !0u64;
+        for &b in s {
+            c ^= b as u64;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ poly } else { c >> 1 };
+            }
+        }
+        !c
+    };
+    type H<'a> = (&'a str, Box<dyn Fn(&[u8]) -> u64 + 'a>);
+    let hashes: Vec<H> = vec![
+        ("fnv1a", Box::new(fnv1a)),
+        ("fnv1", Box::new(fnv1)),
+        ("oat64", Box::new(oat)),
+        ("murmur64a0", Box::new(move |s| murmur64a(s, 0))),
+        ("crc64ecma", Box::new(move |s| crc64(s, 0xC96C_5795_D787_0F42))),
+        ("crc64iso", Box::new(move |s| crc64(s, 0xD800_0000_0000_0000))),
+    ];
+    let mut tried = 0usize;
+    for f in name_files {
+        for line in std::fs::read_to_string(f).expect("names").lines() {
+            let mut it = line.split_whitespace();
+            let (Some(_), Some(name)) = (it.next(), it.next()) else { continue };
+            let ns = it.next().unwrap_or("");
+            let lower = name.to_ascii_lowercase();
+            let spellings = [
+                name.to_owned(),
+                lower.clone(),
+                format!("{ns}::{name}"),
+                format!("{}::{lower}", ns.to_ascii_lowercase()),
+                format!("{ns}_{name}"),
+            ];
+            for sp in &spellings {
+                for (hn, h) in &hashes {
+                    tried += 1;
+                    let v = h(sp.as_bytes());
+                    for (form, val) in [("", v), ("~", !v), ("swap", v.swap_bytes())] {
+                        if ids.contains(&val) {
+                            println!("HIT {hn}{form} {sp:?} = {val:016x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("tried {tried} name/hash pairs against {} ids", ids.len());
+}
+
+/// Writes every leaf entry of `archive`, decoded, to `out` as `<label>.bin`.
+fn cmd_rpf_dump_all(dir: &Path, archive: &str, out: &Path) {
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    std::fs::create_dir_all(out).expect("out dir");
+    let mut f = std::fs::File::open(dir.join(archive)).expect("open rpf");
+    let len = f.metadata().expect("meta").len();
+    let mut n = 0usize;
+    walk_rpf_entries(&mut f, &crypto, 0, len, archive, 0, &mut |label, _e, _head, reader| {
+        let Ok(raw) = reader() else {
+            println!("FAIL {label}");
+            return;
+        };
+        let safe: String = label.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        std::fs::write(out.join(format!("{safe}.bin")), &raw).expect("write entry");
+        n += 1;
+    });
+    println!("wrote {n} entries to {}", out.display());
 }
 
 fn cmd_nodes_scan(dir: &Path, dump_dir: Option<&str>) {
