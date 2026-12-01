@@ -1,0 +1,104 @@
+//! RVAs and structure offsets in the title image (`game_scarlett_master.exe`, loaded by victory.exe as
+//! `victory-image-*.dll`), from docs/gta6-evidence.md and the disassembly cited there.
+
+/// `"nodes%d\0"`, the region file name `CPathFind` formats; identifies the build.
+pub const SIGNATURE_RVA: usize = 0x678_4FF7;
+pub const SIGNATURE: &[u8; 8] = b"nodes%d\0";
+pub const MIN_IMAGE_SIZE: usize = 0x0A00_0000;
+
+pub mod gps {
+    /// `CGpsManager*` (getter 0x9370D0).
+    pub const MANAGER: usize = 0x7BC_7E88;
+    /// `[manager + SLOTS]` is the slot array (0x936C80, 0x9F5D70 load it before 0x936F20 indexes it).
+    pub const SLOTS: usize = 0x30;
+    pub const SLOT_SIZE: usize = 0x2_FB90;
+    pub const SLOT_COUNT: usize = 4;
+    pub const COUNT: usize = 0x10;
+    pub const POINTS: usize = 0xA0;
+    pub const MAX_POINTS: usize = 0x9FF;
+    /// Two candidates for the cumulative route length per point; the probe settles which.
+    pub const CUMULATIVE: [usize; 2] = [0xFAAC, 0xFABC];
+    /// `u64` per point, the point's `CNodeAddress` in the low half (0x1DC4D0 reads it so).
+    pub const NODES: usize = 0x1_22C0;
+    pub const STATE: usize = 0x2_F990;
+    pub const ACTIVE: usize = 0x2_F991;
+    pub const DEST: usize = 0x2_F9A0;
+    pub const CALC_STATE: usize = 0x2_FA10;
+    pub const CALCULATING: u8 = 2;
+    pub const DIRTY: usize = 0x2_FA14;
+    pub const NEXT_TURN_M: usize = 0x2_FA70;
+    pub const REMAINING_M: usize = 0x2_FA78;
+    /// 0x2A792B0: an override flag and the GPS voice setting it forces; 3 silences voice and turn indicators.
+    pub const MUTE_OVERRIDE: usize = 0x1A0;
+    pub const MUTE_SETTING: usize = 0x1A4;
+    pub const MUTE_ALL: u32 = 3;
+}
+
+pub mod ped {
+    /// Local player `CPed*`.
+    pub const PLAYER: usize = 0xAB5_6E38;
+    pub const GUID: usize = 0x9C;
+    /// Entity matrix: right, forward, up rows then the position (`mat34V`).
+    pub const MATRIX: usize = 0x40;
+    pub const POSITION: usize = 0x70;
+    /// 0x4DD7540: the component table that maps a ped guid to its vehicle component.
+    pub const GUID_TYPE_MASK: u32 = 0x3E_0000;
+    pub const GUID_TYPE_PED: u32 = 0x6_0000;
+    pub const GUID_INDEX_MASK: u32 = 0x1_FFFF;
+    pub const COMPONENT_STRIDE: usize = 0xABB_EECC;
+    pub const COMPONENT_INDICES: usize = 0xABB_EED8;
+    pub const COMPONENT_POOL: usize = 0xABB_EEE8;
+    pub const VEHICLE_COMPONENT: usize = 0x47;
+    pub const POOL_BASE: usize = 0x470;
+    pub const POOL_STRIDE: usize = 0x478;
+    /// 0x4DD7510.
+    pub const IN_VEHICLE: usize = 0x10;
+    pub const IN_VEHICLE_BIT: u8 = 0x20;
+    pub const VEHICLE: usize = 0x898;
+}
+
+pub mod vehicle {
+    /// 0x4E238F0: `[ENTITY_FLAGS][guid & 0x1FFFF] & 2`, read here as the personal-vehicle bit.
+    pub const ENTITY_FLAGS: usize = 0x7C3_31C8;
+    pub const PERSONAL_BIT: u8 = 0x02;
+}
+
+pub mod weather {
+    /// 0x9E25B0 lerps the weather table entries `[PREV]` and `[NEXT]` by `[LERP]`.
+    pub const TABLE: usize = 0xAB4_5EB8;
+    pub const ENTRY_SIZE: usize = 0x38;
+    pub const PARAMS: usize = 0x28;
+    pub const FOG: usize = 0x20;
+    pub const RAIN: usize = 0x18;
+    pub const PREV: usize = 0xAB4_6190;
+    pub const NEXT: usize = 0xAB4_6194;
+    pub const LERP: usize = 0xAB4_6198;
+    pub const FOGGY: f32 = 0.5;
+}
+
+pub mod path {
+    /// `CPathFind*` (0x1DC4D0).
+    pub const FIND: usize = 0xA9E_88C0;
+    pub const REGIONS: usize = 0xC30;
+    pub const REGION_COUNT: u32 = 0x12C0;
+    pub const REGION_NODES: usize = 0x00;
+    pub const REGION_NODE_COUNT: usize = 0x08;
+    pub const REGION_LINKS: usize = 0x10;
+    pub const NODE_SIZE: usize = 0x34;
+    pub const NODE_FLAGS: usize = 0x0C;
+    pub const NODE_ADDRESS: usize = 0x14;
+    pub const NODE_STREET: usize = 0x20;
+    pub const NODE_LINK_BASE: usize = 0x26;
+    pub const NODE_CLASS: usize = 0x2B;
+    pub const NODE_LINK_COUNT: usize = 0x2C;
+    pub const NODE_AREA: usize = 0x30;
+    pub const LINK_SIZE: usize = 0x20;
+    pub const LINK_TO: usize = 0x04;
+    pub const LINK_FLAGS: usize = 0x14;
+    pub const LINK_LANES_FORWARD: usize = 0x1B;
+    pub const JUNCTION_MIN_LINKS: u8 = 3;
+    /// 512 m regions on a 60 x 80 grid; region `row * 60 + col` starts at ((col - 30) * 512, (row - 40) * 512).
+    pub const REGION_M: f32 = 512.0;
+    pub const GRID_COLS: i32 = 60;
+    pub const GRID_ROWS: i32 = 80;
+}

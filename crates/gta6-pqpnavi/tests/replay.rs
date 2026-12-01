@@ -1,0 +1,313 @@
+//! Deterministic drives on Leonida-scale routes, written as the `T` and `ROUTE` lines PqpNavi.log holds,
+//! parsed back and replayed through the connector's brain with the GTA 6 profile. The voices are phrasebooks
+//! of the app's archives (`tests/data/phrasebooks/<voice id>.tsv`: phrase id, longest take in ms), so no
+//! audio is needed.
+
+use gta6_pqpnavi::gps::Slot;
+use gta6_pqpnavi::navi::{Car, Frame, frame_line, route_line};
+use gta6_pqpnavi::profile;
+use gta6_pqpnavi::replay::{Replayed, parse, replay};
+use navpack::{Event, effect};
+use pqpnavi_core::guide::{
+    DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Limits, Phrasebook, RoadPoint, RouteState, V3, dist2d,
+};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// The app's 뽀로로 voice, the default voice of the player's own cars.
+const PORORO: &str = "20150514-00033";
+const WOMAN: &str = "snd_default_woman_kor";
+const TICK_MS: u32 = 100;
+
+fn books() -> HashMap<String, Phrasebook> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/phrasebooks");
+    [PORORO, WOMAN]
+        .into_iter()
+        .map(|id| {
+            let mut book: Phrasebook = std::fs::read_to_string(dir.join(format!("{id}.tsv")))
+                .unwrap()
+                .lines()
+                .filter_map(|l| {
+                    let (p, ms) = l.split_once('\t')?;
+                    Some((p.parse().ok()?, ms.parse().ok()?))
+                })
+                .collect();
+            // The shared effects (the app's snd_0, snd_3 and snd_5).
+            book.extend([(effect::ARRIVE, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
+            (id.to_owned(), book)
+        })
+        .collect()
+}
+
+fn kmh(v: f32) -> f32 {
+    v / 3.6
+}
+
+/// A drive written tick by tick as PqpNavi.log lines.
+struct Drive {
+    log: String,
+    t: u32,
+    car: Option<Car>,
+    pos: V3,
+    heading: f32,
+    highway: bool,
+}
+
+impl Drive {
+    fn new(pos: V3) -> Drive {
+        Drive { log: String::new(), t: 1_000, car: None, pos, heading: 0.0, highway: false }
+    }
+
+    fn line(&mut self, key: bool, speed: f32) {
+        let f = Frame {
+            time_ms: self.t,
+            car: self.car,
+            pos: self.pos,
+            heading_deg: self.heading,
+            speed,
+            route: RouteState::None,
+            foggy: false,
+            highway: self.highway,
+            key,
+        };
+        self.log += &frame_line(&f);
+        self.log.push('\n');
+        self.t += TICK_MS;
+    }
+
+    fn wait(&mut self, ms: u32) {
+        for _ in 0..ms / TICK_MS {
+            self.line(false, 0.0);
+        }
+    }
+
+    fn press(&mut self) {
+        self.line(true, 0.0);
+        self.line(false, 0.0);
+    }
+
+    fn get_in(&mut self, guid: u32, personal: bool) {
+        self.car = Some(Car { guid, personal });
+        self.wait(500);
+    }
+
+    fn get_out(&mut self) {
+        self.car = None;
+        self.wait(500);
+    }
+
+    /// Sets GPS slot 0 to a route along `points` to `dest`, with `roads` at each point; no points while the
+    /// game calculates it.
+    fn route(&mut self, points: &[V3], roads: &[RoadPoint], dest: V3, calculating: bool) {
+        let slot = Slot {
+            state: 1,
+            active: 1,
+            calc: if calculating { 2 } else { 0 },
+            dest,
+            points: points.to_vec(),
+            nodes: vec![0; points.len()],
+            ..Slot::default()
+        };
+        self.log += &route_line(0, &slot, roads, false);
+        self.log.push('\n');
+    }
+
+    fn clear_route(&mut self) {
+        self.log += &route_line(0, &Slot::default(), &[], false);
+        self.log.push('\n');
+    }
+
+    /// Drives along `path` at `speed` m/s, one line per tick.
+    fn go(&mut self, path: &[V3], speed: f32) {
+        for w in path.windows(2) {
+            let len = dist2d(w[0], w[1]);
+            self.heading = (-(w[1][0] - w[0][0])).atan2(w[1][1] - w[0][1]).to_degrees();
+            let mut along = dist2d(self.pos, w[0]).min(len);
+            while along < len {
+                let t = along / len;
+                self.pos = [w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t, w[0][2]];
+                self.line(false, speed);
+                along += speed * TICK_MS as f32 / 1000.0;
+            }
+            self.pos = w[1];
+        }
+    }
+
+    fn replay(&self) -> Replayed {
+        let limits = Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH);
+        replay(&parse(&self.log), profile::config(limits), PORORO, &books(), |n| n - 1)
+    }
+}
+
+/// Points every 100 m from `from` to `to`, both included.
+fn line(from: V3, to: V3) -> Vec<V3> {
+    let n = (dist2d(from, to) / 100.0).round().max(1.0) as usize;
+    (0..=n).map(|i| lerp(from, to, i as f32 / n as f32)).collect()
+}
+
+fn lerp(a: V3, b: V3, t: f32) -> V3 {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+fn road(fast: bool, junction: bool, lanes: u8) -> RoadPoint {
+    RoadPoint { junction, fast, tunnel: false, lanes, highway: Some(fast) }
+}
+
+/// Interstate 3 km north, an exit to the right onto a street, and 400 m east to the destination.
+fn highway_route() -> (Vec<V3>, Vec<RoadPoint>, V3) {
+    let exit = [0.0, 3_000.0, 0.0];
+    let dest = [400.0, 3_000.0, 0.0];
+    let mut points = line([0.0, 0.0, 0.0], exit);
+    let mut roads: Vec<RoadPoint> = points.iter().map(|_| road(true, false, 3)).collect();
+    *roads.last_mut().unwrap() = road(true, true, 3);
+    points.extend(line(exit, dest).into_iter().skip(1));
+    roads.resize(points.len(), road(false, false, 1));
+    (points, roads, dest)
+}
+
+fn events(said: &[(u32, pqpnavi_core::guide::Say)]) -> Vec<Event> {
+    said.iter().map(|(_, s)| s.event).collect()
+}
+
+/// The highway route at `speed`, then the street after the exit at 50 km/h.
+fn highway_drive(speed: f32) -> Replayed {
+    let (points, roads, dest) = highway_route();
+    let exit = roads.iter().position(|r| r.junction).unwrap();
+    let mut d = Drive::new(points[0]);
+    d.get_in(0x0101, true);
+    d.route(&points, &roads, dest, false);
+    d.go(&points[..=exit], speed);
+    d.go(&points[exit..], kmh(50.0));
+    d.wait(3_000);
+    d.clear_route();
+    d.wait(2_000);
+    d.replay()
+}
+
+#[test]
+fn highway_exit_cues_count_down_in_order_from_start_to_arrival() {
+    let r = highway_drive(kmh(100.0));
+    let said = events(&r.said);
+    assert_eq!(said.first(), Some(&Event::Start), "{said:?}");
+    assert_eq!(said.last(), Some(&Event::Arrive), "{said:?}");
+    assert_eq!(said.iter().filter(|e| **e == Event::Start).count(), 1, "{said:?}");
+    let exit: Vec<Option<u32>> =
+        r.said.iter().filter(|(_, s)| s.event == Event::ExitRight).map(|(_, s)| s.at_m).collect();
+    assert_eq!(exit, [Some(2_100), Some(1_100), Some(550), Some(330), None], "{said:?}");
+}
+
+#[test]
+fn spoken_distance_is_never_more_than_the_distance_left() {
+    for speed in [kmh(60.0), kmh(100.0), kmh(140.0)] {
+        let r = highway_drive(speed);
+        let named: Vec<(u32, f32)> =
+            r.said.iter().filter_map(|(_, s)| Some((s.utterance.distance_m()?, s.remaining_m?))).collect();
+        assert!(named.len() >= 4, "{named:?}");
+        for (m, rem) in named {
+            assert!(m as f32 <= rem, "says {m} m with {rem:.1} m left");
+        }
+    }
+}
+
+/// Drives a straight 6 km street at `speed` with no route, on a street the game marks as a highway or not.
+fn free_drive(speed: f32, highway: bool) -> Vec<u32> {
+    let mut d = Drive::new([0.0, 0.0, 0.0]);
+    d.highway = highway;
+    d.get_in(0x0202, false);
+    let start = d.t;
+    d.go(&[[0.0, 0.0, 0.0], [0.0, 6_000.0, 0.0]], speed);
+    d.replay().said.iter().filter(|(_, s)| s.event == Event::Speeding).map(|(t, _)| t - start).collect()
+}
+
+#[test]
+fn speeding_is_warned_after_5_s_over_80_or_110_and_at_most_once_a_minute() {
+    assert_eq!(free_drive(kmh(78.0), false), []);
+    assert_eq!(free_drive(kmh(108.0), true), []);
+    for (speed, highway) in [(kmh(90.0), false), (kmh(120.0), true)] {
+        let warnings = free_drive(speed, highway);
+        assert!(warnings.len() >= 2, "{warnings:?}");
+        assert!((5_000..5_000 + 2 * TICK_MS).contains(&warnings[0]), "{warnings:?}");
+        assert!(warnings.windows(2).all(|w| w[1] - w[0] >= 60_000), "{warnings:?}");
+    }
+    // On the route the route's own streets set the limit: 100 km/h on the Interstate is legal.
+    assert!(!events(&highway_drive(kmh(100.0)).said).contains(&Event::Speeding));
+    assert!(events(&highway_drive(kmh(125.0)).said).contains(&Event::Speeding));
+}
+
+#[test]
+fn owned_car_speaks_pororo_and_f10_switches_only_the_current_car() {
+    let mut d = Drive::new([0.0, 0.0, 0.0]);
+    d.wait(500);
+    d.get_in(0xA, true);
+    d.press();
+    d.get_out();
+    d.get_in(0xB, false);
+    d.press();
+    d.get_out();
+    d.get_in(0xA, true);
+    d.get_out();
+    d.get_in(0xC, true);
+    d.get_out();
+    d.get_in(0xB, false);
+    let r = d.replay();
+    let switched: Vec<(u32, &str, bool)> = r.switched.iter().map(|(_, v)| (v.car, v.voice.as_str(), v.owned)).collect();
+    assert_eq!(switched, [(0xA, WOMAN, true), (0xB, PORORO, false)]);
+    // A keeps the voice it was switched to, C (another owned car) still speaks 뽀로로, B keeps its own switch.
+    let entered: Vec<(u32, &str, bool)> = r.entered.iter().map(|(_, v)| (v.car, v.voice.as_str(), v.owned)).collect();
+    assert_eq!(
+        entered,
+        [(0xA, PORORO, true), (0xB, WOMAN, false), (0xA, WOMAN, true), (0xC, PORORO, true), (0xB, PORORO, false)]
+    );
+}
+
+#[test]
+fn leaving_the_route_announces_a_recalculation_and_guides_on_the_new_route() {
+    let (points, roads, dest) = highway_route();
+    let mut d = Drive::new(points[0]);
+    d.get_in(0x0101, true);
+    d.route(&points, &roads, dest, false);
+    d.go(&points[..6], kmh(80.0));
+    // The car takes a ramp west; the game recalculates, then routes it back east along y = 600.
+    let detour = [points[5], [-100.0, 600.0, 0.0]];
+    d.go(&detour, kmh(50.0));
+    let left_at = d.t;
+    d.route(&[], &[], dest, true);
+    d.wait(1_500);
+    let back: Vec<V3> = line([-100.0, 600.0, 0.0], [400.0, 600.0, 0.0])
+        .into_iter()
+        .chain(line([400.0, 600.0, 0.0], dest).into_iter().skip(1))
+        .collect();
+    let mut back_roads: Vec<RoadPoint> = back.iter().map(|_| road(false, false, 1)).collect();
+    back_roads[5] = road(false, true, 2);
+    d.route(&back, &back_roads, dest, false);
+    d.go(&back, kmh(60.0));
+    d.wait(3_000);
+    let r = d.replay();
+    let said = events(&r.said);
+    assert_eq!(said.iter().filter(|e| **e == Event::Start).count(), 1, "{said:?}");
+    let recompute: Vec<u32> = r.said.iter().filter(|(_, s)| s.event == Event::Recompute).map(|(t, _)| *t).collect();
+    assert_eq!(recompute.len(), 1, "{said:?}");
+    assert!(recompute[0] >= left_at, "{recompute:?} before {left_at}");
+    let turn = r.said.iter().find(|(t, s)| *t > recompute[0] && s.event == Event::TurnLeft);
+    assert!(turn.is_some_and(|(_, s)| s.node == Some(back[5])), "{said:?}");
+    assert_eq!(said.last(), Some(&Event::Arrive), "{said:?}");
+}
+
+#[test]
+fn no_camera_warning_is_ever_given() {
+    // Downtown: a junction every 100 m for 1.5 km, where GTA IV's cells would have put red-light cameras.
+    let dest = [600.0, 1_500.0, 0.0];
+    let mut points = line([0.0, 0.0, 0.0], [0.0, 1_500.0, 0.0]);
+    let mut roads: Vec<RoadPoint> = points.iter().map(|_| road(false, true, 2)).collect();
+    points.extend(line([0.0, 1_500.0, 0.0], dest).into_iter().skip(1));
+    roads.resize(points.len(), road(false, true, 2));
+    let mut d = Drive::new(points[0]);
+    d.get_in(0x0303, false);
+    d.route(&points, &roads, dest, false);
+    d.go(&points, kmh(50.0));
+    d.wait(3_000);
+    let r = d.replay();
+    let all: Vec<Event> = r.said.iter().chain(&r.dropped).map(|(_, s)| s.event).collect();
+    assert!(all.contains(&Event::TurnRight), "{all:?}");
+    assert!(!all.contains(&Event::RedLightCamera), "{all:?}");
+}

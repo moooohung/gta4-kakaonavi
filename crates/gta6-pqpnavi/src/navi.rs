@@ -1,0 +1,251 @@
+//! What PqpNavi decides each tick, as plain data in and out so a logged drive replays exactly: the voice of
+//! the car the player is in, the voice switch key, and the guide's cues.
+
+use crate::gps::Slot;
+use navpack::{Event, Utterance, When, compose, effect};
+use pqpnavi_core::cars::Cars;
+use pqpnavi_core::guide::{Guide, GuideConfig, Phrasebook, RoadPoint, RouteState, Say, Snapshot, V3};
+use std::collections::HashMap;
+
+/// Pause after a voice preview before the guide may speak.
+const GAP_MS: u32 = 250;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Car {
+    pub guid: u32,
+    /// The game marks it as the player's personal vehicle.
+    pub personal: bool,
+}
+
+/// Everything the game shows PqpNavi in one tick.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub time_ms: u32,
+    pub car: Option<Car>,
+    pub pos: V3,
+    pub heading_deg: f32,
+    pub speed: f32,
+    pub route: RouteState,
+    pub foggy: bool,
+    pub highway: bool,
+    /// The voice switch key is down.
+    pub key: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceChange {
+    pub car: u32,
+    pub voice: String,
+    pub owned: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Out {
+    pub say: Option<Say>,
+    pub dropped: Vec<Say>,
+    /// The player got into a car, which speaks in this voice.
+    pub entered: Option<VoiceChange>,
+    /// The switch key gave the current car this voice.
+    pub switched: Option<VoiceChange>,
+    /// The new voice's start phrase, played as its preview, and its length.
+    pub preview: Option<(Utterance, u32)>,
+}
+
+pub struct Brain {
+    guide: Guide,
+    cars: Cars,
+    owned_voice: String,
+    /// Installed voices that loaded or have not been tried; one that fails to load leaves.
+    ids: Vec<String>,
+    books: HashMap<String, Phrasebook>,
+    car: Option<u32>,
+    voice: Option<String>,
+    key_was_down: bool,
+    random: fn(usize) -> usize,
+}
+
+/// Loads a voice's phrasebook (with the shared effects); None when it does not load.
+pub type Load<'a> = dyn FnMut(&str) -> Option<Phrasebook> + 'a;
+
+impl Brain {
+    pub fn new(config: GuideConfig, owned_voice: &str, ids: Vec<String>, random: fn(usize) -> usize) -> Brain {
+        Brain {
+            guide: Guide::with_config(Phrasebook::new(), config),
+            cars: Cars::default(),
+            owned_voice: owned_voice.to_owned(),
+            ids,
+            books: HashMap::new(),
+            car: None,
+            voice: None,
+            key_was_down: false,
+            random,
+        }
+    }
+
+    pub fn voice(&self) -> Option<&str> {
+        self.voice.as_deref()
+    }
+
+    fn ensure(&mut self, id: &str, load: &mut Load) -> bool {
+        if self.books.contains_key(id) {
+            return true;
+        }
+        match load(id) {
+            Some(book) => {
+                self.books.insert(id.to_owned(), book);
+                true
+            }
+            None => {
+                self.ids.retain(|i| i != id);
+                false
+            }
+        }
+    }
+
+    fn use_voice(&mut self, id: &str) {
+        self.guide.set_voice(self.books[id].clone());
+        self.voice = Some(id.to_owned());
+    }
+
+    fn enter(&mut self, car: u32, load: &mut Load) -> Option<VoiceChange> {
+        loop {
+            let (voice, owned) =
+                self.cars.enter(car, 0, &self.owned_voice, &self.ids, self.random).map(|(v, o)| (v.to_owned(), o))?;
+            if self.ensure(&voice, load) {
+                self.use_voice(&voice);
+                return Some(VoiceChange { car, voice, owned });
+            }
+            self.cars.forget(car);
+        }
+    }
+
+    /// The current car, and only it, gets the voice after its own; the guide holds while its preview plays.
+    fn next_voice(&mut self, now: u32, load: &mut Load, out: &mut Out) {
+        let Some(car) = self.car else { return };
+        let Some(current) = self.cars.voice(car).map(str::to_owned) else { return };
+        while !self.ids.is_empty() {
+            let next = self.ids.iter().position(|i| *i == current).map_or(0, |c| (c + 1) % self.ids.len());
+            let id = self.ids[next].clone();
+            if !self.ensure(&id, load) {
+                continue;
+            }
+            let owned = self.cars.set_voice(car, &id);
+            self.use_voice(&id);
+            let book = &self.books[&id];
+            out.preview =
+                compose(Event::Start, When::Now, |p| p < effect::EFFECT_BASE && book.contains_key(&p)).map(|u| {
+                    let duration_ms: u32 = u.ids().iter().map(|p| book[p]).sum();
+                    self.guide.hold(now + duration_ms + GAP_MS);
+                    (u, duration_ms)
+                });
+            out.switched = Some(VoiceChange { car, voice: id, owned });
+            return;
+        }
+    }
+
+    pub fn tick(&mut self, f: &Frame, load: &mut Load) -> Out {
+        let mut out = Out::default();
+        if let Some(car) = f.car.filter(|c| c.personal) {
+            self.cars.note_owned(car.guid);
+        }
+        match f.car {
+            None => self.car = None,
+            Some(c) if self.car != Some(c.guid) => {
+                self.car = Some(c.guid);
+                out.entered = self.enter(c.guid, load);
+            }
+            Some(_) => {}
+        }
+        if f.key && !self.key_was_down {
+            self.next_voice(f.time_ms, load, &mut out);
+        }
+        self.key_was_down = f.key;
+        let step = self.guide.step(&Snapshot {
+            time_ms: f.time_ms,
+            driving: f.car.is_some(),
+            pos: f.pos,
+            heading_deg: f.heading_deg,
+            speed: f.speed,
+            route: f.route.clone(),
+            foggy: f.foggy,
+            highway: f.highway,
+        });
+        (out.say, out.dropped) = (step.say, step.dropped);
+        out
+    }
+}
+
+fn v3_text(p: V3) -> String {
+    format!("{:.2},{:.2},{:.2}", p[0], p[1], p[2])
+}
+
+/// A route point's road in a log: bit 0 junction, 1 fast, 2 tunnel, 3 highway known, 4 highway, lanes from bit 8.
+pub fn road_code(r: &RoadPoint) -> u16 {
+    r.junction as u16
+        | (r.fast as u16) << 1
+        | (r.tunnel as u16) << 2
+        | (r.highway.is_some() as u16) << 3
+        | ((r.highway == Some(true)) as u16) << 4
+        | (r.lanes as u16) << 8
+}
+
+pub fn road_of(code: u16) -> RoadPoint {
+    RoadPoint {
+        junction: code & 1 != 0,
+        fast: code & 2 != 0,
+        tunnel: code & 4 != 0,
+        highway: (code & 8 != 0).then_some(code & 0x10 != 0),
+        lanes: (code >> 8) as u8,
+    }
+}
+
+/// `T` line: one tick of the drive; its route comes from the `ROUTE` lines before it.
+pub fn frame_line(f: &Frame) -> String {
+    let car = f.car.map_or("0".to_owned(), |c| format!("{:08X} own={}", c.guid, c.personal as u8));
+    format!(
+        "T gt={} car={car} pos={} hdg={:.1} spd={:.2} fog={} hw={} key={}",
+        f.time_ms,
+        v3_text(f.pos),
+        f.heading_deg,
+        f.speed,
+        f.foggy as u8,
+        f.highway as u8,
+        f.key as u8
+    )
+}
+
+/// `ROUTE` line: a slot whose contents changed, with the road at each of its points.
+pub fn route_line(i: usize, s: &Slot, roads: &[RoadPoint], reversed: bool) -> String {
+    let pts: Vec<String> = s.points.iter().map(|p| v3_text(*p)).collect();
+    let nodes: Vec<String> = s.nodes.iter().map(|n| format!("{n:08X}")).collect();
+    let rd: Vec<String> = roads.iter().map(|r| format!("{:X}", road_code(r))).collect();
+    format!(
+        "ROUTE slot={i} state={} active={} calc={} dirty={} n={} rev={} dest={} rem={:.1} pts=[{}] nodes=[{}] road=[{}]",
+        s.state,
+        s.active,
+        s.calc,
+        s.dirty,
+        s.points.len(),
+        reversed as u8,
+        v3_text(s.dest),
+        s.remaining_m,
+        pts.join(";"),
+        nodes.join(" "),
+        rd.join(" ")
+    )
+}
+
+pub fn cue_text(s: &Say) -> String {
+    let mut t = format!("event={}", s.event.name());
+    if let Some(m) = s.at_m {
+        t += &format!(" at={m}");
+    }
+    if let Some(r) = s.remaining_m {
+        t += &format!(" rem={r:.1}");
+    }
+    if let Some(p) = s.node {
+        t += &format!(" node={:.1},{:.1},{:.1}", p[0], p[1], p[2]);
+    }
+    let ids: Vec<String> = s.utterance.ids().iter().map(u16::to_string).collect();
+    t + &format!(" dur={} phrases={}", s.duration_ms, ids.join(","))
+}

@@ -1,0 +1,321 @@
+//! The worker thread: waits for the title image, then reads the game ten times a second, runs the brain and
+//! speaks its cues in the voice of the car the player drives.
+
+use crate::gps::{self, Slot};
+use crate::mem::{self, Image};
+use crate::navi::{Brain, Car, Frame, cue_text, frame_line, route_line};
+use crate::offsets::gps::SLOT_COUNT;
+use crate::world::{self, Player};
+use crate::{probe, profile};
+use pqpnavi_core::guide::{Phrasebook, RoadPoint, V3, dist2d};
+use pqpnavi_core::log;
+use pqpnavi_core::settings::Settings;
+use pqpnavi_core::voice::{self, Effects, Speaker, Voice};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_millis(100);
+const IMAGE_POLL: Duration = Duration::from_millis(500);
+/// Speed is the car's displacement over at least this long, so one late frame does not spike it.
+const SPEED_WINDOW_MS: u32 = 400;
+/// A longer gap between samples (a loading screen, a teleport) restarts the measurement.
+const SPEED_GAP_MS: u32 = 2_000;
+/// Route nodes in regions not yet streamed in are read again at most this often.
+const ROADS_REFRESH_MS: u32 = 5_000;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Called on DLL_PROCESS_DETACH: the worker ends and the game's GPS voice is given back.
+pub fn stop() {
+    STOP.store(true, Ordering::Relaxed);
+    gps::unmute();
+}
+
+/// `PqpNavi.test.ini`, present only in test runs: probe dumps, the search for the game's clock, a trace of
+/// every tick, and the voices folder.
+struct TestIni {
+    probe_every_ms: Option<u32>,
+    clock_scan: bool,
+    trace: bool,
+    voices: Option<PathBuf>,
+}
+
+impl TestIni {
+    fn load(path: &Path) -> TestIni {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return TestIni { probe_every_ms: None, clock_scan: false, trace: false, voices: None };
+        };
+        let get = |key: &str| {
+            text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()))
+        };
+        TestIni {
+            probe_every_ms: Some(get("probe_every_ms").and_then(|v| v.parse().ok()).unwrap_or(5_000)),
+            clock_scan: get("clock_scan") == Some("1"),
+            trace: get("trace") != Some("0"),
+            voices: get("voices").map(PathBuf::from),
+        }
+    }
+}
+
+fn module_dir(module: usize) -> PathBuf {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(module as _, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    PathBuf::from(String::from_utf16_lossy(&buf[..len])).with_file_name("")
+}
+
+pub fn run(module: usize) {
+    let dir = module_dir(module);
+    log::open(&dir.join("PqpNavi.log"));
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    log!("==== PqpNavi6 {} loaded, unix={unix}, dir={}", env!("CARGO_PKG_VERSION"), dir.display());
+    let test = TestIni::load(&dir.join("PqpNavi.test.ini"));
+    let started = Instant::now();
+    let img = loop {
+        if STOP.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(img) = mem::find_image() {
+            break img;
+        }
+        std::thread::sleep(IMAGE_POLL);
+    };
+    log!("IMAGE {} base={:X} size={:X} after {} ms", img.name, img.base, img.size, started.elapsed().as_millis());
+    let mut probe = test.probe_every_ms.map(|every| probe::Probe::new(every, test.clock_scan, &img, 0));
+    let mut navi: Option<Navi> = None;
+    let voices = test.voices.clone().unwrap_or_else(|| dir.join("PqpNavi").join("voices"));
+    let clock = Instant::now();
+    while !STOP.load(Ordering::Relaxed) {
+        std::thread::sleep(TICK);
+        let now = clock.elapsed().as_millis() as u32;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(p) = &mut probe {
+                p.tick(&img, now);
+            }
+            let Some(player) = world::player(&img) else { return };
+            navi.get_or_insert_with(|| Navi::start(&dir.join("PqpNavi.ini"), &voices, test.trace))
+                .tick(&img, &player, now);
+        }));
+        if r.is_err() {
+            log!("worker panicked; PqpNavi disabled");
+            gps::unmute();
+            return;
+        }
+    }
+    gps::unmute();
+}
+
+fn game_focused() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    pid == unsafe { GetCurrentProcessId() }
+}
+
+fn key_down(vk: i32) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
+}
+
+/// The car's speed from its recent positions (the speed field in `CVehicle` is not located yet).
+#[derive(Default)]
+struct Motion {
+    samples: VecDeque<(u32, V3)>,
+}
+
+impl Motion {
+    fn speed(&mut self, now: u32, pos: V3) -> f32 {
+        if self.samples.back().is_some_and(|&(t, _)| now.wrapping_sub(t) > SPEED_GAP_MS) {
+            self.samples.clear();
+        }
+        self.samples.push_back((now, pos));
+        while self.samples.len() > 2 && now.wrapping_sub(self.samples[1].0) >= SPEED_WINDOW_MS {
+            self.samples.pop_front();
+        }
+        let (t0, p0) = self.samples[0];
+        let dt = now.wrapping_sub(t0);
+        if dt == 0 {
+            return 0.0;
+        }
+        let dz = pos[2] - p0[2];
+        (dist2d(pos, p0).powi(2) + dz * dz).sqrt() * 1000.0 / dt as f32
+    }
+}
+
+/// Road data for one slot's route, kept while its nodes stay the same; nodes in regions not streamed in yet
+/// are read again every `ROADS_REFRESH_MS`.
+#[derive(Default)]
+struct SlotRoads {
+    nodes: Vec<u32>,
+    roads: Vec<RoadPoint>,
+    complete: bool,
+    read_at: u32,
+}
+
+impl SlotRoads {
+    fn update(&mut self, img: &Image, nodes: &[u32], now: u32) -> bool {
+        let stale = !self.complete && now.wrapping_sub(self.read_at) >= ROADS_REFRESH_MS;
+        if self.nodes == nodes && !stale {
+            return false;
+        }
+        (self.roads, self.complete) = world::road_points(img, nodes);
+        (self.nodes, self.read_at) = (nodes.to_vec(), now);
+        true
+    }
+}
+
+struct Navi {
+    settings: Settings,
+    installed: Vec<(String, String, PathBuf)>,
+    voices: HashMap<String, Voice>,
+    effects: Effects,
+    speaker: Option<Speaker>,
+    brain: Brain,
+    motion: Motion,
+    roads: [SlotRoads; SLOT_COUNT],
+    logged: [String; SLOT_COUNT],
+    focused: bool,
+    trace: bool,
+    car_seen: Option<(u32, Option<bool>)>,
+}
+
+impl Navi {
+    fn start(ini: &Path, voices_dir: &Path, trace: bool) -> Navi {
+        let speaker = Speaker::open().inspect_err(|e| log!("audio: no output device: {e}")).ok();
+        let settings = Settings::load(ini);
+        let installed = voice::list(voices_dir);
+        let ids: Vec<String> = installed.iter().map(|(id, _, _)| id.clone()).collect();
+        let effects = Effects::load(&voices_dir.join("effects"));
+        log!("voices in {}: {ids:?}, {} effects", voices_dir.display(), effects.loaded());
+        let brain = Brain::new(profile::config(settings.limits()), &settings.owned_voice, ids, voice::random);
+        Navi {
+            settings,
+            installed,
+            voices: HashMap::new(),
+            effects,
+            speaker,
+            brain,
+            motion: Motion::default(),
+            roads: Default::default(),
+            logged: Default::default(),
+            focused: true,
+            trace,
+            car_seen: None,
+        }
+    }
+
+    fn gain(&self) -> f32 {
+        if self.focused { self.settings.gain() } else { 0.0 }
+    }
+
+    fn play(&self, voice: &str, u: &navpack::Utterance) {
+        if let (Some(speaker), Some(v)) = (&self.speaker, self.voices.get(voice)) {
+            speaker.play(v.clips(u, &self.effects), self.gain());
+        }
+    }
+
+    fn tick(&mut self, img: &Image, player: &Player, now: u32) {
+        let focused = game_focused();
+        if focused != self.focused {
+            self.focused = focused;
+            if let Some(s) = &self.speaker {
+                s.set_volume(self.gain());
+            }
+            log!("FOCUS gt={now} focused={focused}");
+        }
+        let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal));
+        if seen != self.car_seen {
+            self.car_seen = seen;
+            log!("CAR gt={now} car={:?} ptr={:X?}", seen, player.vehicle.as_ref().map(|v| v.ptr));
+        }
+        if self.speaker.is_some() && !self.installed.is_empty() {
+            gps::mute(img);
+        }
+
+        let pos = player.vehicle.as_ref().map_or(player.pos, |v| v.pos);
+        let car = player.vehicle.as_ref().map(|v| Car { guid: v.guid, personal: v.personal.unwrap_or(false) });
+        let (heading_deg, speed) = match &player.vehicle {
+            Some(v) => (world::heading_deg(v.axes[1]), self.motion.speed(now, pos)),
+            None => {
+                self.motion = Motion::default();
+                (0.0, 0.0)
+            }
+        };
+
+        let mut slots: Vec<Slot> = (0..SLOT_COUNT).map(|i| gps::read_slot(img, i).unwrap_or_default()).collect();
+        for (i, s) in slots.iter_mut().enumerate() {
+            let reversed = s.orient();
+            let changed = self.roads[i].update(img, &s.nodes, now);
+            if self.trace {
+                let line = route_line(i, s, &self.roads[i].roads, reversed);
+                if changed || line != self.logged[i] {
+                    log!("{line}");
+                    self.logged[i] = line;
+                }
+            }
+        }
+        let picked = gps::pick_slot(&slots);
+        let route = gps::route_state(picked.map(|i| &slots[i]), picked.map_or(&[], |i| &self.roads[i].roads), pos);
+        let frame = Frame {
+            time_ms: now,
+            car,
+            pos,
+            heading_deg,
+            speed,
+            route,
+            foggy: world::weather(img).is_some_and(|w| w.foggy()),
+            highway: false,
+            key: focused && key_down(self.settings.switch_key),
+        };
+        if self.trace {
+            log!("{}", frame_line(&frame));
+        }
+
+        let (voices, installed, effects) = (&mut self.voices, &self.installed, &self.effects);
+        let mut load = |id: &str| -> Option<Phrasebook> {
+            if !voices.contains_key(id) {
+                let (_, name, path) = installed.iter().find(|(i, _, _)| i == id)?;
+                let started = Instant::now();
+                match Voice::load(path, id.to_owned(), name.clone()) {
+                    Ok(v) => {
+                        log!(
+                            "VOICE loaded {id} {:?}: {} phrases in {} ms",
+                            v.name,
+                            v.book.len(),
+                            started.elapsed().as_millis()
+                        );
+                        voices.insert(id.to_owned(), v);
+                    }
+                    Err(e) => {
+                        log!("VOICE {id} not loaded: {e}");
+                        return None;
+                    }
+                }
+            }
+            voices.get(id).map(|v| v.phrasebook(effects))
+        };
+        let out = self.brain.tick(&frame, &mut load);
+
+        if let Some(v) = &out.entered {
+            log!("VOICE gt={now} car={:08X} owned={} voice={}", v.car, v.owned, v.voice);
+        }
+        if let Some(v) = &out.switched {
+            log!("SWITCH gt={now} car={:08X} owned={} voice={}", v.car, v.owned, v.voice);
+            if let Some((preview, duration_ms)) = &out.preview {
+                self.play(&v.voice, preview);
+                log!("PREVIEW gt={now} voice={} dur={duration_ms}", v.voice);
+            }
+        }
+        for d in &out.dropped {
+            log!("DROP gt={now} {}", cue_text(d));
+        }
+        if let Some(say) = out.say {
+            let voice = self.brain.voice().unwrap_or_default().to_owned();
+            self.play(&voice, &say.utterance);
+            log!("CUE gt={now} {} spd={speed:.1} voice={voice}", cue_text(&say));
+        }
+    }
+}
