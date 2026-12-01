@@ -90,7 +90,8 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
 | :--- | :--- | :--- | :--- | :--- |
 | `GET_PLAYERS_LAST_VEHICLE` | `0x4A83E40` | `4696A1E656B0C1F5` (`+0x4C`) | 없음 → 차량 참조 16B | `[확인됨]` |
 | `SET_PED_INTO_VEHICLE` | `0x4BFA240` | `EE3A097B6582F6EB` (`+0x58`) | 0–1 보행자, 2–3 차량, 4 `i32` 좌석 (5) | 구조 `[확인됨]`, 즉시 이동 여부 `[추정]` |
-| `TASK_VEHICLE_DRIVE_TO_COORD` | `0x44C9870` | `C3101D11E6A5114E` (`+0x7C`) | 0–1 보행자, 2–3 차량, 4–5 목표 벡터, 6 `f32` 속도, 7 `i32` 주행 방식, 8 `f32` (9) | 구조 `[확인됨]`, 8번 뜻 `[추정]` |
+| `TASK_VEHICLE_DRIVE_TO_COORD` | `0x44C9120` | `9A6288581D5D55D0` (`+0x90`) | 0–1 보행자, 2–3 차량, 4–5 목표 벡터, 6 `f32` 속도, 7 `i32`, 8 읽지 않음, 9 `i32` 주행 방식, 10 `f32` 멈춤 거리, 11 `f32` (12) | 구조 `[확인됨]`, 10·11번 뜻 `[추정]` |
+| `TASK_VEHICLE_GOTO_NAVMESH` | `0x44C9870` | `C3101D11E6A5114E` (`+0x7C`) | 0–1 보행자, 2–3 차량, 4–5 목표 벡터, 6 `f32` 속도, 7 `i32` 주행 방식, 8 `f32` (9) | 구조 `[확인됨]`, 8번 뜻 `[추정]` |
 | `TASK_VEHICLE_DRIVE_WANDER` | `0x44C9430` | `62CC82FFB7FEBD6A` (`+0x69`) | 0–1 보행자, 2–3 차량, 4 `f32` 속도, 5 `i32` 주행 방식, 6 불 (7) | 구조 `[확인됨]` |
 
 가리는 근거:
@@ -102,7 +103,14 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
 
 **`SET_PED_INTO_VEHICLE`** (`0x2145EF0`): 좌석에 1을 더해 0 이 운전석이다(스크립트 값 -1). 스크립트 값 -2 는 `0x5305110`·`0x4DB6390` 으로 빈 좌석을 찾는다. 좌석 수(`0x4DB6280`)를 넘거나 자리가 차 있으면 아무것도 하지 않는다. 그다음 작업 풀에서 꺼낸 객체를 `0x19DB670(task, vehicle, seat, 0x2_0000_0010)`(vtable `0x666A670`)으로 만들고 `0x1A5F680` 으로 보행자에게 준다. 그래서 탑승은 다음 작업 처리 때 일어난다. 문으로 걸어가는지 바로 앉는지는 플래그 뜻을 몰라 실행으로 본다.
 
-**`TASK_VEHICLE_DRIVE_TO_COORD`** (`0x44D8FA0`, 원본 `disasm-0x44d8fa0-drive-to-coord.txt`):
+**어느 쪽이 도로를 따르나.** 이름은 openrage 의 것이다(`C3101D11E6A5114E` = `TASK_VEHICLE_GOTO_NAVMESH`, `9A6288581D5D55D0` = `TASK_VEHICLE_DRIVE_TO_COORD`). 우리 이미지에서 둘을 가르는 근거:
+
+- `9A62…` 핸들러 `0x44C9120` 은 슬롯 0–7, 9–11 을 읽어 `0x44DA7D0` → `0x44DA850` 으로 넘긴다(슬롯 8 은 읽지 않는다. GTA V 의 차량 모델 인자 자리). `0x44DA850` 은 목표 높이가 `[0x615E410]` 이하이면 땅 높이(`0xFDBA70`)로 바꾸고, 슬롯 7 이 2 이면 주행 방식에 `0x400` 을 더한다. 슬롯 11 이 음수이면 기본값 `[0x6159CE0]` 을 쓴다. 그다음 `0x1945420(vehicle, &params, style, …)` 이 주행 작업을 고른다.
+- `0x1945420` 은 차량 종류 바이트 `[vehicle+0xFA]`(0–11)로 점프 표 `0x676FE80` 을 탄다. 종류 0, 2, 3, 7, 8 은 `0x18546A0`(vtable `0x66BEB80`), 9–11 은 `0x12132C0`, 5–6 은 다른 갈래로 간다. GTA V 의 `GetGotoTaskForVehicle`(차 종류에 맞는 이동 작업, 승용차는 도로를 따름)와 같은 구조다. 원본 `disasm-0x1945420-goto-task-for-vehicle.txt`, `disasm-0x44da7d0-drive-to-coord-named.txt`.
+- `C310…` 의 `0x44D8FA0` 은 차량 종류와 관계없이 늘 `0x5749280`(vtable `0x66BF460`) 하나를 만든다. 두 작업 클래스는 같은 바닥 생성자 `0x1213170` 위의 다른 클래스다.
+- 따라서 도로 주행 시험은 `9A62…`(`task_vehicle_drive_to_coord`)를 쓴다 `[추정: 실제 경로는 실행으로 확인]`. `C310…` 은 `task_vehicle_goto_navmesh` 로 남긴다.
+
+**`TASK_VEHICLE_GOTO_NAVMESH`** (`0x44D8FA0`, 원본 `disasm-0x44d8fa0-drive-to-coord.txt`):
 
 - 스택에 주행 임무 인자(vtable `0x6714218`)를 만든다. 주행 방식 `+0x40` 의 기본값은 `0x104083` 이고, 인자가 그 값과 다르면 덮어쓴다.
 - 속도가 0 보다 크면 그 값을, 아니면 `[0x615A3D8]` 을 순항 속도 `+0xD4` 에 넣는다. 목표 벡터는 `0x52FE1A0` 이 `+0x110` 에 그대로 복사한다(월드 좌표 `[추정]`). 마지막 `f32` 는 `+0x5C` 로 간다(도착 반경 `[추정]`).
@@ -111,9 +119,39 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
 
 **`TASK_VEHICLE_DRIVE_WANDER`** (`0x1B7E0E0`): 같은 인자 구조를 만들되 속도는 `[0x615B98C]` 로 상한을 두고, 목표 없이 하위 인자(vtable `0x6714220`)에 임무 7 을 넣어 `0x1B7E470`, `0x1854320` 으로 작업을 만든다. 그 뒤는 `0x1854450`, `0x1B7E490` 로 같다.
 
-**못 찾은 것**: 모델 요청·적재 확인, 차량 생성, 수배 해제, 무적. 해시로 객체를 찾고 `[obj+0x344]` 종류 바이트를 보는 `0x4F61F30` 은 모델 정보 조회처럼 보이지만, 사실 해시로 찾는 스크립트 프로그램 표다. 이 함수를 부르는 `0x4F61F00` 은 현재 스크립트 스레드(`gs:[58h]`, `+0x1478`)의 프로그램 해시를 읽는다. 따라서 모델 쪽 근거가 아니다. 그때까지 시험은 `GET_PLAYERS_LAST_VEHICLE` 로 저장에 있는 차(플레이어가 마지막으로 탄 차)를 쓴다.
+모델 요청·적재 확인, 수배, 무적은 3.2장, 차량 생성은 3.3장에 있다. 해시로 객체를 찾고 `[obj+0x344]` 종류 바이트를 보는 `0x4F61F30` 은 모델 정보 조회가 아니라 해시로 찾는 스크립트 프로그램 표다(`0x4F61F00` 이 현재 스크립트 스레드 `gs:[58h]`, `+0x1478` 의 프로그램 해시를 읽는다).
 
-### 3.2 차량 생성은 비동기 요청이다 (`[추정]`, 미완)
+### 3.2 모델, 수배, 무적 (gta6master 단서, 우리 이미지에서 확인)
+
+출처: [oakboat/gta6master](https://github.com/oakboat/gta6master) (MIT) 의 `analysis/vehicle-spawn-scarlett.md`, `analysis/vehicle-model-catalog-scarlett.md`, `src/vehicle_spawn.cpp`. 그들이 분석한 Scarlett 1.0.2.1 이미지는 우리 `game_scarlett_master.exe` 와 바이트 단위로 같다(SHA-256 `E95020B2…8993`, 타임스탬프 `0x6AF783D4`). 아래 id 는 모두 우리 핸들러 표(`native-handlers`)에서 찾았고, 인자는 핸들러 코드에서 읽었다. `natives.rs` 의 `VehicleRequest` 배치와 생성 순서는 그들의 `vehicle_spawn.cpp` 를 옮긴 것이다. 그 부분의 고지: Copyright (c) 2026 gta6master contributors, MIT License(전문은 그 저장소의 `LICENSE`).
+
+| 이름 | RVA | id (`+오프셋`) | 인자 슬롯 | 근거 |
+| :--- | :--- | :--- | :--- | :--- |
+| `REQUEST_MODEL` | `0x4461060` | `9DB903CF05D701C5` (`+0x3C`) | 0 `u64` 모델 키 (1) | 슬롯 0 을 64비트로 읽어 `0x19477F0` 에 넘긴다. 슬롯은 하나다 `[확인됨]` |
+| `HAS_MODEL_LOADED` | `0x44695E0` | `622A2E49ED7C4747` (`+0x46`) | 0 `u64` → 불 | `0x1B95E00`: `0xBF810` 로 모델을 찾고 `0x4F16110` 으로 자원을 본다. 차량(종류 5)은 `+0x3C8` 의 딸린 모델도 본다 |
+| `IS_MODEL_VALID` | `0x445F9B0` | `F848F103C6D37271` (`+0x46`) | 0 `u64` → 불 | `0x166AE10`: `0xBF810`, 없으면 `0xE2A370` 에서 모델 id 를 찾는다 |
+| `IS_MODEL_A_VEHICLE` | `0x4460540` | `D21824F5CAB09D98` (`+0x46`) | 0 `u64` → 불 | `0x5E523C0`: `[info+0x99] & 7 == 5` |
+| `SET_MODEL_AS_NO_LONGER_NEEDED` | `0x4460770` | `D742B065B5269106` (`+0x3C`) | 0 `u64` | `0x4482280`: 현재 스크립트의 자원 종류 `0xF` 를 지운다 |
+| `SET_PLAYER_WANTED_LEVEL` | `0x3E91DB0` | `88C97E5E37D82C5F` (`+0x64`) | 0–1 보행자 참조, 2 `i32` 단계 (3) | 슬롯 0–1 을 보행자(`0x526E340`)로 풀어 `0x3E952C0(ped, level)`. 0 이면 해제 `[추정]` |
+| `SET_MAX_WANTED_LEVEL` | `0x3E90B70` | `11DC91E6D75B42D3` (`+0x3B`) | 0 `i32` | `0x3E960C0(level)` |
+| `SET_ENTITY_INVINCIBLE` | `0x3C14370` | `3BD903475A3C78C9` (`+0x4D`) | 0–1 엔티티 참조, 2 불 (3) | `0x3C26990(&ref, bool)` |
+
+**모델 키**: `0xBF810(key, &id, 0)` 은 `u64` 키로 해시 표 `[0x76D5CD0]`(버킷 `0x58` 바이트, `+0xC` 개수, `+0x10` 키 배열, `+0x20` id 배열)에서 22비트 모델 id 를 찾고 `0x4E929D0(id)` 로 모델 정보를 돌려준다. 모델 정보 `+0x60` 에 그 키가 있다(`0x1B95EA2`, `0x4482344` 이 그 자리를 다시 키로 쓴다). 키는 소문자 이름의 MurmurHash3 x64-128(seed 0) 하위 64비트다(gta6master). 우리 이미지의 해시 `0x4F66DE0` 에 MurmurHash3 x64 상수(`0x87C37B91114253D5`, `0x4CF5AD432745937F`, `0x52DCE729`, `0x38495AB5`)가 있다. `natives::model_key` 는 그들이 게임 키와 맞춘 값(`yosemite`, `swamp`, `digger`, `caracara4x4`)을 재현한다.
+
+### 3.3 차량 생성 경로 (`CreateVehicleRequest`, gta6master)
+
+`0x4ABE250(request*, callbacks*, i32* status)` → 요청 id(실패 `0xFFFFFFFF`). 호출자는 `0x29FBB30` 과 `0x44795E0`(핸들러 `0x4465AD0` 의 구현)이다. 원본 `disasm-0x4abe250-create-vehicle-request.txt`. 우리 이미지에서 확인한 것:
+
+- 상태: 입구에서 `*status = 0`. `0x4AB85F0` 실패면 1(대기열 준비 안 됨, `0x4ABE70E`), `0x4AB8720` 실패면 2(`0x4ABE716`), `0x4AB8800` 실패면 3(`0x4ABE71E`, 모델 키를 `0x4AB91F0` 으로 푼다), 제출(`0x7920B0`)이 -1 이면 4(`0x4ABE792`), 아니면 5(`0x4ABE6C5`). 5 는 받아들여졌다는 뜻이고, 차량은 3.4장의 작업이 나중에 만든다.
+- 요청에서 읽는 자리: `+0x20` 위치, `+0x39`, `+0x3A`, `+0x46`, `+0x48`, `+0x64` 개조 수, `+0x68` 개조 배열, `+0xA0` 회전, `+0xB0`, `+0xB4`, `+0xB8`. 그래서 요청은 `0xC0` 바이트, 16바이트 정렬이다. 나머지 칸의 뜻과 기본값(`+0x1C = -1`, `+0x3A`·`+0x45 = 1`, `+0x54 = 3.0`, `+0x60 = 9`, `+0xB4 = -1`)은 gta6master 의 것이다. 방향 `+0x30` 은 라디안이다(gta6master: `GET_ENTITY_HEADING` 구현 `0x2084FA0` 이 atan2 를 변환 없이 돌려준다).
+- 콜백 묶음은 `0x20` 바이트 셋이고, `+8` 함수가 있을 때만 설치된다(gta6master). 모두 0 으로 넘긴다.
+- 결과 찾기: 요청 id 로 차량을 받는 길은 없다. 제출 직전 차량 풀 `[0xABBE8C8]`(공장 `0xF3E640` 이 꺼내 쓰는 풀) 슬롯 상태를 저장하고, 뒤에 새로 잡힌 슬롯 중 모델 정보(`entity+0x20`)의 키(`+0x60`)가 같고 종류가 5 인 것을 찾는다. 풀 머리(`+0x8` 간격 `0x100`, `+0xC` 용량, `+0x28` 슬롯 배열, `+0x30` 마스크 `0x1FFFF`)는 gta6master 의 것이고, 다르면 생성을 멈춘다. 찾은 엔티티는 `0x2A6520(entity, &ref, 2)` 로 스크립트 참조로 바꾼다. 같은 순간 게임이 같은 모델 차를 또 만들면 둘 중 어느 것인지 모르므로 오류로 낸다.
+- `natives::spawn_vehicle(image, model, at, heading_rad, timeout)` 이 이 순서를 작업 여러 개로 나눠 실행한다: 모델 확인·요청 → 100 ms 마다 적재 확인 → 풀 저장과 요청 한 번(상태 1 이면 250 ms 뒤 다시) → 100 ms 마다 풀 확인. 모든 길에서 모델 요청을 푼다. 작업자 스레드만 막고 스크립트 스레드는 막지 않는다.
+- 핸들러가 아닌 함수 `0x4ABE250`, `0x2A6520` 은 첫 바이트(`41 56 56 57 53 48 81 EC 68 08 00 00`, `41 56 56 57 53 48 83 EC 38`)로 빌드를 확인한다.
+
+`_CREATE_VEHICLE_ASYNC`(`D726B338CE1546BF`), `_CREATE_VEHICLE_FROM_SETUP_ASYNC`(`E964952958DEF7B3`)는 openrage 의 이름이다. 둘은 스크립트 future 를 돌려주고, 그 future 로 차량을 받는 명령은 아직 모른다. 그래서 생성은 `0x4ABE250` 을 쓴다.
+
+### 3.4 차량 생성은 비동기 요청이다
 
 차량은 스크립트 명령 안에서 바로 만들어지지 않는다. 요청 대기열에 넣은 뒤 나중에 병렬 작업이 만든다.
 
@@ -125,7 +163,7 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
   - 구현 `0x4AB94C0` 은 구조체를 검사(`0x4AB96F0`)하고 요청을 채워(`0x4AB97E0`) `[0xA922F10]+0x60` 대기열에 넣는다(`0x1DFADA0`). 돌려주는 값은 `0x192D3C0` 이 만든 스크립트 자원 값이다(요청 핸들 `[추정]`).
   - 48바이트 구조체: `+0x0` `u32` 해시(`0x7957A0` 이 `[0xA4A03D0]` 표, 항목 `0x48` 바이트에서 찾음), `+0x10` 위치 벡터, `+0x20` `f32`(방향 `[추정]`), `+0x28`–`+0x2A` 불.
   - 같은 모양의 핸들러가 `0x4465AD0`(id `BAE974AEF471004C`, 구현 `0x44795E0`)에도 있다.
-- **남은 것**: 구조체 `+0x0` 해시가 모델 해시인지, 슬롯 6·7 의 뜻, 핸들로 완성된 차량 참조를 얻는 핸들러, 모델 요청·적재 확인 핸들러. 정적으로는 비동기 경로가 길어 확정하지 못했다. 실행 중 `0x4AB94C0` 의 인자와 `[0xA922F10]` 대기열을 관찰하면 정해진다.
+- **남은 것**: 구조체 `+0x0` 해시의 뜻, 슬롯 6·7 의 뜻, future 로 완성된 차량 참조를 얻는 핸들러. 생성 자체는 3.3장의 `0x4ABE250` 으로 하므로 시험에 필요하지 않다. 실행 중 `0x4AB94C0` 의 인자와 `[0xA922F10]` 대기열을 관찰하면 정해진다.
 
 ## 4. 게임 스레드에서 부르는 방식 (`natives.rs`)
 
@@ -153,18 +191,24 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
 
 - `lib.rs` 에 `mod natives;` 를 넣는다.
 - 시험 실행 경로에서 플레이어가 나타난 뒤 `natives::call_teleport_and_set_waypoint(&image, at, heading, waypoint, timeout)` 을 부르고, 결과와 `natives::HOOK_HITS` 를 로그에 남긴다. `at`, `heading`, `waypoint` 는 `PqpNavi.test.ini` 에서 읽는다. `Ok` 는 두 핸들러를 불렀다는 뜻일 뿐이다. 효과는 아래 3·4 로 따로 판정한다. `SET_WAYPOINT` 는 네트워크 세션이 없을 때만(`0x5542460`) 3장에서 추적한 길을 탄다. `heading` 은 뜻을 모르는 `f32` 칸에 들어간다.
-- 차량 생성 관찰(시험 실행 전용, 승인됨): 3.2장의 비동기 경로를 실행으로 정한다.
+- 차량 생성 관찰(시험 실행 전용, 승인됨): 3.4장의 비동기 경로를 실행으로 정한다.
   - 연결: `PqpNavi.test.ini` 에 `spawn_log=1` 같은 키를 두고, 시험 실행에서만 이미지를 찾은 직후 `natives::install_spawn_log(&image)` 를 부른다. 결과를 로그에 남기고, 그 뒤 몇 초마다 `natives::take_spawn_log()` 의 기록과 `natives::SPAWN_LOG_DROPPED` 를 로그에 쓴다. 기록은 `Debug` 형식 그대로 써도 된다.
   - 훅: 생성 요청을 만드는 `0x4AB94C0` 과 요청으로 차를 만드는 `0xF3DE40` 의 첫 15바이트를 `jmp qword [rip+0]; dq stub; nop` 로 바꾼다(`patch_code`). 각 stub 은 인자를 기록하고, 덮어쓴 15바이트를 그대로 실행한 뒤 원래 함수로 뛰는 트램펄린으로 원래 함수를 부르고, 결과를 기록한다. 두 자리 모두 RIP 상대 피연산자가 없는 온전한 명령으로 끝난다(`56 57 53 48 81 EC 20 09 00 00 48 8D 44 24 60`, `56 57 48 83 EC 38 48 89 CE 8B 89 30 06 00 00`). 바이트가 다르면 아무것도 쓰지 않는다.
   - `SpawnRequestCall`: 호출한 곳(`0x4A80238` 이면 핸들러 `0x4A801F0`), 48바이트 요청(해시 `+0x0`, 위치 `+0x10`, `f32` `+0x20`, 불 `+0x28`), 슬롯 6·7, 돌려준 값, 호출 뒤 관리자 `[0xA922F10]` 의 `+0x60..+0xB0`.
   - `SpawnBuildCall`: 요청 주소, 요청 `+0x630..+0x6A0`(모델 id `+0x630`, `+0x634`, `+0x638`, `+0x644`, 스크립트 참조 플래그 `+0x690`), 만들어진 차량 주소와 그 vtable RVA.
-  - 판정: 게임 스크립트가 차를 만들 때(도시를 돌아다니며 주차된 차·임무 차가 생길 때) 두 기록이 쌓이는지 본다. 같은 차의 요청 해시와 처리 쪽 모델 id 를 짝지으면 해시 → 모델 id 가 정해진다. vtable RVA 가 3.2장의 차량 vtable(`0x61F7650`, `0x6510AC0` …)이면 처리 쪽이 차량 생성임이 확인된다. 핸들 값으로 차량 참조를 얻는 핸들러는 그다음 정적으로 찾는다.
+  - 판정: 게임 스크립트가 차를 만들 때(도시를 돌아다니며 주차된 차·임무 차가 생길 때) 두 기록이 쌓이는지 본다. 같은 차의 요청 해시와 처리 쪽 모델 id 를 짝지으면 해시 → 모델 id 가 정해진다. vtable RVA 가 3.4장의 차량 vtable(`0x61F7650`, `0x6510AC0` …)이면 처리 쪽이 차량 생성임이 확인된다. 핸들 값으로 차량 참조를 얻는 핸들러는 그다음 정적으로 찾는다.
 - `tools/PqpNavi-test.bat` 실행의 `PqpNavi.log` 판정 기준:
   1. `install` 이 `Ok` 이다(빌드 일치).
   2. 시험 중 `HOOK_HITS` 가 0 보다 크다. 0 이면 훅 자리를 다른 자주 불리는 핸들러로 옮긴다.
   3. 호출 직후 `T pos` 가 `at` 근처(수 m)로 바뀐다.
   4. 몇 초 안에 `PROBE slot0` 이 `state != 0`, `dest` 가 `waypoint` 근처가 되고 `ROUTE slot=0` 이 나온다.
-- AI 주행 시험(한 작업 안에서, 순서대로): `ped = local_player_ped()`, `veh = players_last_vehicle()`(0 이면 실패로 기록), `set_ped_into_vehicle(ped, veh, SEAT_DRIVER)`, `set_waypoint(to)`. 탑승은 작업으로 일어나므로, 다음 작업에서 `PROBE vehicle` 이 차 안을 보인 뒤 `task_vehicle_drive_to_coord(ped, veh, to, 15.0, DEFAULT_DRIVING_STYLE, 10.0)` 을 부른다. 판정은 `T pos` 가 목표 쪽으로 움직이고 속력이 0 보다 큰 것이다. 움직이지 않으면 `task_vehicle_drive_wander(ped, veh, 15.0, DEFAULT_DRIVING_STYLE)` 로 주행 작업 경로 자체를 확인한다.
+- AI 주행 시험(한 작업 안에서, 순서대로): `ped = local_player_ped()`, `veh = players_last_vehicle()`(0 이면 실패로 기록), `set_ped_into_vehicle(ped, veh, SEAT_DRIVER)`, `set_waypoint(to)`. 탑승은 작업으로 일어나므로, 다음 작업에서 `PROBE vehicle` 이 차 안을 보인 뒤 `task_vehicle_drive_to_coord(ped, veh, to, 15.0, DEFAULT_DRIVING_STYLE, 10.0)` 을 부른다. 판정은 `T pos` 가 목표 쪽으로 움직이고 속력이 0 보다 큰 것이다. 움직이지 않으면 `task_vehicle_drive_wander(ped, veh, 15.0, DEFAULT_DRIVING_STYLE)` 로 주행 작업 경로 자체를 확인한다. `task_vehicle_drive_to_coord` 는 이제 도로를 따르는 `9A62…` 이고, 마지막 인자는 멈춤 거리로 넘어간다(3.1장). 길을 벗어나 곧장 가는 `C310…` 은 `task_vehicle_goto_navmesh` 다.
+- 차 생성 단계(시험 실행 전용, `course.rs` 는 gta6-connector 몫):
+  - `PqpNavi.test.ini` 에 `spawn=<모델 이름>` 같은 키를 두고, 시험 실행에서만 `natives::spawn_vehicle(&image, natives::model_key(name), at, heading_rad, timeout)` 을 작업자 스레드에서 부른다. 첫 작업(플레이어 참조) 뒤, 탑승 전에 둔다. `at` 은 플레이어 앞 수 m, 땅에서 1 m 위(gta6master 는 5–30 m 앞)로 한다. 방향은 라디안이다. `timeout` 은 20 s 면 충분하다(gta6master 의 상한).
+  - 돌려받은 참조를 `players_last_vehicle()` 대신 `set_ped_into_vehicle(ped, veh, SEAT_DRIVER)` 과 주행 작업에 쓴다. 오류 문자열은 그대로 로그에 남긴다(상태 1–4, 모델 없음, 풀 모양 다름, 같은 모델 새 차 둘 이상, 시간 초과).
+  - 시험 중 방해를 줄이려면 같은 작업에서 `set_max_wanted_level(0)`, `set_player_wanted_level(ped, 0)`, `set_entity_invincible(ped, true)` 를 부른다. 효과는 실행으로 확인한다.
+  - 판정: `spawn_vehicle` 이 `Ok` 이고, 다음 작업의 `PROBE vehicle` 이 그 차 안을 보인다.
+  - 모델 후보: 단위 시험에서 `natives::model_key` 가 gta6master 의 게임 키와 맞은 이름 `yosemite`, `caracara4x4`, `digger`(우리 이미지에 문자열 `yosemite`, `digger` 가 있다). 생성 결과는 아직 실행으로 보지 않았다.
 
 ### 5.1 연결(`course.rs`)과 첫 실행
 
