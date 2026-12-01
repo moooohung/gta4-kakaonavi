@@ -211,10 +211,21 @@ pub fn run(module: usize) {
     gps::unmute();
 }
 
+/// Whether the test pad must hold nothing in `phase`. A course (course.rs) owns the player from the moment its hook
+/// is installed, before the first pad phase, until it ends. Only the first screen's A presses go on meanwhile: the
+/// first screen has no player ped, the course waits for one, and the phase ends the tick the ped appears.
+fn pad_gated(phase: PadPhase, course_active: bool) -> bool {
+    course_active && !matches!(phase, PadPhase::FirstScreen { .. })
+}
+
 /// Moves the test pad on: A until the first screen gives way to the player ped (the first screen has none),
 /// then the Auto Drive takeover, or the probe moves, each logged with the player's position and heading row so
-/// they can be read against the clocks and the walk.
+/// they can be read against the clocks and the walk. While a course runs, the pad is let go and the phase waits.
 fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> PadPhase {
+    if pad_gated(phase, course::active()) {
+        testpad::set(None);
+        return phase;
+    }
     let player = world::player(img);
     let next = match phase {
         PadPhase::FirstScreen { probe_after_ms, autodrive } if player.is_some() => {
@@ -233,7 +244,6 @@ fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> Pa
                 (false, None) => PadPhase::Done,
             }
         }
-        PadPhase::AutoDrive if !course::pad_may_drive() => return phase,
         PadPhase::AutoDrive => {
             let seen = player.as_ref().map(|p| Seen {
                 in_car: p.vehicle.is_some(),
@@ -507,6 +517,18 @@ impl Navi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn while_a_course_runs_no_pad_phase_after_the_first_screen_may_press() {
+        let after_first_screen =
+            [PadPhase::WaitProbe { start_at: 0 }, PadPhase::Probe { start_at: 0 }, PadPhase::AutoDrive, PadPhase::Done];
+        let first_screen = PadPhase::FirstScreen { probe_after_ms: Some(1), autodrive: true };
+        for phase in after_first_screen {
+            assert!(pad_gated(phase, true), "a course is running but the pad may press");
+            assert!(!pad_gated(phase, false), "no course, yet the pad is held off");
+        }
+        assert!(!pad_gated(first_screen, true), "the first screen could never be passed with a course set");
+    }
 
     #[test]
     fn only_the_game_the_runner_started_is_a_test_run() {

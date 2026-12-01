@@ -58,6 +58,19 @@ pub fn last_vehicle(img: &Image, guid: u32) -> Option<Vehicle> {
     vehicle(img, ptr)
 }
 
+/// The handle of whoever sits in the car's driver seat, `SEAT_EMPTY` when no one does.
+pub fn driver_handle(img: &Image, car_guid: u32) -> Option<u32> {
+    let kind = ((car_guid >> veh::GUID_TYPE_SHIFT) & veh::GUID_TYPE_BITS) as usize;
+    let table = img.at(veh::COMPONENT_TYPES + kind * veh::COMPONENT_TYPE_SIZE);
+    let slots = mem::read::<u32>(table + veh::TYPE_SLOTS).filter(|&s| s != 0)?;
+    let slot = mem::read::<u8>(table + veh::TYPE_SEAT_SLOT).filter(|&s| s != 0xFF)? as u32;
+    let at = (car_guid & ped::GUID_INDEX_MASK).wrapping_mul(slots).wrapping_add(slot);
+    let index = mem::read::<u16>(mem::ptr(table + veh::TYPE_INDICES)? + at as usize * 2).filter(|&i| i != 0xFFFF)?;
+    let pool = mem::ptr(table + veh::TYPE_POOLS)? + slot as usize * 0x10;
+    let seats = mem::ptr(pool)? + index as usize * mem::read::<usize>(pool + 8)?;
+    mem::read::<u32>(seats + veh::SEAT_HANDLES)
+}
+
 pub fn entity_flags(img: &Image, guid: u32) -> Option<u8> {
     let index = guid & ped::GUID_INDEX_MASK;
     if index == ped::GUID_INDEX_MASK {
