@@ -84,8 +84,15 @@ struct PadCaps {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn XInputGetState(user: u32, state: *mut c_void) -> u32 {
     let rc = call_system!("XInputGetState\0", (user: u32, state: *mut c_void));
-    let Some((pad, packet)) = testpad::read(user) else { return rc };
     let state = state.cast::<PadState>();
+    let real_used = rc == ERROR_SUCCESS && {
+        let s = unsafe { &*state };
+        testpad::touched(s.buttons, s.triggers, [s.lx, s.ly], s.right)
+    };
+    if real_used {
+        testpad::real_pad_used();
+    }
+    let Some((pad, packet)) = testpad::read(user).filter(|_| !real_used) else { return rc };
     if rc != ERROR_SUCCESS {
         unsafe { state.write(PadState::default()) };
     }
