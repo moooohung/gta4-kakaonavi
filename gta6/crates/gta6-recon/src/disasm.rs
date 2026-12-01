@@ -4,7 +4,6 @@ use std::io::Read;
 use std::path::Path;
 
 pub struct PeImage {
-    #[expect(dead_code)]
     pub image_base: u64,
     pub bytes: Vec<u8>,
     pub sections: Vec<Section>,
@@ -196,6 +195,282 @@ impl PeImage {
             }
         }
         let mut out: Vec<_> = hits.into_iter().map(|(t, (n, first))| (t, n, first)).collect();
+        out.sort_by_key(|&(_, n, _)| std::cmp::Reverse(n));
+        out
+    }
+
+    /// RVAs in the non-code sections holding the absolute address of `rva` (image base + rva), as a vtable or a
+    /// function-pointer table would.
+    pub fn data_pointers_to(&self, rva: u64) -> Vec<u64> {
+        let want = (self.image_base + rva).to_le_bytes();
+        let mut out = Vec::new();
+        for s in self.sections.iter().filter(|s| matches!(s.name.as_str(), ".rdata" | ".data")) {
+            let data = &self.bytes[s.raw as usize..(s.raw + s.rsize) as usize];
+            for (i, c) in data.as_chunks::<8>().0.iter().enumerate() {
+                if *c == want {
+                    out.push(s.va as u64 + i as u64 * 8);
+                }
+            }
+        }
+        out
+    }
+
+    /// How the handler at `begin` reads its argument slots: for each 8-byte slot it touches (`[args + 8*i]`, args
+    /// being `[ctx]`, ctx the incoming `rcx`), a letter per access: `f` float load, `v` vector load, `p` the slot
+    /// used as a pointer (loaded then dereferenced), `i` integer load; then `r` if it writes through the return
+    /// pointer `[ctx+8]`. Linear and branch-blind: a register stays tracked until it is overwritten.
+    pub fn handler_signature(&self, begin: u64) -> String {
+        use iced_x86::{Mnemonic, OpKind, Register};
+        let Some((b, e)) = self.function_of(begin) else { return String::new() };
+        let Some(off) = self.rva_to_off(b) else { return String::new() };
+        let code = &self.bytes[off..off + (e - b) as usize];
+        let mut ctx: Vec<Register> = vec![Register::RCX];
+        let mut args: Vec<Register> = Vec::new();
+        let mut ret_ptr: Vec<Register> = Vec::new();
+        let mut slot_reg: Vec<(Register, u64)> = Vec::new();
+        let mut slots: std::collections::BTreeMap<u64, String> = Default::default();
+        let mut writes_ret = false;
+        for ins in Decoder::with_ip(64, code, b, DecoderOptions::NONE) {
+            let base = ins.memory_base();
+            let disp = ins.memory_displacement64();
+            let has_mem = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory);
+            if has_mem && args.contains(&base) && disp % 8 == 0 && disp < 0x200 {
+                let kind = match ins.mnemonic() {
+                    Mnemonic::Vmovss
+                    | Mnemonic::Movss
+                    | Mnemonic::Vcvtss2sd
+                    | Mnemonic::Vmulss
+                    | Mnemonic::Vaddss
+                    | Mnemonic::Vsubss
+                    | Mnemonic::Vcomiss
+                    | Mnemonic::Vucomiss => 'f',
+                    Mnemonic::Vmovups
+                    | Mnemonic::Vmovaps
+                    | Mnemonic::Vmovsd
+                    | Mnemonic::Vinsertps
+                    | Mnemonic::Vmovq
+                    | Mnemonic::Vbroadcastss => 'v',
+                    _ => 'i',
+                };
+                slots.entry(disp / 8).or_default().push(kind);
+                if kind == 'i' && ins.op0_kind() == OpKind::Register && ins.op0_register().size() == 8 {
+                    slot_reg.push((ins.op0_register(), disp / 8));
+                }
+            } else if has_mem && let Some(&(_, s)) = slot_reg.iter().find(|(r, _)| *r == base) {
+                let e = slots.entry(s).or_default();
+                if !e.ends_with('p') {
+                    e.push('p');
+                }
+            }
+            if has_mem && ret_ptr.contains(&base) && ins.op0_kind() == OpKind::Memory {
+                writes_ret = true;
+            }
+            if ins.op_count() >= 1 && ins.op0_kind() == OpKind::Register {
+                let dst = ins.op0_register().full_register();
+                let src_reg = (ins.op_count() > 1 && ins.op1_kind() == OpKind::Register)
+                    .then(|| ins.op1_register().full_register());
+                let mem_src = ins.op_count() > 1 && ins.op1_kind() == OpKind::Memory;
+                let is_mov = ins.mnemonic() == Mnemonic::Mov;
+                let from_ctx_mem = is_mov && mem_src && ctx.contains(&base);
+                for set in [&mut ctx, &mut args, &mut ret_ptr] {
+                    set.retain(|r| *r != dst);
+                }
+                slot_reg.retain(|(r, _)| *r != dst);
+                if is_mov && let Some(s) = src_reg {
+                    if ctx.contains(&s) {
+                        ctx.push(dst);
+                    }
+                    if args.contains(&s) {
+                        args.push(dst);
+                    }
+                }
+                if from_ctx_mem && disp == 0 {
+                    args.push(dst);
+                }
+                if from_ctx_mem && disp == 8 {
+                    ret_ptr.push(dst);
+                }
+            }
+            if ins.is_call_near() || ins.is_call_far_indirect() || ins.is_call_near_indirect() {
+                for set in [&mut ctx, &mut args, &mut ret_ptr] {
+                    set.retain(|r| {
+                        matches!(
+                            r,
+                            Register::RBX
+                                | Register::RSI
+                                | Register::RDI
+                                | Register::RBP
+                                | Register::R12
+                                | Register::R13
+                                | Register::R14
+                                | Register::R15
+                        )
+                    });
+                }
+                slot_reg.retain(|(r, _)| {
+                    matches!(
+                        r,
+                        Register::RBX
+                            | Register::RSI
+                            | Register::RDI
+                            | Register::RBP
+                            | Register::R12
+                            | Register::R13
+                            | Register::R14
+                            | Register::R15
+                    )
+                });
+            }
+        }
+        let mut s: Vec<String> = slots.iter().map(|(i, k)| format!("{i}{k}")).collect();
+        if writes_ret {
+            s.push("r".into());
+        }
+        s.join(" ")
+    }
+
+    /// Direct call and tail-jump targets of the `.pdata` function starting at `begin`, and the RIP-relative
+    /// addresses it reads or writes (callers that walk the result skip those that are not functions).
+    pub fn callees(&self, begin: u64) -> Vec<u64> {
+        let Some((b, e)) = self.function_of(begin) else { return Vec::new() };
+        let Some(off) = self.rva_to_off(b) else { return Vec::new() };
+        let code = &self.bytes[off..off + (e - b) as usize];
+        let mut out: Vec<u64> = Decoder::with_ip(64, code, b, DecoderOptions::NONE)
+            .into_iter()
+            .filter_map(|i| {
+                if i.is_call_near() || (i.is_jmp_near() && !(b..e).contains(&i.near_branch_target())) {
+                    Some(i.near_branch_target())
+                } else if i.is_ip_rel_memory_operand() {
+                    Some(i.ip_rel_memory_address())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Script command handlers: every function that references `lock_rva` (the script command lock) and stores a
+    /// 64-bit immediate through `[ctx.args]` when called with a negative argument count. Per handler: its RVA,
+    /// that immediate, and the near calls it makes.
+    pub fn native_handlers(&self, lock_rva: u64) -> Vec<(u64, Option<u64>, Vec<u64>)> {
+        use iced_x86::{Mnemonic, OpKind};
+        let mut starts: Vec<(u64, u64)> = Vec::new();
+        for line in self.find_refs(lock_rva, lock_rva + 1) {
+            let ip = u64::from_str_radix(&line[..8], 16).unwrap();
+            if let Some(f) = self.function_of(ip)
+                && starts.last() != Some(&f)
+            {
+                starts.push(f);
+            }
+        }
+        starts.dedup();
+        let mut out = Vec::new();
+        for (b, e) in starts {
+            let Some(off) = self.rva_to_off(b) else { continue };
+            let code = &self.bytes[off..off + (e - b) as usize];
+            let instrs: Vec<_> = Decoder::with_ip(64, code, b, DecoderOptions::NONE).into_iter().collect();
+            let mut id = None;
+            let mut calls = Vec::new();
+            for (i, ins) in instrs.iter().enumerate() {
+                if ins.is_call_near() {
+                    calls.push(ins.near_branch_target());
+                }
+                if ins.mnemonic() == Mnemonic::Mov
+                    && ins.op1_kind() == OpKind::Immediate64
+                    && let Some(next) = instrs.get(i + 1)
+                    && next.mnemonic() == Mnemonic::Mov
+                    && next.op0_kind() == OpKind::Memory
+                    && next.memory_displacement64() == 0
+                    && next.op1_register() == ins.op0_register()
+                {
+                    id = Some(ins.immediate64());
+                }
+            }
+            out.push((b, id, calls));
+        }
+        out
+    }
+
+    /// The `.pdata` function (begin, end) holding `rva`, chained unwind entries followed back to the primary one.
+    pub fn function_of(&self, rva: u64) -> Option<(u64, u64)> {
+        let pdata = self.sections.iter().find(|s| s.name == ".pdata")?;
+        let rows = &self.bytes[pdata.raw as usize..(pdata.raw + pdata.rsize.min(pdata.vsize)) as usize];
+        let entries: Vec<[u32; 3]> = rows
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|c| {
+                let u = |i: usize| u32::from_le_bytes(c[i..i + 4].try_into().unwrap());
+                [u(0), u(4), u(8)]
+            })
+            .take_while(|e| e[0] != 0)
+            .collect();
+        let i = entries.partition_point(|e| e[0] as u64 <= rva).checked_sub(1)?;
+        let [mut begin, end, mut unwind] = entries[i];
+        if rva >= end as u64 {
+            return None;
+        }
+        while let Some(off) = self.rva_to_off(unwind as u64 & !3) {
+            let flags = self.bytes[off] >> 3;
+            if flags & 4 == 0 {
+                break;
+            }
+            let codes = self.bytes[off + 2] as usize;
+            let chain = off + 4 + ((codes + 1) & !1) * 2;
+            begin = u32::from_le_bytes(self.bytes[chain..chain + 4].try_into().unwrap());
+            unwind = u32::from_le_bytes(self.bytes[chain + 8..chain + 12].try_into().unwrap());
+        }
+        Some((begin as u64, end as u64))
+    }
+
+    /// Indirect `jmp reg` switches: the `cmp reg, N` bound checked in the eight instructions before, and the jump
+    /// table (the `[base+idx*4+disp]` displacement or the RIP-relative `lea` before the dispatch, else 0). Sorted
+    /// by case count.
+    pub fn switches(&self) -> Vec<(u64, u64, u64)> {
+        use iced_x86::{Mnemonic, OpKind};
+        let text = &self.sections[0];
+        let code = &self.bytes[text.raw as usize..(text.raw + text.rsize) as usize];
+        let decoder = Decoder::with_ip(64, code, text.va as u64, DecoderOptions::NONE);
+        let mut window: std::collections::VecDeque<iced_x86::Instruction> = Default::default();
+        let mut out = Vec::new();
+        for instr in decoder {
+            if instr.mnemonic() == Mnemonic::Jmp && instr.op0_kind() == OpKind::Register {
+                let mut bound = None;
+                let mut table = 0;
+                for w in &window {
+                    if w.mnemonic() == Mnemonic::Cmp
+                        && matches!(
+                            w.op1_kind(),
+                            OpKind::Immediate32
+                                | OpKind::Immediate8to32
+                                | OpKind::Immediate8to64
+                                | OpKind::Immediate32to64
+                        )
+                    {
+                        bound = Some(w.immediate(1));
+                    }
+                    if w.memory_index_scale() == 4
+                        && w.memory_displacement64() > 0x1000
+                        && !w.is_ip_rel_memory_operand()
+                    {
+                        table = w.memory_displacement64();
+                    }
+                    if w.mnemonic() == Mnemonic::Lea && w.is_ip_rel_memory_operand() {
+                        table = w.ip_rel_memory_address();
+                    }
+                }
+                if let Some(b) = bound {
+                    out.push((instr.ip(), b + 1, table));
+                }
+            }
+            window.push_back(instr);
+            if window.len() > 8 {
+                window.pop_front();
+            }
+        }
         out.sort_by_key(|&(_, n, _)| std::cmp::Reverse(n));
         out
     }
