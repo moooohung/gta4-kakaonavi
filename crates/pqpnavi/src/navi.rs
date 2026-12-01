@@ -6,7 +6,9 @@ use crate::natives as n;
 use crate::world::{self, Roads};
 use crate::{gps, text};
 use pqpnavi_core::cars::Cars;
-use pqpnavi_core::guide::{Crossing, Guide, Landmark, Phrasebook, Route, RouteState, Say, Snapshot, V3, is_highway};
+use pqpnavi_core::guide::{
+    Crossing, Guide, Junctions, Landmark, Phrasebook, Route, RouteState, Say, Snapshot, V3, is_highway,
+};
 use pqpnavi_core::log;
 use pqpnavi_core::settings::Settings;
 use pqpnavi_core::voice::{self, Effects, Speaker, Voice};
@@ -151,7 +153,7 @@ pub struct Navi {
     guide: Guide,
     key_was_down: bool,
     route: RouteRoads,
-    route_sig: [u64; 2],
+    route_log: RouteLog,
     last_prune: u32,
     /// Logs every route slot change, for checking test runs against the route.
     pub trace: bool,
@@ -196,9 +198,9 @@ fn cue_text(s: &Say) -> String {
 
 /// The ROUTE line's `jn` field: for each junction group whose roads are known, its first point index, then the
 /// directions of the approach, the selected road and the other roads, as `first:ax,ay>sx,sy|x,y,x,y` joined by
-/// `;` (`replay::parse_slot` reads it back).
+/// `;` (`replay::parse_slot` reads it back). Each number is written in full, so a replay decides as the plugin did.
 fn junctions_field(route: &Route) -> String {
-    let xy = |d: [f32; 2]| format!("{:.3},{:.3}", d[0], d[1]);
+    let xy = |d: [f32; 2]| format!("{},{}", d[0], d[1]);
     let groups: Vec<String> = route
         .junctions
         .entries(route)
@@ -208,6 +210,68 @@ fn junctions_field(route: &Route) -> String {
         })
         .collect();
     groups.join(";")
+}
+
+/// What the ROUTE lines last told of each GPS slot: its points signature and its junction roads, which a later
+/// read of the network can fill in for the same points.
+#[derive(Default)]
+struct RouteLog([(u64, Junctions); 2]);
+
+impl RouteLog {
+    /// The ROUTE lines of the slots whose points or junction roads changed since their last line; the ready slot
+    /// `picked` gets the road data `roads` along it.
+    fn lines(&mut self, slots: &[Slot], picked: Option<usize>, roads: &SlotRoads) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, s) in slots.iter().enumerate() {
+            let ready = picked == Some(i) && s.state == 3;
+            let told = (points_sig(s), if ready { roads.junctions.clone() } else { Junctions::default() });
+            if told == self.0[i] {
+                continue;
+            }
+            self.0[i] = told;
+            let pts: Vec<String> = s.points.iter().map(|p| format!("{:.1},{:.1},{:.1}", p[0], p[1], p[2])).collect();
+            let flags: Vec<String> = s.flags.iter().map(|f| format!("{f:02X}")).collect();
+            let mut extra = String::new();
+            if ready {
+                let r = roads;
+                let nf: Vec<String> =
+                    r.node_flags.iter().map(|f| f.iter().map(|b| format!("{b:02X}")).collect()).collect();
+                let cross: Vec<String> =
+                    r.crossings.iter().map(|c| format!("{}:{:.3}:{:.2}", c.seg, c.t, c.z)).collect();
+                let ln: Vec<String> = r.links.iter().map(|l| format!("{l:02X}")).collect();
+                let landmarks = |ls: &[Landmark]| {
+                    let l: Vec<String> =
+                        ls.iter().map(|l| format!("{}:{:.3},{:.3},{:.3}", l.seg, l.at[0], l.at[1], l.at[2])).collect();
+                    l.join(";")
+                };
+                let jn = match route_state(Some(s), r) {
+                    RouteState::Ready(route) => junctions_field(&route),
+                    _ => String::new(),
+                };
+                extra = format!(
+                    " nf=[{}] cross=[{}] ln=[{}] sig=[{}] toll=[{}] jn=[{jn}] st=[{}]",
+                    nf.join(" "),
+                    cross.join(";"),
+                    ln.join(" "),
+                    landmarks(&r.signals),
+                    landmarks(&r.tolls),
+                    r.streets.join(";")
+                );
+            }
+            out.push(format!(
+                "ROUTE slot={i} state={} n={} dest={:.1},{:.1},{:.1} off={:.1} pts=[{}] flags=[{}]{extra}",
+                s.state,
+                s.points.len(),
+                s.dest[0],
+                s.dest[1],
+                s.dest[2],
+                s.off_route,
+                pts.join(";"),
+                flags.join(" ")
+            ));
+        }
+        out
+    }
 }
 
 fn points_sig(s: &Slot) -> u64 {
@@ -244,7 +308,7 @@ impl Navi {
             speaker,
             key_was_down: false,
             route: RouteRoads::default(),
-            route_sig: [0; 2],
+            route_log: RouteLog::default(),
             last_prune: 0,
             trace: false,
             car_seen: None,
@@ -361,52 +425,8 @@ impl Navi {
     }
 
     fn log_routes(&mut self, slots: &[Slot], picked: Option<usize>) {
-        for (i, s) in slots.iter().enumerate() {
-            let sig = points_sig(s);
-            if sig == self.route_sig[i] {
-                continue;
-            }
-            self.route_sig[i] = sig;
-            let pts: Vec<String> = s.points.iter().map(|p| format!("{:.1},{:.1},{:.1}", p[0], p[1], p[2])).collect();
-            let flags: Vec<String> = s.flags.iter().map(|f| format!("{f:02X}")).collect();
-            let mut extra = String::new();
-            if picked == Some(i) && s.state == 3 {
-                let r = &self.route.roads;
-                let nf: Vec<String> =
-                    r.node_flags.iter().map(|f| f.iter().map(|b| format!("{b:02X}")).collect()).collect();
-                let cross: Vec<String> =
-                    r.crossings.iter().map(|c| format!("{}:{:.3}:{:.2}", c.seg, c.t, c.z)).collect();
-                let ln: Vec<String> = r.links.iter().map(|l| format!("{l:02X}")).collect();
-                let landmarks = |ls: &[Landmark]| {
-                    let l: Vec<String> =
-                        ls.iter().map(|l| format!("{}:{:.3},{:.3},{:.3}", l.seg, l.at[0], l.at[1], l.at[2])).collect();
-                    l.join(";")
-                };
-                let jn = match route_state(Some(s), r) {
-                    RouteState::Ready(route) => junctions_field(&route),
-                    _ => String::new(),
-                };
-                extra = format!(
-                    " nf=[{}] cross=[{}] ln=[{}] sig=[{}] toll=[{}] jn=[{jn}] st=[{}]",
-                    nf.join(" "),
-                    cross.join(";"),
-                    ln.join(" "),
-                    landmarks(&r.signals),
-                    landmarks(&r.tolls),
-                    r.streets.join(";")
-                );
-            }
-            log!(
-                "ROUTE slot={i} state={} n={} dest={:.1},{:.1},{:.1} off={:.1} pts=[{}] flags=[{}]{extra}",
-                s.state,
-                s.points.len(),
-                s.dest[0],
-                s.dest[1],
-                s.dest[2],
-                s.off_route,
-                pts.join(";"),
-                flags.join(" ")
-            );
+        for line in self.route_log.lines(slots, picked, &self.route.roads) {
+            log!("{line}");
         }
     }
 
@@ -518,7 +538,7 @@ mod tests {
     use super::*;
     use crate::world::network;
     use navpack::Event;
-    use pqpnavi_core::guide::maneuvers;
+    use pqpnavi_core::guide::{JunctionGeometry, maneuvers};
 
     const POINTS: [V3; 3] = [[0.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 200.0, 0.0]];
 
@@ -623,14 +643,32 @@ mod tests {
     fn a_logged_route_replays_the_junction_roads_the_plugin_had() {
         let mut route = RouteRoads::default();
         route.update(&fork_slot(), 1, 1_000, || fork(true), &english());
-        let RouteState::Ready(live) = route_state(Some(&fork_slot()), &route.roads) else { panic!("no route") };
-        let line = format!(
-            "ROUTE slot=0 state=3 n=3 dest=0.0,0.0,0.0 off=0.0 pts=[0.0,0.0,0.0;0.0,100.0,0.0;8.7,149.2,0.0] \
-             flags=[02 03 02] jn=[{}]",
-            junctions_field(&live)
-        );
-        let (_, logged) = crate::replay::parse_slot(&line).unwrap();
+        let lines = RouteLog::default().lines(&[fork_slot()], Some(0), &route.roads);
+        let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
         assert_eq!(events(&logged.slot, &logged.roads), [Event::KeepLeft]);
-        assert_eq!(logged.roads.junctions.entries(&live).count(), 1);
+        assert_eq!(logged.roads.junctions, route.roads.junctions);
+    }
+
+    #[test]
+    fn junction_roads_replay_from_the_log_bit_for_bit() {
+        let mut roads = SlotRoads::default();
+        let RouteState::Ready(r) = route_state(Some(&fork_slot()), &roads) else { panic!("no route") };
+        let g = JunctionGeometry::new([0.0, 1.0], [0.1234567, 0.9876543], vec![[0.42261827, 0.90630776]]);
+        roads.junctions = Junctions::for_route(&r, vec![(1, g.unwrap())]).unwrap();
+        let lines = RouteLog::default().lines(&[fork_slot()], Some(0), &roads);
+        let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
+        assert_eq!(logged.roads.junctions, roads.junctions);
+    }
+
+    #[test]
+    fn a_route_is_logged_again_when_a_later_read_finds_its_junction_roads() {
+        let (mut route, mut log) = (RouteRoads::default(), RouteLog::default());
+        route.update(&fork_slot(), 1, 1_000, || fork(false), &english());
+        assert_eq!(log.lines(&[fork_slot()], Some(0), &route.roads).len(), 1);
+        assert_eq!(log.lines(&[fork_slot()], Some(0), &route.roads), Vec::<String>::new());
+        route.update(&fork_slot(), 1, 1_000 + ROADS_REFRESH_MS, || fork(true), &english());
+        let lines = log.lines(&[fork_slot()], Some(0), &route.roads);
+        let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
+        assert_eq!(events(&logged.slot, &logged.roads), [Event::KeepLeft]);
     }
 }
