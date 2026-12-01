@@ -781,7 +781,10 @@ pub fn maneuvers_for(route: &Route, says: impl Fn(&GivenFork) -> bool) -> Vec<Po
     for f in route.forks.iter().filter(|f| f.index < p.len() && says(f)) {
         out.retain(|m| !same_place(&groups, m.index, f.index));
         let turn = turn_at(route, f.index, DIRECTION_SPAN_M);
-        out.push(Point { detail: Detail::Fork(f.fork), ..at(f.index, f.structure.event(), turn, route.road(f.index).lanes) });
+        out.push(Point {
+            detail: Detail::Fork(f.fork),
+            ..at(f.index, f.structure.event(), turn, route.road(f.index).lanes)
+        });
     }
     out.sort_by_key(|m| m.index);
     out

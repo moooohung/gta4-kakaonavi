@@ -710,12 +710,7 @@ mod tests {
         let lanes = (0..=11).map(Detail::Lane);
         let forks = [Side::Left, Side::Right].into_iter().flat_map(|s| [Fork::Into(s), Fork::Beside(s)]);
         let fares = (1..=4).flat_map(|place| (1..=9).map(move |d| d * 10u32.pow(place))).chain([0, 2_500, 12_500]);
-        [Detail::None]
-            .into_iter()
-            .chain(lanes)
-            .chain(forks.map(Detail::Fork))
-            .chain(fares.map(Detail::Fare))
-            .collect()
+        [Detail::None].into_iter().chain(lanes).chain(forks.map(Detail::Fork)).chain(fares.map(Detail::Fare)).collect()
     }
 
     #[test]
@@ -727,7 +722,8 @@ mod tests {
                 .chain(phrase::DISTANCES.iter().map(|&(m, _)| When::Stage(m as f32)))
         };
         let details = details();
-        let cues = || Event::ALL.iter().flat_map(|&e| details.iter().flat_map(move |&d| whens().map(move |w| (e, w, d))));
+        let cues =
+            || Event::ALL.iter().flat_map(|&e| details.iter().flat_map(move |&d| whens().map(move |w| (e, w, d))));
         for (event, when, detail) in cues() {
             assert_eq!(
                 compose_with(event, when, detail, listed),
@@ -739,7 +735,8 @@ mod tests {
         let all = phrase::COMPOSED;
         for &id in all {
             let used = all.iter().flat_map(|&a| all.iter().map(move |&b| (a, b))).any(|(a, b)| {
-                cues().any(|(e, w, d)| compose_with(e, w, d, |x| x != a && x != b).is_some_and(|u| u.ids().contains(&id)))
+                cues()
+                    .any(|(e, w, d)| compose_with(e, w, d, |x| x != a && x != b).is_some_and(|u| u.ids().contains(&id)))
             });
             assert!(used, "phrase {id} is never composed");
         }

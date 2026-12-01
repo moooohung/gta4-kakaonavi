@@ -110,7 +110,8 @@ mod tests {
     fn crossings_of_two_tracks_come_in_order_along_the_road() {
         let track = |x| vec![[x, -10.0, 0.0], [x, 10.0, 0.0]];
         let rails = Rails::from_tracks(&[track(60.0), track(20.0)]);
-        let xs: Vec<f32> = rails.level_crossings([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]).iter().map(|p| p[0].round()).collect();
+        let xs: Vec<f32> =
+            rails.level_crossings([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]).iter().map(|p| p[0].round()).collect();
         assert_eq!(xs, [20.0, 60.0]);
     }
 }

@@ -539,7 +539,8 @@ impl Navi {
         };
         let weather = weather(n::current_weather());
         let highway = is_highway(&self.street);
-        let step = self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, weather, highway });
+        let step =
+            self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, weather, highway });
         for d in &step.dropped {
             log!("DROP gt={now} {}", cue_text(d));
         }

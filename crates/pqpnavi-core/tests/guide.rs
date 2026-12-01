@@ -6,8 +6,7 @@ use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
     CameraMode, Crossing, Fork, GivenFork, GivenLane, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions,
     Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, Structure, Toll, TurnKind,
-    V3, Weather, has_camera, highway_by_name, is_highway,
-    is_highway_with, maneuvers,
+    V3, Weather, has_camera, highway_by_name, is_highway, is_highway_with, maneuvers,
 };
 
 const STEP_M: f32 = 20.0;
@@ -890,7 +889,8 @@ fn a_toll_with_a_fare_the_voice_can_say_gets_it_at_the_booth() {
 #[test]
 fn a_rail_crossing_of_two_tracks_is_warned_once_with_its_distance() {
     let mut route = build(&[leg(0.0, 1_400.0)]);
-    route.rail_crossings = vec![Landmark { seg: 35, at: [0.0, 710.0, 0.0] }, Landmark { seg: 35, at: [0.0, 714.0, 0.0] }];
+    route.rail_crossings =
+        vec![Landmark { seg: 35, at: [0.0, 710.0, 0.0] }, Landmark { seg: 35, at: [0.0, 714.0, 0.0] }];
     let said = drive(&route, &book(&[]), CITY);
     assert_eq!(phrases(&said, Event::RailCrossing), [vec![102, phrase::RAIL_CROSSING]]);
     assert!(phrases(&drive(&route, &book(&[phrase::RAIL_CROSSING]), CITY), Event::RailCrossing).is_empty());
