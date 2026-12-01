@@ -51,6 +51,9 @@ const PATH_MAX_NODES: usize = 2_048;
 /// A road leaving a crossing is walked this far, or to the next node without two links, for its direction: the
 /// guide's span along the route.
 const BRANCH_M: f32 = 15.0;
+/// Junction nodes this close along the route's path are one crossing, as in the guide (logged GPS routes put a
+/// crossing's nodes 7 to 12 m apart).
+const CROSSING_M: f32 = 20.0;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -359,9 +362,9 @@ impl Roads {
     }
 
     /// The roads at the crossing of the route from point `first` to point `last`: the route's own nodes from one
-    /// to the other are the crossing, the route's links into and out of it are the approach and the selected
-    /// road, and every other link a car can drive out of it is another road. Roads that meet again within
-    /// `BRANCH_M` are one road.
+    /// to the other, with the junction nodes the GPS left out just before or after them, are the crossing, the
+    /// route's links into and out of it are the approach and the selected road, and every other link a car can
+    /// drive out of it is another road. Roads that meet again within `BRANCH_M` are one road.
     fn crossing(
         &self,
         route: &Route,
@@ -371,18 +374,28 @@ impl Roads {
     ) -> Result<Option<JunctionGeometry>, Unloaded> {
         let with_lanes = |seg: usize| paths[seg].filter(|p| p.iter().all(|l| l.0 & LANES_TOWARDS != 0));
         let (Some(into), Some(out)) = (with_lanes(first - 1), with_lanes(last)) else { return Ok(None) };
-        let mut inside = vec![key(route.points[first])];
+        if into.is_empty() || out.is_empty() {
+            return Ok(None);
+        }
+        // From the crossing's first route point back to the point before it, and from its last on to the next.
+        let back: Vec<PosKey> = [key(route.points[first])]
+            .into_iter()
+            .chain(into.iter().rev().skip(1).map(|l| key(l.1)))
+            .chain([key(route.points[first - 1])])
+            .collect();
+        let on: Vec<PosKey> = [key(route.points[last])].into_iter().chain(out.iter().map(|l| key(l.1))).collect();
+        let (before, after) = (self.omitted_junctions(&back)?, self.omitted_junctions(&on)?);
+        let mut inside: Vec<PosKey> = back[..=before].iter().rev().copied().collect();
         for seg in first..last {
             let Some(path) = with_lanes(seg) else { return Ok(None) };
             inside.extend(path.iter().map(|l| key(l.1)));
         }
-        let entry = into.len().checked_sub(2).map_or(key(route.points[first - 1]), |i| key(into[i].1));
-        let Some(&(_, exit)) = out.first() else { return Ok(None) };
+        inside.extend(&on[1..=after]);
         if inside.iter().any(|c| self.unknown.contains(c)) {
             return Err(Unloaded);
         }
-        let approach = self.walk(inside[0], entry)?;
-        let selected = self.walk(inside[inside.len() - 1], key(exit))?;
+        let approach = self.walk(inside[0], back[before + 1], false)?;
+        let selected = self.walk(inside[inside.len() - 1], on[after + 1], true)?;
         let mut taken: HashSet<PosKey> = inside.iter().copied().collect();
         taken.extend(approach.nodes.iter().chain(&selected.nodes));
         let mut others = Vec::new();
@@ -391,7 +404,7 @@ impl Roads {
                 if byte & LANES_TOWARDS == 0 || taken.contains(&n) {
                     continue;
                 }
-                let road = self.walk(c, n)?;
+                let road = self.walk(c, n, true)?;
                 if road.nodes.is_disjoint(&taken) {
                     taken.extend(&road.nodes);
                     others.push(road.dir);
@@ -401,8 +414,34 @@ impl Roads {
         Ok(JunctionGeometry::new([-approach.dir[0], -approach.dir[1]], selected.dir, others))
     }
 
-    /// The road that leaves node `from` by its link to `to`, walked through nodes with two links until `BRANCH_M`.
-    fn walk(&self, from: PosKey, to: PosKey) -> Result<Branch, Unloaded> {
+    /// How many nodes of `path` past its first, an end of a crossing's route points, are junction nodes of the
+    /// crossing the GPS left out, or lie before one: up to the last node with three links or more within
+    /// `CROSSING_M` along `path`. Its last node is the next route point, which is no part of the crossing.
+    fn omitted_junctions(&self, path: &[PosKey]) -> Result<usize, Unloaded> {
+        let (mut len, mut joined) = (0.0, 0);
+        for i in 1..path.len() - 1 {
+            len += plan_m(path[i - 1], path[i]);
+            if len > CROSSING_M {
+                break;
+            }
+            if self.unknown.contains(&path[i]) {
+                return Err(Unloaded);
+            }
+            if self.links.get(&path[i]).map_or(0, Vec::len) >= 3 {
+                joined = i;
+            }
+        }
+        Ok(joined)
+    }
+
+    /// Whether a car can drive the link from node `a` to node `b`.
+    fn drivable(&self, a: PosKey, b: PosKey) -> bool {
+        self.links.get(&a).is_some_and(|ls| ls.iter().any(|&(n, byte)| n == b && byte & LANES_TOWARDS != 0))
+    }
+
+    /// The road that leaves node `from` by its link to `to`, walked through nodes with two links until `BRANCH_M`
+    /// as long as a car can drive it: away from `from` when `outward`, else towards it (the road into a crossing).
+    fn walk(&self, from: PosKey, to: PosKey, outward: bool) -> Result<Branch, Unloaded> {
         let (mut prev, mut at) = (from, to);
         let mut len = plan_m(from, to);
         let mut nodes = HashSet::from([to]);
@@ -415,7 +454,8 @@ impl Roads {
                 break;
             }
             let Some(&(next, _)) = links.iter().find(|l| l.0 != prev) else { break };
-            if !nodes.insert(next) {
+            let drivable = if outward { self.drivable(at, next) } else { self.drivable(next, at) };
+            if !drivable || !nodes.insert(next) {
                 break;
             }
             len += plan_m(at, next);
@@ -631,6 +671,44 @@ mod tests {
         nodes[1].links.push(Link { to: (5, 0), data: [0, TWO_LANES, 0, 0] });
         let (route, retry) = observed(&nodes, &[0, 1, 2], &[1]);
         assert_eq!((route.junctions.get(0), retry), (None, true));
+    }
+
+    /// North through a GPS junction at 0,100 (node 1) to 0,200 (node 2), with a road west from the junction
+    /// (node 3), past a junction node the GPS left out at 0,`omitted_y` (node 4) where a road leaves 35 degrees
+    /// right (node 5).
+    fn omitted_junction(omitted_y: f32) -> Vec<Node> {
+        let (sin, cos) = 35f32.to_radians().sin_cos();
+        let points = [
+            [0.0, 0.0],
+            [0.0, 100.0],
+            [0.0, 200.0],
+            [-50.0, 100.0],
+            [0.0, omitted_y],
+            [20.0 * sin, omitted_y + 20.0 * cos],
+        ];
+        let route = if omitted_y < 100.0 { [(0, 4), (4, 1), (1, 2)] } else { [(0, 1), (1, 4), (4, 2)] };
+        let links: Vec<_> =
+            route.into_iter().chain([(1, 3), (4, 5)]).map(|(a, b)| (a, b, TWO_LANES, TWO_LANES)).collect();
+        network(&points, &links)
+    }
+
+    #[test]
+    fn a_junction_node_the_gps_left_out_of_a_crossing_adds_its_roads_to_it() {
+        for omitted_y in [90.0, 110.0] {
+            let (route, _) = observed(&omitted_junction(omitted_y), &[0, 1, 2], &[1]);
+            assert_eq!(events(&route), [Event::KeepLeft], "junction node left out at 0,{omitted_y}");
+        }
+    }
+
+    #[test]
+    fn a_road_out_of_a_crossing_is_walked_only_the_way_cars_drive_it() {
+        // A road leaves the junction at 0,100 40 degrees right; 5 m on, it meets a one-way road coming the other
+        // way, which bends it back to nearly north.
+        let points = [[0.0, 0.0], [0.0, 100.0], [0.0, 150.0], [3.214, 103.830], [3.214, 133.830]];
+        let links = [(0, 1, TWO_LANES, TWO_LANES), (1, 2, TWO_LANES, TWO_LANES), (1, 3, TWO_LANES, TWO_LANES)];
+        let nodes = network(&points, &[links[0], links[1], links[2], (3, 4, 0x08, 0x01)]);
+        let (route, _) = observed(&nodes, &[0, 1, 2], &[1]);
+        assert_eq!(events(&route), [Event::KeepLeft]);
     }
 
     #[test]

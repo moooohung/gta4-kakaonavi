@@ -605,7 +605,6 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
                 ));
                 continue;
             }
-            r.turns_checked += 1;
             r.lines.push(format!(
                 "    car turned {:+.0} at {:.1},{:.1}, {} ms after the cue",
                 p.turn_deg,
@@ -613,21 +612,30 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
                 node[1],
                 p.time_ms - s.time_ms
             ));
+            // None when the side the car took cannot be told.
             let ok = match (base(s.say.event), direction(s.say.event), recorded_roads(route, node)) {
-                (Event::UTurn, ..) => p.turn_deg.abs() >= UTURN_MATCH_DEG,
+                (Event::UTurn, ..) => Some(p.turn_deg.abs() >= UTURN_MATCH_DEG),
                 // The way the car turned, or the way it ended up facing after a loop ramp.
                 (Event::TurnLeft | Event::TurnRight, Some(sign), _) => {
-                    [p.turn_deg, wrap(p.turn_deg)].iter().any(|d| d * sign >= CLEAR_TURN_DEG)
+                    Some([p.turn_deg, wrap(p.turn_deg)].iter().any(|d| d * sign >= CLEAR_TURN_DEG))
                 }
                 // A keep or exit where the crossing's roads were logged: the car left it on the cued side of them.
-                (event, Some(sign), Some(roads)) => side_taken(roads, event, &p).is_none_or(|side| side == sign),
+                (event, Some(sign), Some(roads)) => side_taken(roads, event, &p).map(|side| side == sign),
                 (_, Some(sign), None) => {
-                    p.turn_deg.abs() < 15.0 || [p.turn_deg, wrap(p.turn_deg)].iter().any(|d| d * sign > 0.0)
+                    Some(p.turn_deg.abs() < 15.0 || [p.turn_deg, wrap(p.turn_deg)].iter().any(|d| d * sign > 0.0))
                 }
-                _ => true,
+                _ => Some(true),
             };
-            if !ok {
-                r.fail(format!("{}: car turned {:+.0}", fmt_say(s), p.turn_deg));
+            match ok {
+                Some(true) => r.turns_checked += 1,
+                Some(false) => {
+                    r.turns_checked += 1;
+                    r.fail(format!("{}: car turned {:+.0}", fmt_say(s), p.turn_deg));
+                }
+                None => {
+                    r.turns_skipped += 1;
+                    r.lines.push("    side unchecked: the logged roads give the car's way out no side".to_owned());
+                }
             }
             if s.say.at_m.is_none() && s.time_ms + s.say.duration_ms > p.time_ms + 500 {
                 r.fail(format!(
@@ -710,10 +718,16 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
 mod tests {
     use super::*;
 
-    /// A car driving straight north through a junction at 0,100 where, with `roads`, the log has a road leaving
-    /// 40 degrees right; the failures of `event` cued 50 m before it.
-    fn failures(roads: bool, event: Event) -> Vec<String> {
-        let jn = if roads { " jn=[1:0.000,1.000>0.000,1.000|0.643,0.766]" } else { "" };
+    /// A road leaving 40 degrees right of a car going north.
+    const FORK: &str = " jn=[1:0,1>0,1|0.643,0.766]";
+
+    fn failures(jn: &str, event: Event) -> Vec<String> {
+        report(jn, event).failures
+    }
+
+    /// The report on `event` cued 50 m before a junction at 0,100 that a car drives straight north through, with
+    /// the logged roads `jn` there.
+    fn report(jn: &str, event: Event) -> Report {
         let mut log = format!(
             "ROUTE slot=0 state=3 n=3 dest=0.0,300.0,0.0 off=0.0 pts=[0.0,0.0,0.0;0.0,100.0,0.0;0.0,300.0,0.0] \
              flags=[02 03 02]{jn}\n"
@@ -731,14 +745,21 @@ mod tests {
             utterance: Utterance::from_ids(&[]),
         };
         let voice = Phrasebook::new();
-        evaluate(&session, &|_| &voice, &[Said { time_ms: 5_000, run: 0, say }]).failures
+        evaluate(&session, &|_| &voice, &[Said { time_ms: 5_000, run: 0, say }])
     }
 
     #[test]
     fn a_keep_cue_is_checked_against_the_logged_roads_of_its_junction() {
-        assert_eq!(failures(true, Event::KeepLeft), Vec::<String>::new());
-        assert_eq!(failures(true, Event::KeepRight).len(), 1);
+        assert_eq!(failures(FORK, Event::KeepLeft), Vec::<String>::new());
+        assert_eq!(failures(FORK, Event::KeepRight).len(), 1);
         // Without logged roads, driving straight on fits a keep either way.
-        assert_eq!(failures(false, Event::KeepRight), Vec::<String>::new());
+        assert_eq!(failures("", Event::KeepRight), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_keep_cue_where_the_logged_roads_give_no_side_is_unchecked_not_passed() {
+        // Roads leave 40 degrees left and right, so the car went down the middle.
+        let r = report(" jn=[1:0,1>0,1|0.643,0.766,-0.643,0.766]", Event::KeepLeft);
+        assert_eq!((r.failures.len(), r.turns_checked, r.turns_skipped), (0, 0, 1));
     }
 }

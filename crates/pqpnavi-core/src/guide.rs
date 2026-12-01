@@ -150,14 +150,18 @@ pub struct Route {
     pub junctions: Junctions,
 }
 
-/// A plan-view direction of unit length.
+/// A plan-view direction, kept as given so a logged one replays bit for bit; finite with a length.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PlanDirection([f32; 2]);
 
 impl PlanDirection {
     fn new(v: [f32; 2]) -> Option<PlanDirection> {
-        let len = v[0].hypot(v[1]);
-        len.is_normal().then(|| PlanDirection([v[0] / len, v[1] / len]))
+        v[0].hypot(v[1]).is_normal().then_some(PlanDirection(v))
+    }
+
+    fn unit(self) -> [f32; 2] {
+        let len = self.0[0].hypot(self.0[1]);
+        [self.0[0] / len, self.0[1] / len]
     }
 }
 
@@ -194,7 +198,7 @@ impl JunctionGeometry {
 
     /// How far road `d` bends from the approach, positive left.
     fn bend(&self, d: PlanDirection) -> f32 {
-        turn_deg(self.approach.0, d.0)
+        turn_deg(self.approach.unit(), d.unit())
     }
 }
 
@@ -478,7 +482,7 @@ pub fn classify_junction(g: &JunctionGeometry) -> Option<Event> {
         .alternatives
         .iter()
         .filter(|&&a| g.bend(a).abs() < TURN_MIN_DEG)
-        .map(|a| turn_deg(g.selected.0, a.0))
+        .map(|a| turn_deg(g.selected.unit(), a.unit()))
         .filter(|side| side.abs() >= KEEP_MIN_DEG)
         .collect();
     match (sides.iter().any(|&s| s > 0.0), sides.iter().any(|&s| s < 0.0)) {
@@ -496,7 +500,7 @@ pub fn exit_event(g: &JunctionGeometry) -> Option<Event> {
         .iter()
         .filter(|&&a| g.bend(a).abs() < TURN_MIN_DEG)
         .min_by(|&&a, &&b| g.bend(a).abs().total_cmp(&g.bend(b).abs()))?;
-    Some(if turn_deg(continuing.0, g.selected.0) > 0.0 { Event::ExitLeft } else { Event::ExitRight })
+    Some(if turn_deg(continuing.unit(), g.selected.unit()) > 0.0 { Event::ExitLeft } else { Event::ExitRight })
 }
 
 pub fn cumulative(points: &[V3]) -> Vec<f32> {
