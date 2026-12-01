@@ -1,9 +1,0 @@
-[package]
-name = "pqpnavi-core"
-edition.workspace = true
-version.workspace = true
-license.workspace = true
-
-[dependencies]
-navpack = { path = "../navpack" }
-rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3"] }
