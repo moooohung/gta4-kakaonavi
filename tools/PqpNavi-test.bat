@@ -1,9 +1,11 @@
 @echo off
 setlocal EnableExtensions
-rem Runs GTA 6 (via victory.exe) once with PqpNavi's test settings and then puts the user's own files back,
-rem whichever way the game ends. If an earlier run never got to put them back, they go back before anything else.
+rem Runs GTA 6 once with PqpNavi's test settings and then puts the user's own files back, whichever way the game
+rem ends. The game starts the way Foxhound's README says (Foxhound.exe --play): the saved launcher.ini settings and
+rem the shader and pipeline caches built with them. If an earlier run never got to put the files back, they go back
+rem before anything else.
 rem   PqpNavi-test.bat           run with _pqpnavi-test\PqpNavi.test.ini (requires it unless dry-run)
-rem   PqpNavi-test.bat dry-run   bind title via victory.exe without --execute, then restore
+rem   PqpNavi-test.bat dry-run   back up, apply and restore the files without starting the game
 rem   PqpNavi-test.bat restore   only put back what an interrupted run left
 
 if defined PQPNAVI_GAME_DIR (
@@ -23,6 +25,10 @@ if not exist "%GAME_DIR%\victory.exe" (
     echo Missing "%GAME_DIR%\victory.exe".
     exit /b 1
 )
+if not exist "%GAME_DIR%\Foxhound.exe" (
+    echo Missing "%GAME_DIR%\Foxhound.exe".
+    exit /b 1
+)
 
 set "STATE=%GAME_DIR%\_pqpnavi-test"
 set "BACKUP=%STATE%\backup"
@@ -30,7 +36,7 @@ set "PENDING=%STATE%\pending"
 
 set "GAME_FILES=xinput1_4.dll winmm.dll PqpNavi6.dll PqpNavi.ini PqpNavi.test.ini PqpNavi.log"
 set "FOXHOUND_DIR=%LOCALAPPDATA%\foxhound"
-set "VICTORY_DIR=%LOCALAPPDATA%\victory"
+set "TITLE_DATA_DIR=%LOCALAPPDATA%\victory"
 
 rem One launcher at a time: the lock file stays open for writing while a run lasts, and no second launcher can
 rem open it. Child processes inherit the handle, so a launcher killed mid-run keeps the lock until exit.
@@ -82,7 +88,7 @@ for %%F in (%GAME_FILES%) do (
 
 call :backup_one "%FOXHOUND_DIR%\launcher.ini" "%BACKUP%\foxhound\launcher.ini" || goto backup_failed
 call :backup_one "%FOXHOUND_DIR%\controls.txt" "%BACKUP%\foxhound\controls.txt" || goto backup_failed
-call :backup_one "%VICTORY_DIR%\victory-settings.txt" "%BACKUP%\victory\victory-settings.txt" || goto backup_failed
+call :backup_one "%TITLE_DATA_DIR%\victory-settings.txt" "%BACKUP%\victory\victory-settings.txt" || goto backup_failed
 
 type nul > "%PENDING%" || goto backup_failed
 
@@ -94,69 +100,20 @@ for %%F in (xinput1_4.dll winmm.dll PqpNavi6.dll PqpNavi.ini PqpNavi.test.ini) d
 )
 if exist "%GAME_DIR%\PqpNavi.log" del "%GAME_DIR%\PqpNavi.log"
 
-rem Lightweight windowed launch environment matching the user's Foxhound configuration.
-set "VICTORY_DISPLAY=window"
-set "VICTORY_DLSS=1"
-set "VICTORY_DLSS_MODE=performance"
-set "VICTORY_FRAMEGEN=0"
-set "VICTORY_GAME_DIR=%GAME_DIR%"
-set "VICTORY_CONTROLS_FILE=%FOXHOUND_DIR%\controls.txt"
-set "VICTORY_MENU_FILE=%VICTORY_DIR%\victory-settings.txt"
-if exist "%GAME_DIR%\streamline-sdk-v2.14.16\bin\x64\sl.interposer.dll" (
-    set "VICTORY_STREAMLINE_DIR=%GAME_DIR%\streamline-sdk-v2.14.16\bin\x64"
-)
-set "VICTORY_AMBIENT=0.8"
-set "VICTORY_AMBIENT_AIR=1.5"
-set "VICTORY_CARD_BUFFERS_MIN_KB=64"
-set "VICTORY_CARD_REHASH_RUNS=1"
-set "VICTORY_CARD_STEPS=2"
-set "VICTORY_EARLY_DEPTH=1"
-set "VICTORY_HEAP_SYNC_AT_SUBMIT=1"
-set "VICTORY_HEAP_SYNC_FIRST=1"
-set "VICTORY_HELPER_PRIORITY=1"
-set "VICTORY_INDIRECT_BATCH=2"
-set "VICTORY_INDIRECT_WINDOW=1"
-set "VICTORY_JOIN_COPIES=1"
-set "VICTORY_JOIN_PARTS=8"
-set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
-set "VICTORY_LEVELS_ON_DEMAND=0"
-set "VICTORY_MAP_THREADS=1"
-set "VICTORY_PASSES_HOT=1"
-set "VICTORY_PIPELINE_BOOK=1"
-set "VICTORY_POOL_SMALL=0"
-set "VICTORY_PRELUDE_UPLOADS=1"
-set "VICTORY_QUEUE_HOST_TEXTURES=0"
-set "VICTORY_RELAY=2"
-set "VICTORY_RELAY_COPY=1"
-set "VICTORY_RIPE_BLOCKS=0"
-set "VICTORY_SHOW_AFTER=1"
-set "VICTORY_SHOW_NEW_LATER=1"
-set "VICTORY_SOFT_VIEWS=copies"
-set "VICTORY_SPANS_QUICK=1"
-set "VICTORY_SUBMIT_SPLIT=1"
-set "VICTORY_SYNC_FINE=1"
-set "VICTORY_SYNC_IN_PLACE=1"
-set "VICTORY_TABLED_REREAD=1"
-set "VICTORY_TEXSPK_PASS_MS=8"
-set "VICTORY_TEXTURE_CATCHUP=0"
-set "VICTORY_TEXTURE_NO_WAIT=1"
-set "VICTORY_TEXTURE_POOL=1"
-set "VICTORY_TEXTURE_STAGE_MS=16"
-set "VICTORY_THIN=1"
-set "VICTORY_UPLOAD_AHEAD=1"
-set "VICTORY_VRAM_BUDGET_MB=24576"
-set "VICTORY_WC_NO_BACK=1"
-set "VICTORY_WC_NO_BACK_MIN_KB=1024"
-set "VICTORY_WIDE_BACK=1"
+set "RUN_RC=0"
+if defined DRY_RUN goto ran
 
+rem Foxhound sets every switch itself from launcher.ini; one left in this environment would override it.
+for /f "delims==" %%V in ('set VICTORY_ 2^>nul') do set "%%V="
+
+rem A batch file waits for Foxhound.exe, which prepares shaders and pipelines and then starts victory.exe;
+rem :wait_game below waits for whichever of them outlives it.
 pushd "%GAME_DIR%"
-if defined DRY_RUN (
-    "%GAME_DIR%\victory.exe" run --console series-x "%GAME_DIR%\game_scarlett_master.exe"
-) else (
-    "%GAME_DIR%\victory.exe" run --execute --console series-x "%GAME_DIR%\game_scarlett_master.exe"
-)
+"%GAME_DIR%\Foxhound.exe" --play --game "%GAME_DIR%"
 set "RUN_RC=%ERRORLEVEL%"
 popd
+
+:ran
 
 call :wait_game
 call :restore || exit /b 1
@@ -204,7 +161,7 @@ for %%F in (%GAME_FILES%) do (
 
 call :restore_one "%FOXHOUND_DIR%\launcher.ini" "%BACKUP%\foxhound\launcher.ini"
 call :restore_one "%FOXHOUND_DIR%\controls.txt" "%BACKUP%\foxhound\controls.txt"
-call :restore_one "%VICTORY_DIR%\victory-settings.txt" "%BACKUP%\victory\victory-settings.txt"
+call :restore_one "%TITLE_DATA_DIR%\victory-settings.txt" "%BACKUP%\victory\victory-settings.txt"
 
 if defined FAILED (
     echo Could not put every previous file back; the test settings stay marked pending and the next launch retries.
