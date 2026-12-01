@@ -53,8 +53,46 @@ const RAMP_RISE_M: f32 = 3.0;
 const RAMP_LOOK_M: f32 = 120.0;
 /// Contexts of one kind closer than this are one.
 const CONTEXT_MERGE_M: f32 = 150.0;
-const SPEEDING_MS: u32 = 3_000;
+const SPEEDING_MS: u32 = 5_000;
 const SPEEDING_REPEAT_MS: u32 = 60_000;
+/// Crime and Consequence's TrafficLaw.IsHighway: a street is a highway when a whole word of its name is one of
+/// these, ignoring case.
+const HIGHWAY_WORDS: [&str; 13] = [
+    "Expy",
+    "Expressway",
+    "Skyway",
+    "Bridge",
+    "Tunnel",
+    "Tpke",
+    "Turnpike",
+    "Hwy",
+    "Highway",
+    "Fwy",
+    "Freeway",
+    "Pkwy",
+    "Parkway",
+];
+/// Liberty City's freeways (grandtheftwiki.com/Freeways_in_GTA_IV) by their names in the game's text. Union
+/// Drive East and West have no highway word in their names.
+const FREEWAYS: [&str; 6] = [
+    "Algonquin - Dukes Expressway",
+    "Broker - Dukes Expressway",
+    "Northern Expressway",
+    "Plumbers Skyway",
+    "Union Drive East",
+    "Union Drive West",
+];
+/// A name ending in one of these (before a compass point) is a street, whatever comes before: "Bridge Lane North".
+const STREET_TYPES: [&str; 7] = ["Lane", "Street", "Avenue", "Road", "Place", "Way", "Boulevard"];
+const COMPASS: [&str; 4] = ["North", "South", "East", "West"];
+/// Crime and Consequence's TrafficLaw.HasCamera: the world is cut into cells this wide, and a hash of the cell
+/// below this share of its range puts a red-light camera in every signal of the cell.
+const CAMERA_CELL_M: f32 = 120.0;
+const CAMERA_SHARE: f64 = 0.35;
+/// The camera warning is for a car on its way to the junction, not one standing at it.
+const MOVING_MIN_SPEED: f32 = 2.0;
+/// Lane guidance needs at least this many lanes in the route's direction before the maneuver.
+const LANE_GUIDANCE_MIN_LANES: u8 = 2;
 const FOG_REPEAT_MS: u32 = 600_000;
 const OFF_ROUTE_M: f32 = 20.0;
 
@@ -75,6 +113,18 @@ pub struct RoadPoint {
     /// An expressway or highway.
     pub fast: bool,
     pub tunnel: bool,
+    /// Lanes in the route's direction on the road from the point before to this one; 0 when unknown.
+    pub lanes: u8,
+    /// The point's own street is a highway, for its speed limit; None when its node is unread or unnamed.
+    pub highway: Option<bool>,
+}
+
+/// Something the route segment from point `seg` to `seg + 1` passes, at `at` (the segment is the straight line
+/// between two GPS points, so `at` can lie off it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Landmark {
+    pub seg: usize,
+    pub at: V3,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -84,6 +134,10 @@ pub struct Route {
     /// The road at each point; points past its end are plain road.
     pub roads: Vec<RoadPoint>,
     pub crossings: Vec<Crossing>,
+    /// Traffic lights the route reaches.
+    pub signals: Vec<Landmark>,
+    /// Toll booth sites the route passes, each once.
+    pub tolls: Vec<Landmark>,
 }
 
 impl Route {
@@ -125,9 +179,11 @@ pub struct Snapshot {
     pub speed: f32,
     pub route: RouteState,
     pub foggy: bool,
+    /// The street of the road node nearest the car is a highway; the speed limit off the route.
+    pub highway: bool,
 }
 
-/// Speed limits in m/s, by whether the road is fast. The game posts none, so they are settings.
+/// Speed limits in m/s, by whether the street is a highway. The game posts none, so they are settings.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub city: f32,
@@ -141,6 +197,42 @@ impl Limits {
     pub fn from_kmh(city: u32, highway: u32) -> Limits {
         Limits { city: city as f32 / 3.6, highway: highway as f32 / 3.6 }
     }
+
+    fn of(&self, highway: bool) -> f32 {
+        if highway { self.highway } else { self.city }
+    }
+}
+
+/// Whether the street named `name` (English) gets the highway speed limit: one of Liberty City's freeways, or
+/// a highway by its words.
+pub fn is_highway(name: &str) -> bool {
+    FREEWAYS.contains(&name) || highway_by_name(name)
+}
+
+/// Whether a street named `name` is a highway by its words: Crime and Consequence's rule (its .NET `\b` word
+/// boundaries make a match a whole run of word characters; `char::is_alphanumeric` and `_` stand in for .NET's
+/// `\w`), unless the name ends in a street type.
+pub fn highway_by_name(name: &str) -> bool {
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+    let is = |word: &str, set: &[&str]| set.iter().any(|s| s.eq_ignore_ascii_case(word));
+    let ending = match words.as_slice() {
+        [.., last, compass] if is(compass, &COMPASS) => *last,
+        [.., last] => *last,
+        [] => "",
+    };
+    words.iter().any(|w| is(w, &HIGHWAY_WORDS)) && !is(ending, &STREET_TYPES)
+}
+
+/// Crime and Consequence's red-light camera cells: a hash of the 120 m cell the position is in, with i32
+/// wrapping arithmetic and logical shifts as in its C# code.
+pub fn has_camera(pos: V3) -> bool {
+    let cx = (pos[0] / CAMERA_CELL_M).floor() as i32;
+    let cy = (pos[1] / CAMERA_CELL_M).floor() as i32;
+    let a = cx.wrapping_mul(-1_640_531_535) ^ cy.wrapping_mul(40_503);
+    let b = (a ^ (a as u32 >> 16) as i32).wrapping_mul(-2_048_144_789);
+    let c = (b ^ (b as u32 >> 13) as i32).wrapping_mul(-1_028_477_387);
+    let u = (c ^ (c as u32 >> 16) as i32) as u32;
+    (u as f64 / 4_294_967_296.0) < CAMERA_SHARE
 }
 
 /// The phrases a voice has (ids below `phrase::TAKE_STEP`), with the length of each one's longest take.
@@ -180,6 +272,10 @@ pub struct Point {
     pub node: V3,
     pub event: Event,
     pub turn_deg: f32,
+    /// Lanes in the route's direction on the road into the maneuver; 0 when unknown or not a maneuver.
+    pub lanes: u8,
+    /// The place lies this far along the route past point `index`.
+    pub ahead_m: f32,
 }
 
 pub fn dist2d(a: V3, b: V3) -> f32 {
@@ -323,13 +419,21 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
             })
             .unwrap();
         if let Some(event) = classify(turn) {
-            out.push(Point { index: k, node: p[k], event, turn_deg: turn });
+            out.push(Point {
+                index: k,
+                node: p[k],
+                event,
+                turn_deg: turn,
+                lanes: route.road(group[0]).lanes,
+                ahead_m: 0.0,
+            });
         }
     }
     for (s, e) in runs(route, &cum, HIGHWAY_MIN_M, |i| route.fast(i)) {
         if s > 0 {
             out.retain(|m| !(m.index <= s && cum[s] - cum[m.index] <= RAMP_M));
-            out.push(Point { index: s, node: p[s], event: Event::HighwayEnter, turn_deg: 0.0 });
+            let lanes = route.road(s).lanes;
+            out.push(Point { index: s, node: p[s], event: Event::HighwayEnter, turn_deg: 0.0, lanes, ahead_m: 0.0 });
         }
         // The route leaves at the last junction on the highway (the exit ramp's diverge). A highway that just
         // ends at a junction has no exit; the turn there is announced as it is.
@@ -339,19 +443,33 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
             let turn = turn_at(route, j, DIRECTION_SPAN_M * 2.0);
             out.retain(|m| !(m.index >= j && m.index <= e));
             let event = if turn > 0.0 { Event::ExitLeft } else { Event::ExitRight };
-            out.push(Point { index: j, node: p[j], event, turn_deg: turn });
+            out.push(Point { index: j, node: p[j], event, turn_deg: turn, lanes: route.road(j).lanes, ahead_m: 0.0 });
         }
     }
     out.sort_by_key(|m| m.index);
     out
 }
 
-/// Road contexts on the route in route order: sharp curves, tunnels, overpasses and underpasses.
+/// Road contexts on the route in route order: sharp curves, tunnels, overpasses, underpasses, red-light
+/// cameras and toll booths.
 pub fn contexts(route: &Route) -> Vec<Point> {
     let p = &route.points;
     let cum = cumulative(p);
     let mut out = Vec::new();
-    let point = |index: usize, event| Point { index, node: p[index], event, turn_deg: 0.0 };
+    let point = |index: usize, event| Point { index, node: p[index], event, turn_deg: 0.0, lanes: 0, ahead_m: 0.0 };
+    // A landmark at the point of its segment level with it.
+    let place = |l: &Landmark, event| {
+        let (ab, ap) = (delta(p[l.seg], p[l.seg + 1]), delta(p[l.seg], l.at));
+        let t = ((ap[0] * ab[0] + ap[1] * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-6)).clamp(0.0, 1.0);
+        Point { node: l.at, ahead_m: (cum[l.seg + 1] - cum[l.seg]) * t, ..point(l.seg, event) }
+    };
+    let on_route = |l: &&Landmark| l.seg + 1 < p.len();
+    for s in route.signals.iter().filter(on_route).filter(|s| has_camera(s.at)) {
+        out.push(place(s, Event::RedLightCamera));
+    }
+    for t in route.tolls.iter().filter(on_route) {
+        out.push(place(t, Event::Toll));
+    }
 
     let junction_near = |k: usize| (0..p.len()).any(|j| route.junction(j) && (cum[j] - cum[k]).abs() < CURVE_CLEAR_M);
     for k in 1..p.len().saturating_sub(1) {
@@ -400,10 +518,13 @@ pub fn contexts(route: &Route) -> Vec<Point> {
             out.push(point(start, event));
         }
     }
-    out.sort_by_key(|c| c.index);
+    let along = |c: &Point| cum[c.index] + c.ahead_m;
+    out.sort_by(|a, b| along(a).total_cmp(&along(b)));
     let mut merged: Vec<Point> = Vec::new();
     for c in out {
-        if !merged.iter().any(|m| m.event == c.event && (cum[c.index] - cum[m.index]).abs() < CONTEXT_MERGE_M) {
+        // Every signalled approach gets its warning; the lights of one crossing are one approach.
+        let merge_m = if c.event == Event::RedLightCamera { SAME_TURN_M } else { CONTEXT_MERGE_M };
+        if !merged.iter().any(|m| m.event == c.event && (along(&c) - along(m)).abs() < merge_m) {
             merged.push(c);
         }
     }
@@ -464,6 +585,7 @@ enum Rank {
     Announce,
     ContextNow,
     Distance,
+    Lane,
     ContextDistance,
     Continue,
     Destination,
@@ -639,6 +761,32 @@ impl Guide {
         }
     }
 
+    /// Warns once the car has been above the limit of its street for `SPEEDING_MS`. On the route the street is
+    /// that of the route points around the car: a highway if either end of its segment is on one, so a stretch
+    /// that leaves or joins a highway keeps the higher limit. Off the route, or where neither end's street is
+    /// known, it is the nearest named road node's.
+    fn check_speed(&mut self, s: &Snapshot) {
+        let now = s.time_ms;
+        let on_route = match &s.route {
+            RouteState::Ready(r) => {
+                let at = progress(&r.points, &cumulative(&r.points), s.pos);
+                let ends = [r.road(at.seg).highway, r.road(at.seg + 1).highway];
+                (at.off_m < OFF_ROUTE_M && ends.iter().any(Option::is_some)).then(|| ends.contains(&Some(true)))
+            }
+            _ => None,
+        };
+        if s.speed <= self.limits.of(on_route.unwrap_or(s.highway)) {
+            self.speeding_since = None;
+            return;
+        }
+        let since = *self.speeding_since.get_or_insert(now);
+        let quiet = self.speeding_said.is_none_or(|t| now.wrapping_sub(t) >= SPEEDING_REPEAT_MS);
+        if quiet && now.wrapping_sub(since) >= SPEEDING_MS {
+            self.speeding_said = Some(now);
+            self.notice(Event::Speeding, now);
+        }
+    }
+
     /// The car left the route to `dest`, or its route is being calculated.
     fn off_route(&mut self, dest: V3, pos: V3, now: u32) {
         if self.dest.is_none_or(|d| dist2d(d, dest) > SAME_DEST_M) || self.arrived {
@@ -757,6 +905,27 @@ impl Guide {
         Some(Candidate { rank, say: cue, key: Some(key), late_below_m })
     }
 
+    /// "왼쪽/오른쪽 차로로 주행하세요" for maneuver `m`, `remaining` metres ahead, when its road has lanes to choose
+    /// from: once, from its last distance stage until its cue at the junction.
+    fn lane_cue(&self, m: &Point, stages: &[u32], remaining: f32) -> Option<Candidate> {
+        let event = match m.event {
+            Event::TurnLeft | Event::KeepLeft | Event::ExitLeft => Event::LaneLeft,
+            Event::TurnRight | Event::KeepRight | Event::ExitRight => Event::LaneRight,
+            _ => return None,
+        };
+        let key = Key::new(m.node, event, None);
+        let due = remaining <= *stages.last()? as f32
+            && m.lanes >= LANE_GUIDANCE_MIN_LANES
+            && !self.played.contains(&key)
+            && !self.played.contains(&Key::new(m.node, m.event, None));
+        if !due {
+            return None;
+        }
+        let (utterance, duration_ms) = self.utter(event, When::Now)?;
+        let say = Say { event, at_m: None, duration_ms, remaining_m: Some(remaining), node: Some(m.node), utterance };
+        Some(Candidate::new(Rank::Lane, say, Some(key)))
+    }
+
     /// The stages of a maneuver at route point `index`, and whether it gets a cue right before it.
     fn maneuver_stages(route: &Route, event: Event, index: usize) -> (&'static [u32], bool) {
         match event {
@@ -791,20 +960,6 @@ impl Guide {
         } else {
             self.wrong_way_since = None;
             self.wrong_way_said = false;
-        }
-
-        if on_route {
-            let limit = if route.fast(at.seg) { self.limits.highway } else { self.limits.city };
-            if s.speed > limit {
-                let since = *self.speeding_since.get_or_insert(now);
-                let quiet = self.speeding_said.is_none_or(|t| now.wrapping_sub(t) >= SPEEDING_REPEAT_MS);
-                if quiet && now.wrapping_sub(since) >= SPEEDING_MS {
-                    self.speeding_said = Some(now);
-                    self.notice(Event::Speeding, now);
-                }
-            } else {
-                self.speeding_since = None;
-            }
         }
 
         let mut out = Vec::new();
@@ -854,6 +1009,7 @@ impl Guide {
                 .filter(|(trigger, c)| *trigger < rem && !self.played.contains(&Key::new(m.node, m.event, c.at_m)))
                 .map(|(trigger, _)| rem - trigger)
                 .reduce(f32::min);
+            out.extend(self.lane_cue(m, stages.0, rem));
             // Maneuvers following closely get "이어서" after the cue before them; a voice without that cue
             // announces them with their own cues, which come due while the car is still before the first.
             for (i, w) in ahead.windows(2).enumerate() {
@@ -878,12 +1034,16 @@ impl Guide {
                 }
             }
         }
-        if let Some(c) = contexts(route).into_iter().find(|c| c.index > at.seg) {
+        for c in contexts(route) {
+            let rem = cum[c.index] + c.ahead_m - at.along_m;
+            if rem <= 0.0 || (c.event == Event::RedLightCamera && s.speed < MOVING_MIN_SPEED) {
+                continue;
+            }
             let stages = match c.event {
                 Event::SharpCurve => (CURVE_STAGES, false),
+                Event::RedLightCamera | Event::Toll => (CONTEXT_STAGES, false),
                 _ => (CONTEXT_STAGES, true),
             };
-            let rem = cum[c.index] - at.along_m;
             out.extend(self.due(
                 c.event,
                 stages,
@@ -937,6 +1097,7 @@ impl Guide {
                 self.fog_said = Some(now);
                 self.notice(Event::Fog, now);
             }
+            self.check_speed(s);
         }
         self.was_foggy = s.foggy && s.driving;
 
@@ -992,7 +1153,12 @@ impl Guide {
         let in_the_way = |c: &Candidate| {
             matches!(
                 c.rank,
-                Rank::ContextNow | Rank::ContextDistance | Rank::Continue | Rank::Destination | Rank::Notice
+                Rank::Lane
+                    | Rank::ContextNow
+                    | Rank::ContextDistance
+                    | Rank::Continue
+                    | Rank::Destination
+                    | Rank::Notice
             ) && self.maneuver_cue_in_m.is_some_and(|m| s.speed * (c.say.duration_ms + GAP_MS) as f32 / 1000.0 > m)
         };
         let mut chosen = None;

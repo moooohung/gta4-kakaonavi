@@ -10,6 +10,7 @@ pub struct Settings {
     pub volume: u32,
     /// Virtual-key code of the key that switches the current car to the next voice.
     pub switch_key: i32,
+    /// Limits of city and highway streets (see `guide::is_highway`).
     pub speed_limit_kmh: u32,
     pub highway_speed_limit_kmh: u32,
 }
