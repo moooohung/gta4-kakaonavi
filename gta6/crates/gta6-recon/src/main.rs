@@ -46,6 +46,7 @@ fn main() {
         "nodes-dump" => cmd_nodes_dump(&dir, &args[1]),
         "course-route" => cmd_course_route(&dir, &args[1], &args[2]),
         "course-scan" => cmd_course_scan(&dir, &args[1..]),
+        "course-judge" => cmd_course_judge(&args[1]),
         "map-check" => cmd_map_check(&dir, &args[1], &args[2..]),
         "rpf-dump-all" => cmd_rpf_dump_all(&dir, &args[1], Path::new(&args[2])),
         "func" => {
@@ -1679,6 +1680,229 @@ fn cmd_course_scan(dir: &Path, args: &[String]) {
             count("freeway-on"),
             count("freeway-off"),
         );
+    }
+}
+
+/// The value of ` key=` in a log line, up to the next space.
+fn log_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let at = line.find(&format!(" {key}="))? + key.len() + 2;
+    Some(line[at..].split(' ').next().unwrap_or(""))
+}
+
+fn log_v3(s: &str) -> Option<[f32; 3]> {
+    let v: Vec<f32> = s.split(',').map(|c| c.parse().ok()).collect::<Option<_>>()?;
+    (v.len() == 3).then(|| [v[0], v[1], v[2]])
+}
+
+/// One GPS slot 0 route as a `ROUTE` line logged it (points in driving order), at the last `gt` before it.
+struct LoggedRoute {
+    gt: u32,
+    pts: Vec<[f32; 3]>,
+    /// (point index, flag, maneuver, side).
+    turns: Vec<[u32; 4]>,
+}
+
+/// A game turn-table entry as it stood over the run: where it sits, its code and side, when it was listed.
+struct SeenTurn {
+    pos: [f32; 3],
+    maneuver: u32,
+    side: u32,
+    flags: Vec<u32>,
+    first_gt: u32,
+    last_gt: u32,
+    /// The route's heading change 20 m and 40 m either side of the point, positive left.
+    geometry: (f64, f64),
+}
+
+/// Along `pts` (cumulative `cum`), the heading change at `k` measured `reach` metres either side.
+fn bend(pts: &[[f32; 3]], cum: &[f64], k: usize, reach: f64) -> f64 {
+    let back = (0..k).rev().find(|&b| cum[k] - cum[b] >= reach).unwrap_or(0);
+    let ahead = (k + 1..pts.len()).find(|&f| cum[f] - cum[k] >= reach).unwrap_or(pts.len() - 1);
+    if back == k || ahead == k {
+        return 0.0;
+    }
+    wrap(bearing(pts[k], pts[ahead]) - bearing(pts[back], pts[k]))
+}
+
+fn cumulative(pts: &[[f32; 3]]) -> Vec<f64> {
+    let mut cum = vec![0.0];
+    for w in pts.windows(2) {
+        cum.push(cum.last().unwrap() + dist2(w[0], w[1]));
+    }
+    cum
+}
+
+const MANEUVER_CUES: [&str; 17] = [
+    "turn_left",
+    "turn_right",
+    "keep_left",
+    "keep_right",
+    "u_turn",
+    "exit_left",
+    "exit_right",
+    "highway_enter",
+    "and_then_turn_left",
+    "and_then_turn_right",
+    "and_then_keep_left",
+    "and_then_keep_right",
+    "and_then_u_turn",
+    "and_then_exit_left",
+    "and_then_exit_right",
+    "and_then_highway_enter",
+    "sharp_curve",
+];
+
+/// `course-judge <log>`: a course run's driven track set against GPS slot 0's turn table and PqpNavi's cues. Lists
+/// the course steps, every turn-table entry (code, side, the route's bend there, how close the car came and how it
+/// turned there), the turns the car drove (a heading change of 45° or more over 30 m either side), and every cue
+/// with the car's position and the next driven turn's side and track distance.
+fn cmd_course_judge(path: &str) {
+    let text = std::fs::read_to_string(path).expect("read log");
+    let mut gt = 0u32;
+    let mut track: Vec<(u32, [f32; 3], f32)> = Vec::new();
+    let mut routes: Vec<LoggedRoute> = Vec::new();
+    let mut cues: Vec<(u32, String)> = Vec::new();
+    println!("== course");
+    for line in text.lines() {
+        if let Some(g) = log_field(line, "gt").and_then(|g| g.parse().ok()) {
+            gt = g;
+        }
+        let kind = line.split(' ').next().unwrap_or("");
+        match kind {
+            "T" if log_field(line, "car") != Some("0") => {
+                let (Some(pos), Some(spd)) = (
+                    log_field(line, "pos").and_then(log_v3),
+                    log_field(line, "spd").and_then(|v| v.parse::<f32>().ok()),
+                ) else {
+                    continue;
+                };
+                track.push((gt, pos, spd));
+            }
+            "ROUTE" if log_field(line, "slot") == Some("0") => {
+                let inner = |key: &str| {
+                    let start = line.find(&format!("{key}=["))? + key.len() + 2;
+                    Some(&line[start..start + line[start..].find(']')?])
+                };
+                let pts: Vec<[f32; 3]> =
+                    inner("pts").unwrap_or("").split(';').filter(|s| !s.is_empty()).filter_map(log_v3).collect();
+                let turns: Vec<[u32; 4]> = inner("turns")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .filter_map(|w| {
+                        let v: Vec<u32> = w.split(':').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+                        <[u32; 4]>::try_from(v).ok()
+                    })
+                    .collect();
+                routes.push(LoggedRoute { gt, pts, turns });
+            }
+            "CUE" | "DROP" => cues.push((gt, line.to_owned())),
+            "COURSE" if !line.contains(" driving: ") => println!("{line}"),
+            "GPSREAD" => println!("{line}"),
+            _ => {}
+        }
+    }
+    let tpos: Vec<[f32; 3]> = track.iter().map(|t| t.1).collect();
+    let tcum = cumulative(&tpos);
+    let at_gt = |g: u32| track.iter().position(|t| t.0 >= g).unwrap_or(track.len().saturating_sub(1));
+    println!("\n== track: {} samples, {:.0} m driven", track.len(), tcum.last().copied().unwrap_or(0.0));
+
+    let mut seen: Vec<SeenTurn> = Vec::new();
+    for r in &routes {
+        let cum = cumulative(&r.pts);
+        for &[index, flag, maneuver, side] in &r.turns {
+            let Some(&pos) = r.pts.get(index as usize) else { continue };
+            let k = index as usize;
+            match seen.iter_mut().find(|s| s.maneuver == maneuver && s.side == side && dist2(s.pos, pos) < 8.0) {
+                Some(s) => {
+                    s.last_gt = r.gt;
+                    if !s.flags.contains(&flag) {
+                        s.flags.push(flag);
+                    }
+                }
+                None => seen.push(SeenTurn {
+                    pos,
+                    maneuver,
+                    side,
+                    flags: vec![flag],
+                    first_gt: r.gt,
+                    last_gt: r.gt,
+                    geometry: (bend(&r.pts, &cum, k, 20.0), bend(&r.pts, &cum, k, 40.0)),
+                }),
+            }
+        }
+    }
+    println!("\n== game turn-table entries (slot 0; geometry and car: heading change, + left)");
+    for s in &seen {
+        let near = (0..track.len()).min_by(|&a, &b| dist2(tpos[a], s.pos).total_cmp(&dist2(tpos[b], s.pos)));
+        let driven = near.map_or("no track".to_owned(), |k| {
+            format!(
+                "closest {:.1} m at gt {}, car {:+.0} (30 m) {:+.0} (60 m)",
+                dist2(tpos[k], s.pos),
+                track[k].0,
+                bend(&tpos, &tcum, k, 30.0),
+                bend(&tpos, &tcum, k, 60.0)
+            )
+        });
+        println!(
+            "  ({}, {}) flag {:?} at {:.1},{:.1} listed gt {}..{}: route {:+.0}/{:+.0}; {driven}",
+            s.maneuver, s.side, s.flags, s.pos[0], s.pos[1], s.first_gt, s.last_gt, s.geometry.0, s.geometry.1
+        );
+    }
+
+    let bends: Vec<f64> = (0..track.len()).map(|k| bend(&tpos, &tcum, k, 30.0)).collect();
+    let mut driven: Vec<usize> = Vec::new();
+    for k in 0..track.len() {
+        if bends[k].abs() < 45.0 || track[k].2 < 1.0 {
+            continue;
+        }
+        let window = (0..track.len()).filter(|&j| (tcum[j] - tcum[k]).abs() <= 40.0);
+        if window.clone().all(|j| bends[j].abs() <= bends[k].abs())
+            && driven.last().is_none_or(|&d| tcum[k] - tcum[d] > 40.0)
+        {
+            driven.push(k);
+        }
+    }
+    println!("\n== driven turns (car heading change over 30 m either side >= 45°)");
+    for &k in &driven {
+        let entry = seen
+            .iter()
+            .filter(|s| dist2(s.pos, tpos[k]) < 30.0)
+            .map(|s| format!("({}, {}) {:.0} m", s.maneuver, s.side, dist2(s.pos, tpos[k])))
+            .collect::<Vec<_>>();
+        println!(
+            "  gt {} at {:.1},{:.1} track {:.0} m: {:+.0} (60 m {:+.0}); game entries within 30 m: {}",
+            track[k].0,
+            tpos[k][0],
+            tpos[k][1],
+            tcum[k],
+            bends[k],
+            bend(&tpos, &tcum, k, 60.0),
+            if entry.is_empty() { "none".to_owned() } else { entry.join(", ") }
+        );
+    }
+
+    println!("\n== cues (car at the cue; for maneuver cues the next driven turn)");
+    for (g, line) in &cues {
+        let k = at_gt(*g);
+        let car = track.get(k).map_or("no car".to_owned(), |t| {
+            format!("car {:.1},{:.1} {:.1} m/s track {:.0} m", t.1[0], t.1[1], t.2, tcum[k])
+        });
+        let event = log_field(line, "event").unwrap_or("?");
+        let next = if MANEUVER_CUES.contains(&event) {
+            driven.iter().find(|&&d| track[d].0 >= *g).map_or("; no driven turn after it".to_owned(), |&d| {
+                format!(
+                    "; next driven turn {:+.0} at gt {} ({:.1},{:.1}), {:.0} m on",
+                    bends[d],
+                    track[d].0,
+                    tpos[d][0],
+                    tpos[d][1],
+                    tcum[d] - tcum[k]
+                )
+            })
+        } else {
+            String::new()
+        };
+        println!("  {line}\n      {car}{next}");
     }
 }
 
