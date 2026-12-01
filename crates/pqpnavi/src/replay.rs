@@ -486,10 +486,12 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
 
     for w in said.windows(2) {
         let (first, next) = (w[0].say.event, w[1].say.event);
+        let guidance = |e: Event| is_maneuver(e) || e == Event::HighwayEnter;
+        // A maneuver cue plays to its end; the guide cuts any other cue for one, and the arrival for a new route.
         let cuts_greeting = match first {
-            Event::Start => is_maneuver(next) || next == Event::Arrive,
-            Event::Arrive => is_maneuver(next) || next == Event::Start,
-            _ => false,
+            Event::Arrive => guidance(next) || next == Event::Start,
+            _ if guidance(first) => false,
+            _ => guidance(next) || next == Event::Arrive,
         };
         let cut_by_preview = session.previews.iter().any(|&t| t >= w[0].time_ms && t <= w[1].time_ms);
         if w[1].time_ms < w[0].time_ms + w[0].say.duration_ms && !cuts_greeting && !cut_by_preview {

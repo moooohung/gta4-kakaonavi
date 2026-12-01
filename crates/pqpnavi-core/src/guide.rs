@@ -13,9 +13,12 @@ const UTURN_MIN_DEG: f32 = 150.0;
 const DIRECTION_SPAN_M: f32 = 15.0;
 /// A distance cue still fits while the remaining distance is at least this share of the distance it names.
 const DISTANCE_CUE_FLOOR: f32 = 0.7;
-/// The at-maneuver cue is timed to end this long before the junction, and starts no closer than `AT_TURN_MIN_M`.
+/// The at-maneuver cue ends at least this long before the junction, and starts no closer than `AT_TURN_MIN_M`.
 const AT_TURN_MARGIN_S: f32 = 1.0;
 const AT_TURN_MIN_M: f32 = 15.0;
+/// The at-maneuver cue starts at least this long before the junction, however short its words: KakaoNavi's last
+/// stage, 150 m in the city and 250 m on fast roads, comes 9 s ahead at 60 and 100 km/h.
+const AT_TURN_LEAD_S: f32 = 9.0;
 const ARRIVE_M: f32 = 30.0;
 /// A route that disappears this close to its destination was reached.
 const ARRIVE_ON_CLEAR_M: f32 = 80.0;
@@ -724,7 +727,10 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
         out.push(place(t, Event::Toll));
     }
 
-    let junction_near = |k: usize| (0..p.len()).any(|j| route.junction(j) && (cum[j] - cum[k]).abs() < CURVE_CLEAR_M);
+    // A bend at a junction, or at a turn the game lists, is that maneuver, not a curve.
+    let turn_points = route.turns.iter().flatten().map(|t| t.index).filter(|&j| j < p.len());
+    let maneuver_points: Vec<usize> = (0..p.len()).filter(|&j| route.junction(j)).chain(turn_points).collect();
+    let junction_near = |k: usize| maneuver_points.iter().any(|&j| (cum[j] - cum[k]).abs() < CURVE_CLEAR_M);
     for k in 1..p.len().saturating_sub(1) {
         let turn = turn_at(route, k, CURVE_SPAN_M);
         if turn.abs() >= SHARP_CURVE_DEG && !junction_near(k) {
@@ -786,7 +792,7 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
 
 /// Distance before a maneuver at which its at-maneuver cue starts.
 fn at_turn_m(speed: f32, duration_ms: u32) -> f32 {
-    (speed * (duration_ms as f32 / 1000.0 + AT_TURN_MARGIN_S)).max(AT_TURN_MIN_M)
+    (speed * (duration_ms as f32 / 1000.0 + AT_TURN_MARGIN_S).max(AT_TURN_LEAD_S)).max(AT_TURN_MIN_M)
 }
 
 struct Progress {
@@ -858,6 +864,11 @@ impl Candidate {
         Candidate { rank, say, key, late_below_m: 0.0 }
     }
 
+    /// A cue about a maneuver: at a junction, its distance stages, "이어서", or the wrong-way U-turn.
+    fn maneuver(&self) -> bool {
+        matches!(self.rank, Rank::AtManeuver | Rank::AndThen | Rank::Distance) || self.say.event == Event::UTurn
+    }
+
     /// Waiting `wait_ms` at `speed` would bring the car past the point where this cue is late.
     fn late_after(&self, wait_ms: u32, speed: f32) -> bool {
         self.say.remaining_m.is_some_and(|r| r - speed * wait_ms as f32 / 1000.0 < self.late_below_m)
@@ -869,13 +880,15 @@ struct Announcement {
     since: u32,
 }
 
-/// Character voices greet and say goodbye at length; the guidance that comes due meanwhile cuts them short.
+/// Character voices greet, recompute and say goodbye at length; the guidance that comes due meanwhile cuts them
+/// short.
 #[derive(Clone, Copy, PartialEq)]
 enum Playing {
-    /// Plays to the end.
+    /// A maneuver cue: plays to the end.
     Guidance,
-    /// The start cue: the arrival cuts it, and so does a maneuver cue that could not wait for its end.
-    Greeting,
+    /// Any other cue (start, recompute, contexts, notices): the arrival cuts it, and so does a maneuver cue that
+    /// could not wait for its end.
+    Extra,
     /// A voice preview: also the start cue of a new route cuts it.
     Preview,
     /// The arrival cue: the next route's start or maneuver cue cuts it.
@@ -1085,8 +1098,8 @@ impl Guide {
         self.last_points.clone_from(&route.points);
     }
 
-    /// The cues of `event` at the place `remaining` metres ahead, with the distance at which each comes due: one
-    /// per distance stage, then (with `at_place`) one right before the place, timed by its length.
+    /// The cues of `event` at the place `remaining` metres ahead, with the distance at which each comes due, in
+    /// that order: one per distance stage, then (with `at_place`) one right before the place.
     fn cues(
         &self,
         event: Event,
@@ -1104,23 +1117,27 @@ impl Guide {
             node: Some(node),
             utterance,
         };
-        let mut cues: Vec<(f32, Say)> = stages
+        let place =
+            at_place.then(|| self.utter(event, When::Now)).flatten().map(|u| (at_turn_m(speed, u.1), say(None, u)));
+        let floor = place.as_ref().map_or(0.0, |p| p.0);
+        let mut stage_cues: Vec<(f32, Say)> = stages
             .iter()
+            .filter(|&&m| m as f32 > floor)
             .filter_map(|&m| Some((m as f32, say(Some(m), self.utter(event, When::Stage(remaining))?))))
             .collect();
-        if at_place && let Some(u) = self.utter(event, When::Now) {
-            cues.push((at_turn_m(speed, u.1), say(None, u)));
-        }
-        cues.sort_by(|a, b| b.0.total_cmp(&a.0));
-        // A fast car reaches the stages in quick succession; a stage the next kept cue would follow too soon is
-        // skipped, so the earliest warning and the cue at the place remain.
+        stage_cues.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // A fast car reaches the stages in quick succession; a stage that would follow the stage before it or
+        // precede the cue at the place too closely is skipped, so the earliest warning and that cue remain.
+        let gap = speed * MIN_CUE_GAP_S;
         let mut kept: Vec<(f32, Say)> = Vec::new();
-        for cue in cues.into_iter().rev() {
-            if kept.last().is_none_or(|k| cue.0 - k.0 >= speed * MIN_CUE_GAP_S) {
+        for cue in stage_cues {
+            let spaced =
+                kept.last().is_none_or(|k| k.0 - cue.0 >= gap) && place.as_ref().is_none_or(|p| cue.0 - p.0 >= gap);
+            if kept.is_empty() || spaced {
                 kept.push(cue);
             }
         }
-        kept.reverse();
+        kept.extend(place);
         kept
     }
 
@@ -1424,20 +1441,23 @@ impl Guide {
 
         candidates.sort_by_key(|c| c.rank);
         let cut = candidates.first().is_some_and(|c| {
-            let maneuver = matches!(c.rank, Rank::AtManeuver | Rank::Distance);
+            let maneuver = c.maneuver();
             match self.playing {
                 Playing::Guidance => false,
-                // The greeting plays on unless waiting for its end would make the maneuver cue late.
-                Playing::Greeting => {
-                    (maneuver && c.late_after(self.speaking_until.saturating_sub(now), s.speed))
+                // An extra cue plays on unless waiting for its end would make the maneuver cue late; a wrong-way
+                // warning is about the moment, so it never waits.
+                Playing::Extra => {
+                    (maneuver
+                        && (c.say.remaining_m.is_none()
+                            || c.late_after(self.speaking_until.saturating_sub(now), s.speed)))
                         || c.rank == Rank::Arrive
                 }
                 Playing::Preview => maneuver || c.rank == Rank::Arrive || c.say.event == Event::Start,
                 Playing::Farewell => maneuver || c.say.event == Event::Start,
             }
         });
-        // The greeting was let run on the promise that the cue fits after its audio, so its pause can't hold the cue.
-        let greeted = matches!(self.playing, Playing::Greeting) && now >= self.speaking_until;
+        // An extra cue was let run on the promise that the cue fits after its audio, so its pause can't hold the cue.
+        let greeted = matches!(self.playing, Playing::Extra) && now >= self.speaking_until;
         let idle = now >= self.busy_until || cut || greeted;
         let in_the_way = |c: &Candidate| {
             matches!(
@@ -1498,9 +1518,9 @@ impl Guide {
         self.speaking_until = now + c.say.duration_ms;
         self.busy_until = self.speaking_until + GAP_MS;
         self.playing = match c.say.event {
-            Event::Start => Playing::Greeting,
             Event::Arrive => Playing::Farewell,
-            _ => Playing::Guidance,
+            _ if c.maneuver() => Playing::Guidance,
+            _ => Playing::Extra,
         };
         step.say = Some(c.say);
         step
