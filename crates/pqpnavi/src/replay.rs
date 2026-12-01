@@ -6,7 +6,7 @@ use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
 use navpack::{Event, Utterance, When, compose};
 use pqpnavi_core::guide::{
     CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, JunctionGeometry,
-    Junctions, Landmark, Limits, Phrasebook, Route, RouteState, Say, Snapshot, V3, classify_junction, cumulative,
+    Junctions, Landmark, Limits, Phrasebook, Route, RouteState, Say, Snapshot, V3, Weather, classify_junction, cumulative,
     dist2d, exit_event, is_highway, junction_groups,
 };
 
@@ -201,7 +201,11 @@ impl Session {
                     last_time = time;
                     let route = logged_route(&slots);
                     let off_route = slots.iter().find(|l| l.slot.state == 3).map_or(-1.0, |l| l.slot.off_route);
-                    let foggy = field(line, "fog") == Some("1");
+                    let weather = match (field(line, "fog"), field(line, "rain")) {
+                        (Some("1"), _) => Weather::Fog,
+                        (_, Some("1")) => Weather::Rain,
+                        _ => Weather::Clear,
+                    };
                     let snap = Snapshot {
                         time_ms: time,
                         driving: true,
@@ -209,7 +213,7 @@ impl Session {
                         heading_deg: hdg,
                         speed: spd,
                         route,
-                        foggy,
+                        weather,
                         highway,
                     };
                     last_snap = Some(snap.clone());
@@ -752,6 +756,18 @@ mod tests {
         };
         let voice = Phrasebook::new();
         evaluate(&session, &|_| &voice, &[Said { time_ms: 5_000, run: 0, say }])
+    }
+
+    #[test]
+    fn rain_logged_beside_fog_replays_as_a_slippery_road_warning() {
+        let log: String = (0..100)
+            .map(|i| format!("T gt={} pos=0.0,{i}.0,0.0 hdg=0.0 spd=10.0 fog=0 rain={}\n", i * 100, u8::from(i >= 50)))
+            .collect();
+        let voice = Phrasebook::from([(navpack::phrase::SLIPPERY_ROAD, 1_000)]);
+        let (said, _) = Session::parse(&log).replay(&voice);
+        let said: Vec<(u32, Event, Vec<u16>)> =
+            said.iter().map(|s| (s.time_ms, s.say.event, s.say.utterance.ids().to_vec())).collect();
+        assert_eq!(said, [(5_000, Event::Rain, vec![navpack::phrase::SLIPPERY_ROAD])]);
     }
 
     #[test]
