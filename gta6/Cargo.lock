@@ -387,7 +387,6 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "navpack"
 version = "0.1.0"
-source = "git+https://github.com/moooohung/pqpnavi-core.git?rev=16c00ccab27748af3dad033f03289dec5ce48fc7#16c00ccab27748af3dad033f03289dec5ce48fc7"
 
 [[package]]
 name = "ndk"
@@ -595,7 +594,6 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "pqpnavi-core"
 version = "0.1.0"
-source = "git+https://github.com/moooohung/pqpnavi-core.git?rev=16c00ccab27748af3dad033f03289dec5ce48fc7#16c00ccab27748af3dad033f03289dec5ce48fc7"
 dependencies = [
  "navpack",
  "rodio",

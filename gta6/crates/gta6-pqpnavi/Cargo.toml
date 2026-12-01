@@ -8,8 +8,8 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-navpack = { git = "https://github.com/moooohung/pqpnavi-core.git", rev = "16c00ccab27748af3dad033f03289dec5ce48fc7" }
-pqpnavi-core = { git = "https://github.com/moooohung/pqpnavi-core.git", rev = "16c00ccab27748af3dad033f03289dec5ce48fc7" }
+navpack = { path = "../../../crates/navpack" }
+pqpnavi-core = { path = "../../../crates/pqpnavi-core" }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
