@@ -1,5 +1,19 @@
 @echo off
+rem cmd reads a batch file a line at a time while it runs, so an edit to this file during a run would change what the
+rem run does next. A launcher therefore runs from a copy of its own in %TEMP%, made before it reads further; copies a
+rem day old are deleted under the lock.
+if not "%~1"=="__private" if not "%~1"=="__supervise" (
+    for %%C in ("%TEMP%\PqpNavi-test-%RANDOM%%RANDOM%.bat") do (
+        type "%~f0" > "%%~C" || exit /b 1
+        "%%~C" __private "%~dp0" %*
+    )
+)
 setlocal EnableExtensions
+set "SELF=%~f0"
+if "%~1"=="__private" (
+    set "RUNNER_DIR=%~2"
+    set "MODE=%~3"
+)
 rem Runs GTA 6 once with PqpNavi's test settings and then puts the user's own files back, whichever way the game
 rem ends. The game starts the way Foxhound's README says (Foxhound.exe --play): the saved launcher.ini settings and
 rem the shader and pipeline caches built with them. The title's saves and storage (%LOCALAPPDATA%\victory\data, the
@@ -17,8 +31,8 @@ rem   PqpNavi-test.bat restore   only put back what an interrupted run left
 
 if defined PQPNAVI_GAME_DIR (
     set "GAME_DIR=%PQPNAVI_GAME_DIR%"
-) else if exist "%~dp0game_scarlett_master.exe" (
-    set "GAME_DIR=%~dp0"
+) else if exist "%RUNNER_DIR%game_scarlett_master.exe" (
+    set "GAME_DIR=%RUNNER_DIR%"
 ) else (
     set "GAME_DIR=G:\Games\GTA.6.Recomp-InsaneRamZes"
 )
@@ -54,7 +68,7 @@ set "LOCKED="
 2>nul (
     9>"%STATE%\lock" (
         set "LOCKED=1"
-        call :main %*
+        call :main %MODE%
     )
 )
 set "RC=%ERRORLEVEL%"
@@ -65,6 +79,7 @@ if not defined LOCKED (
 exit /b %RC%
 
 :main
+forfiles /p "%TEMP%" /m PqpNavi-test-*.bat /d -1 /c "cmd /d /c del /f /q @path" >nul 2>&1
 call :wait_game || exit /b 1
 if exist "%PENDING%" (
     set "KEEP_CURRENT=1"
@@ -112,7 +127,7 @@ set "PQPNAVI_TEST_RUN=%RANDOM%%RANDOM%-%RANDOM%%RANDOM%-%RANDOM%%RANDOM%"
 
 rem The supervisor runs with no window and no tie to this console (CreateNoWindow), and inherits this launcher's
 rem handles, the lock among them (.NET starts it with handle inheritance on).
-set "PQPNAVI_SELF=%~f0"
+set "PQPNAVI_SELF=%SELF%"
 set "SUPERVISOR_LOG=%STATE%\supervisor.log"
 if exist "%SUPERVISOR_LOG%" del /f /q "%SUPERVISOR_LOG%"
 pwsh -NoProfile -NonInteractive -Command "$q = [char]34; $si = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c ' + $q + $q + $env:PQPNAVI_SELF + $q + ' __supervise >' + $q + $env:SUPERVISOR_LOG + $q + ' 2>&1' + $q); $si.UseShellExecute = $false; $si.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($si); $p.WaitForExit(); exit $p.ExitCode"
