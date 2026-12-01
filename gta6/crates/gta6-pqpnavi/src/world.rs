@@ -63,6 +63,23 @@ pub fn model_key(entity: usize) -> Option<u64> {
     mem::read::<u64>(mem::ptr(entity + veh::MODEL_INFO)? + veh::MODEL_KEY)
 }
 
+/// The ped in the car's driver seat: Some(None) when the seat is empty, None when it cannot be read.
+pub fn driver(img: &Image, car_guid: u32) -> Option<Option<usize>> {
+    let handle = driver_handle(img, car_guid)?;
+    if handle == veh::SEAT_EMPTY {
+        return Some(None);
+    }
+    let pool = mem::ptr(img.at(veh::OCCUPANT_POOL))?;
+    let index = handle & veh::HANDLE_INDEX;
+    let slot = mem::read::<u32>(mem::ptr(pool + veh::POOL_SLOTS)? + index as usize * 4)?;
+    let allocated = !slot & mem::read::<u32>(pool + veh::POOL_MASK)? == 0;
+    if !allocated || slot & veh::SLOT_GENERATION != handle & veh::HANDLE_GENERATION {
+        return None;
+    }
+    let size = mem::read::<u32>(pool + veh::POOL_SIZE)? as usize;
+    Some(Some(mem::ptr(pool + veh::POOL_STORAGE)? + index as usize * size))
+}
+
 /// The handle of whoever sits in the car's driver seat, `SEAT_EMPTY` when no one does.
 pub fn driver_handle(img: &Image, car_guid: u32) -> Option<u32> {
     let kind = ((car_guid >> veh::GUID_TYPE_SHIFT) & veh::GUID_TYPE_BITS) as usize;
