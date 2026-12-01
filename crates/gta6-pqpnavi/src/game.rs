@@ -50,7 +50,31 @@ pub fn stop() {
     gps::unmute();
 }
 
-/// `PqpNavi.test.ini`, present only in runner-launched tests: probe dumps, the search for the game's clock, a
+/// The folder `tools/PqpNavi-test.bat` keeps its state in, beside the game; `pending` in it holds the token of the
+/// run whose test files are in place.
+const RUNNER_STATE: &str = "_pqpnavi-test";
+const RUN_TOKEN_VAR: &str = "PQPNAVI_TEST_RUN";
+
+/// How this game was started, as far as PqpNavi's test behaviour goes.
+#[derive(Debug, PartialEq)]
+enum Launch {
+    Normal,
+    /// Started by the runner's supervisor: its token is in this process's environment and in the pending mark.
+    Test,
+    /// A run's test files are in place, but this game was not started by that run: PqpNavi stays off.
+    LeftoverTest,
+}
+
+/// `token` is this process's `PQPNAVI_TEST_RUN`, `pending` the runner's pending mark, when they exist.
+fn launch(token: Option<&str>, pending: Option<&str>) -> Launch {
+    match (pending.map(str::trim), token.map(str::trim)) {
+        (None, _) => Launch::Normal,
+        (Some(mark), Some(token)) if !mark.is_empty() && mark == token => Launch::Test,
+        (Some(_), _) => Launch::LeftoverTest,
+    }
+}
+
+/// `PqpNavi.test.ini`, read only in a game the runner started: probe dumps, the search for the game's clock, a
 /// trace of every tick, the voices folder, the test pad that gets past the first screen, and when after the
 /// player appears it makes its probe moves.
 struct TestIni {
@@ -63,17 +87,17 @@ struct TestIni {
 }
 
 impl TestIni {
+    const OFF: TestIni = TestIni {
+        probe_every_ms: None,
+        clock_scan: false,
+        trace: false,
+        voices: None,
+        pass_first_screen: false,
+        pad_probe_after_ms: None,
+    };
+
     fn load(path: &Path) -> TestIni {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return TestIni {
-                probe_every_ms: None,
-                clock_scan: false,
-                trace: false,
-                voices: None,
-                pass_first_screen: false,
-                pad_probe_after_ms: None,
-            };
-        };
+        let Ok(text) = std::fs::read_to_string(path) else { return TestIni::OFF };
         let get = |key: &str| {
             text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()))
         };
@@ -100,7 +124,21 @@ pub fn run(module: usize) {
     log::open(&dir.join("PqpNavi.log"));
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     log!("==== PqpNavi6 {} loaded, unix={unix}, dir={}", env!("CARGO_PKG_VERSION"), dir.display());
-    let test = TestIni::load(&dir.join("PqpNavi.test.ini"));
+    let token = std::env::var(RUN_TOKEN_VAR).ok();
+    let pending = std::fs::read_to_string(dir.join(RUNNER_STATE).join("pending")).ok();
+    let test = match launch(token.as_deref(), pending.as_deref()) {
+        Launch::Normal => TestIni::OFF,
+        Launch::Test => {
+            log!("test run started by tools/PqpNavi-test.bat");
+            TestIni::load(&dir.join("PqpNavi.test.ini"))
+        }
+        Launch::LeftoverTest => {
+            log!(
+                "test files of an unfinished test run are in place, but the runner did not start this game; PqpNavi stays off"
+            );
+            return;
+        }
+    };
     let started = Instant::now();
     let img = loop {
         if STOP.load(Ordering::Relaxed) {
@@ -317,7 +355,7 @@ impl Navi {
         }
 
         let pos = player.vehicle.as_ref().map_or(player.pos, |v| v.pos);
-        let car = player.vehicle.as_ref().map(|v| Car { guid: v.guid, personal: v.personal.unwrap_or(false) });
+        let car = player.vehicle.as_ref().map(|v| Car { guid: v.guid, personal: v.personal });
         let (heading_deg, speed) = match &player.vehicle {
             Some(v) => (world::heading_deg(v.axes[1]), self.motion.speed(now, pos)),
             None => {
@@ -398,5 +436,22 @@ impl Navi {
             self.play(&voice, &say.utterance);
             log!("CUE gt={now} {} spd={speed:.1} voice={voice}", cue_text(&say));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_game_the_runner_started_is_a_test_run() {
+        assert_eq!(launch(Some("12-34"), Some("12-34\r\n")), Launch::Test);
+        // Test files left by a run that never restored, met by a normal launch or another run's game.
+        assert_eq!(launch(None, Some("12-34\r\n")), Launch::LeftoverTest);
+        assert_eq!(launch(Some("56-78"), Some("12-34")), Launch::LeftoverTest);
+        assert_eq!(launch(None, Some("")), Launch::LeftoverTest);
+        // No run is in place: a stray PqpNavi.test.ini or token changes nothing.
+        assert_eq!(launch(None, None), Launch::Normal);
+        assert_eq!(launch(Some("12-34"), None), Launch::Normal);
     }
 }
