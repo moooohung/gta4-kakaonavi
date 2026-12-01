@@ -144,6 +144,13 @@ pub struct Landmark {
     pub at: V3,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Toll {
+    pub site: Landmark,
+    /// The fare in won, where the game states one.
+    pub fare_won: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Route {
     pub dest: V3,
@@ -154,7 +161,11 @@ pub struct Route {
     /// Traffic lights or camera sites the route reaches.
     pub signals: Vec<Landmark>,
     /// Toll booth sites the route passes, each once.
-    pub tolls: Vec<Landmark>,
+    pub tolls: Vec<Toll>,
+    /// Railway level crossings the route passes.
+    pub rail_crossings: Vec<Landmark>,
+    /// Rest areas the route passes on the way to its destination.
+    pub rest_areas: Vec<Landmark>,
     /// The roads at the route's junction groups, where the map knows them.
     pub junctions: Junctions,
     /// The maneuvers the game itself lists, where it has such a list; they replace the turns read from the
@@ -750,7 +761,7 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
 }
 
 /// Road contexts on the route in route order: sharp curves, tunnels, overpasses, underpasses, steep grades,
-/// red-light cameras and toll booths.
+/// red-light cameras, toll booths, railway level crossings and rest areas.
 pub fn contexts(route: &Route) -> Vec<Point> {
     contexts_with(route, CameraMode::SignalsByCell)
 }
@@ -781,9 +792,18 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
             out.push(place(s, Event::RedLightCamera));
         }
     }
-    for t in route.tolls.iter().filter(on_route) {
-        out.push(place(t, Event::Toll));
+    for t in route.tolls.iter().filter(|t| on_route(&&t.site)) {
+        out.push(Point { detail: t.fare_won.map_or(Detail::None, Detail::Fare), ..place(&t.site, Event::Toll) });
     }
+    for r in route.rail_crossings.iter().filter(on_route) {
+        out.push(place(r, Event::RailCrossing));
+    }
+    let along = |c: &Point| cum[c.index] + c.ahead_m;
+    let mut rest: Vec<Point> = route.rest_areas.iter().filter(on_route).map(|r| place(r, Event::RestArea)).collect();
+    if let Some(last) = rest.iter_mut().max_by(|a, b| along(a).total_cmp(&along(b))) {
+        last.event = Event::LastRestArea;
+    }
+    out.extend(rest);
 
     // A bend at a junction, or at a turn the game lists, is that maneuver, not a curve.
     let turn_points = route.turns.iter().flatten().map(|t| t.index).filter(|&j| j < p.len());
@@ -845,7 +865,6 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
             out.push(point(start, event));
         }
     }
-    let along = |c: &Point| cum[c.index] + c.ahead_m;
     out.sort_by(|a, b| along(a).total_cmp(&along(b)));
     let mut merged: Vec<Point> = Vec::new();
     for c in out {
@@ -1429,7 +1448,12 @@ impl Guide {
             }
             let stages = match c.event {
                 Event::SharpCurve => (self.stages.curve, false),
-                Event::RedLightCamera | Event::Toll | Event::SteepGrade => (self.stages.context, false),
+                Event::Toll => (self.stages.context, c.detail != Detail::None),
+                Event::RedLightCamera
+                | Event::SteepGrade
+                | Event::RailCrossing
+                | Event::RestArea
+                | Event::LastRestArea => (self.stages.context, false),
                 _ => (self.stages.context, true),
             };
             out.extend(self.due(

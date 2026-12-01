@@ -103,8 +103,8 @@ pub fn parse_slot(line: &str) -> Option<(usize, LoggedSlot)> {
         "" => Vec::new(),
         names => names.split(';').map(str::to_owned).collect(),
     };
-    let (signals, tolls) = (landmarks("sig=["), landmarks("toll=["));
-    let mut roads = SlotRoads { node_flags, streets, links, crossings, signals, tolls, ..SlotRoads::default() };
+    let (signals, tolls, rails) = (landmarks("sig=["), landmarks("toll=["), landmarks("rail=["));
+    let mut roads = SlotRoads { node_flags, streets, links, crossings, signals, tolls, rails, ..SlotRoads::default() };
     let entries = junction_entries(bracket(line, "jn=["));
     if !entries.is_empty()
         && let RouteState::Ready(route) = route_state(Some(&slot), &roads)
@@ -442,6 +442,9 @@ fn is_context(event: Event) -> bool {
             | Event::HighwayEnter
             | Event::RedLightCamera
             | Event::Toll
+            | Event::RailCrossing
+            | Event::RestArea
+            | Event::LastRestArea
     )
 }
 
