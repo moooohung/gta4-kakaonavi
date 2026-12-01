@@ -142,6 +142,11 @@ impl Speaker {
         Ok(Speaker { player })
     }
 
+    /// Changes the volume of what plays now and after.
+    pub fn set_volume(&self, volume: f32) {
+        self.player.set_volume(volume);
+    }
+
     /// Stops what plays and plays `clips` back to back.
     pub fn play(&self, clips: Vec<Vec<u8>>, volume: f32) {
         self.player.clear();
