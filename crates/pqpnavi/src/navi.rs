@@ -8,7 +8,7 @@ use crate::world::{self, Roads};
 use crate::{gps, text};
 use pqpnavi_core::cars::Cars;
 use pqpnavi_core::guide::{
-    Crossing, Guide, Junctions, Landmark, Phrasebook, Route, RouteState, Say, Snapshot, V3, is_highway,
+    Crossing, Guide, Junctions, Landmark, Phrasebook, Route, RouteState, Say, Snapshot, V3, Weather, is_highway,
 };
 use pqpnavi_core::log;
 use pqpnavi_core::settings::Settings;
@@ -17,7 +17,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const GAP_MS: u32 = 250;
-pub const FOGGY: u32 = 6;
+
+/// The weather of eWeatherType `w` (see `natives::current_weather`): rain (4), drizzle (5) and lightning, the
+/// thunderstorm (7), wet the road.
+pub fn weather(w: u32) -> Weather {
+    match w {
+        4 | 5 | 7 => Weather::Rain,
+        6 => Weather::Fog,
+        _ => Weather::Clear,
+    }
+}
 /// The path network is re-read when part of the route is missing from it (areas stream in), at most this often.
 const ROADS_REFRESH_MS: u32 = 5_000;
 const PRUNE_MS: u32 = 10_000;
@@ -525,9 +534,9 @@ impl Navi {
             Some(_) => route_state(picked, &self.route.roads),
             None => route_state(picked, &SlotRoads::default()),
         };
-        let foggy = n::current_weather() == FOGGY;
+        let weather = weather(n::current_weather());
         let highway = is_highway(&self.street);
-        let step = self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, foggy, highway });
+        let step = self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, weather, highway });
         for d in &step.dropped {
             log!("DROP gt={now} {}", cue_text(d));
         }

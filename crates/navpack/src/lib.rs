@@ -78,6 +78,8 @@ events! {
     SteepGrade = "steep_grade",
     /// Fog set in while driving.
     Fog = "fog",
+    /// Rain set in while driving, so the road is slippery.
+    Rain = "rain",
     /// The car is above the speed limit for its road.
     Speeding = "speeding",
     /// A signal-controlled junction ahead has a red-light camera.
@@ -173,6 +175,8 @@ pub mod phrase {
     /// "안전운전을 시작합니다".
     pub const SAFE_DRIVING: u16 = 9001;
     pub const FOG: u16 = 1003;
+    /// "미끄러운 도로입니다. 서행하세요".
+    pub const SLIPPERY_ROAD: u16 = 1005;
     /// Same line as `FOG`, recorded again.
     pub const FOG_AGAIN: u16 = 1031;
     pub const RED_LIGHT_CAMERA: u16 = 1090;
@@ -276,6 +280,7 @@ pub mod phrase {
         STEEP_GRADE,
         FOG,
         FOG_AGAIN,
+        SLIPPERY_ROAD,
         RED_LIGHT_CAMERA,
         LEFT_LANES,
         RIGHT_LANES,
@@ -462,6 +467,7 @@ fn notice(has: &impl Fn(u16) -> bool, event: Event, detail: Detail) -> Option<u1
         Event::Speeding => first(has, &[CHECK_SPEED_LIMIT]),
         Event::SharpCurve => first(has, &[SHARP_CURVE]),
         Event::Fog => first(has, &[FOG, FOG_AGAIN]),
+        Event::Rain => first(has, &[SLIPPERY_ROAD]),
         Event::LaneLeft => lane(LEFT_LANES),
         Event::LaneRight => lane(RIGHT_LANES),
         Event::ContinueStraight => first(has, &[STRAIGHT_TO_NEXT, STRAIGHT, STRAIGHT_LANE]),
