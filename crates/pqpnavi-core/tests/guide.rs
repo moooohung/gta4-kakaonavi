@@ -1212,6 +1212,44 @@ fn a_route_the_game_moves_onto_the_next_lane_is_no_reroute() {
 }
 
 #[test]
+fn a_turn_announced_before_a_detour_is_announced_again_after_the_reroute() {
+    // From a GTA 6 run: past the cue of a turn the car left the route, the game rerouted it back, and the turn
+    // got no cue on the way back to it.
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 300.0)]);
+    let back = 17;
+    let mut detour = trimmed(&route, back);
+    detour.points.splice(0..0, [[15.0, 330.0, 0.0], [7.0, 335.0, 0.0]]);
+    detour.roads.splice(0..0, [RoadPoint::default(); 2]);
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..60_000).step_by(TICK_MS as usize) {
+        let off = (30_000..33_000).contains(&t);
+        let (pos, shown) = match off {
+            true => ([15.0, 330.0, 0.0], detour.clone()),
+            false => ([0.0, along, 0.0], trimmed(&route, (along / STEP_M) as usize)),
+        };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos,
+            heading_deg: 0.0,
+            speed: 12.0,
+            route: RouteState::Ready(shown),
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
+        if !off && along < 330.0 || t >= 33_000 {
+            along += 12.0 * TICK_MS as f32 / 1000.0;
+        }
+    }
+    assert!(said.iter().any(|s| s.1 == Event::Recompute), "{said:?}");
+    assert!(said.iter().any(|s| s.1 == Event::TurnLeft && s.2.is_none() && s.0 < 30_000), "{said:?}");
+    assert!(said.iter().any(|s| s.1 == Event::TurnLeft && s.2.is_none() && s.0 >= 30_000), "{said:?}");
+}
+
+#[test]
 fn a_turn_cue_cuts_a_long_recompute_cue() {
     // From a GTA 6 run: a 9.9 s recompute cue played to its end while three left-turn cues went late.
     let route = build(&[leg(0.0, 120.0), turn(90.0, 300.0)]);
