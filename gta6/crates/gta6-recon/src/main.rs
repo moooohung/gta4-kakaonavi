@@ -38,6 +38,8 @@ fn main() {
         "str-xrefs" => cmd_str_xrefs(&dir, &args[1..]),
         "disp" => cmd_disp(&dir, &args[1..]),
         "lsns-match" => cmd_lsns_match(&dir, &args[1], &args[2]),
+        "nodes-dump" => cmd_nodes_dump(&dir, &args[1]),
+        "map-check" => cmd_map_check(&dir, &args[1], &args[2..]),
         "rpf-find-hash" => {
             let archives: Vec<&str> = args[1].split(',').collect();
             let dump = std::env::var("RECON_DUMP_DIR").ok();
@@ -842,6 +844,255 @@ fn le_u64(b: &[u8], off: usize) -> u64 {
 
 fn le_f32(b: &[u8], off: usize) -> f32 {
     f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+/// One road node from `levels.rpf/#1456`, with what its links say about the road.
+struct RoadNode {
+    addr: u32,
+    pos: [f32; 3],
+    flags: u32,
+    class: u8,
+    street: u32,
+    links: u8,
+    /// Most lanes any of its links has in one direction.
+    lanes: u8,
+}
+
+/// Every node of every `nodes%d` region file (layout in docs/gta6-evidence.md 2.1).
+fn read_road_nodes(dir: &Path) -> Vec<RoadNode> {
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let regions: std::collections::HashMap<u32, u32> =
+        (0..4800u32).map(|id| (rpf9::joaat(&format!("nodes{id}")), id)).collect();
+    let mut f = std::fs::File::open(dir.join("levels.rpf")).expect("open levels.rpf");
+    let len = f.metadata().expect("meta").len();
+    let (_, top, _) = rpf9::open_toc_at(&mut f, 0, len, &crypto).expect("levels toc");
+    let nodes_rpf = top.into_iter().find(|e| e.index == 1456).expect("levels/#1456");
+    let (_, entries, _) = rpf9::open_toc_at(&mut f, nodes_rpf.offset, nodes_rpf.size, &crypto).expect("#1456 toc");
+    let mut out = Vec::new();
+    for e in &entries {
+        if !e.name_hash.is_some_and(|h| regions.contains_key(&h)) {
+            continue;
+        }
+        let Ok(raw) = rpf9::read_entry_from_file(&mut f, e) else { continue };
+        if raw.len() < 0x50 {
+            continue;
+        }
+        let Some(desc) = le_u64(&raw, 0x38).checked_sub(0x5000_0000).map(|v| v as usize) else { continue };
+        let table = le_u64(&raw, 0x08).checked_sub(0x5000_0000).map_or(raw.len(), |v| v as usize);
+        let (mut nodes, mut links) = (None, None);
+        let mut off = desc;
+        while off + 16 <= table.min(raw.len()) {
+            let (h, sz, ptr) = (le_u32(&raw, off), le_u32(&raw, off + 4) as usize, le_u64(&raw, off + 8));
+            if let Some(p) = ptr.checked_sub(0x5000_0000).map(|v| v as usize)
+                && p + sz <= raw.len()
+            {
+                match h {
+                    0xa2a1_07f9 => nodes = Some((p, sz / 0x34)),
+                    0x7177_e247 => links = Some((p, sz / 0x20)),
+                    _ => {}
+                }
+            }
+            off += 16;
+        }
+        let Some((n_off, n_cnt)) = nodes else { continue };
+        let (l_off, l_cnt) = links.unwrap_or((0, 0));
+        for i in 0..n_cnt {
+            let no = n_off + i * 0x34;
+            let base = i16::from_le_bytes([raw[no + 0x26], raw[no + 0x27]]);
+            let count = raw[no + 0x2c];
+            let lanes = (0..count as usize)
+                .filter_map(|k| usize::try_from(base).ok().map(|b| b + k))
+                .filter(|&li| li < l_cnt)
+                .map(|li| raw[l_off + li * 0x20 + 0x1a].max(raw[l_off + li * 0x20 + 0x1b]))
+                .max()
+                .unwrap_or(0);
+            out.push(RoadNode {
+                addr: le_u32(&raw, no + 0x14),
+                pos: [le_f32(&raw, no), le_f32(&raw, no + 4), le_f32(&raw, no + 8)],
+                flags: le_u32(&raw, no + 0x0c),
+                class: raw[no + 0x2b],
+                street: le_u32(&raw, no + 0x20),
+                links: count,
+                lanes,
+            });
+        }
+    }
+    out
+}
+
+/// Writes every road node as a TSV row.
+fn cmd_nodes_dump(dir: &Path, out_path: &str) {
+    use std::io::Write;
+    let nodes = read_road_nodes(dir);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out_path).expect("create"));
+    writeln!(w, "addr\tx\ty\tz\tflags\tclass\tstreet\tlinks\tlanes").unwrap();
+    for n in &nodes {
+        writeln!(
+            w,
+            "{:08x}\t{:.2}\t{:.2}\t{:.2}\t{:08x}\t{}\t{:08x}\t{}\t{}",
+            n.addr, n.pos[0], n.pos[1], n.pos[2], n.flags, n.class, n.street, n.links, n.lanes
+        )
+        .unwrap();
+    }
+    println!("{} nodes -> {out_path}", nodes.len());
+}
+
+/// Open GTA 6 Map's stated transform from its map units (0..1024) to game metres.
+fn map_to_game(x: f64, y: f64) -> [f64; 2] {
+    [x * 32.0 - 16384.0, 16384.0 - y * 32.0]
+}
+
+/// Nearest-node lookup on a 64 m grid.
+struct NodeGrid<'a> {
+    nodes: &'a [RoadNode],
+    cells: std::collections::HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl<'a> NodeGrid<'a> {
+    const CELL: f64 = 64.0;
+
+    fn new(nodes: &'a [RoadNode]) -> Self {
+        let mut cells: std::collections::HashMap<(i32, i32), Vec<usize>> = Default::default();
+        for (i, n) in nodes.iter().enumerate() {
+            cells.entry(Self::key(n.pos[0] as f64, n.pos[1] as f64)).or_default().push(i);
+        }
+        NodeGrid { nodes, cells }
+    }
+
+    fn key(x: f64, y: f64) -> (i32, i32) {
+        ((x / Self::CELL).floor() as i32, (y / Self::CELL).floor() as i32)
+    }
+
+    /// The nearest node within `max` metres (2D) that `keep` accepts, and its distance.
+    fn nearest(&self, p: [f64; 2], max: f64, keep: impl Fn(&RoadNode) -> bool) -> Option<(usize, f64)> {
+        let (cx, cy) = Self::key(p[0], p[1]);
+        let r = (max / Self::CELL).ceil() as i32;
+        let mut best: Option<(usize, f64)> = None;
+        for gx in cx - r..=cx + r {
+            for gy in cy - r..=cy + r {
+                for &i in self.cells.get(&(gx, gy)).into_iter().flatten() {
+                    let n = &self.nodes[i];
+                    let d = ((n.pos[0] as f64 - p[0]).powi(2) + (n.pos[1] as f64 - p[1]).powi(2)).sqrt();
+                    if d <= max && keep(n) && best.is_none_or(|(_, b)| d < b) {
+                        best = Some((i, d));
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Checks the Open GTA 6 Map transform against the game's road nodes, then snaps that map's named places, route
+/// shields and the requested points to nodes. `map_dir` holds its roads.json, routes.json and places.json.
+fn cmd_map_check(dir: &Path, map_dir: &str, points: &[String]) {
+    use serde_json::Value;
+    let nodes = read_road_nodes(dir);
+    let grid = NodeGrid::new(&nodes);
+    println!("game nodes: {}", nodes.len());
+    let read = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(Path::new(map_dir).join(name)).expect(name)).expect(name)
+    };
+    let roads = read("roads.json");
+    let mut by_kind: std::collections::BTreeMap<String, Vec<[f64; 2]>> = Default::default();
+    for f in roads["features"].as_array().expect("features") {
+        let kind = f["properties"]["kind"].as_str().unwrap_or("?").to_owned();
+        let coords = f["geometry"]["coordinates"].as_array().cloned().unwrap_or_default();
+        let pts = by_kind.entry(kind).or_default();
+        for c in coords.iter().step_by(4) {
+            if let (Some(x), Some(y)) = (c[0].as_f64(), c[1].as_f64()) {
+                pts.push([x, y]);
+            }
+        }
+    }
+    let stats = |pts: &[[f64; 2]], shift: [f64; 2], keep: &dyn Fn(&RoadNode) -> bool| -> (f64, f64, f64) {
+        let mut ds: Vec<f64> = pts
+            .iter()
+            .map(|&[x, y]| {
+                let g = map_to_game(x, y);
+                grid.nearest([g[0] + shift[0], g[1] + shift[1]], 200.0, keep).map_or(200.0, |(_, d)| d)
+            })
+            .collect();
+        ds.sort_by(f64::total_cmp);
+        let within = |m: f64| ds.iter().filter(|&&d| d <= m).count() as f64 / ds.len().max(1) as f64;
+        (ds[ds.len() / 2], within(16.0), within(32.0))
+    };
+    let any = |_: &RoadNode| true;
+    let multi = |n: &RoadNode| n.lanes >= 2;
+    for (kind, pts) in &by_kind {
+        let (med, w16, w32) = stats(pts, [0.0, 0.0], &any);
+        let (mmed, mw16, mw32) = stats(pts, [0.0, 0.0], &multi);
+        println!(
+            "{kind:8} {:6} vertices: nearest node median {med:.1} m, within 16 m {:.1}%, within 32 m {:.1}% | nearest multi-lane node median {mmed:.1} m, within 16 m {:.1}%, within 32 m {:.1}%",
+            pts.len(),
+            w16 * 100.0,
+            w32 * 100.0,
+            mw16 * 100.0,
+            mw32 * 100.0
+        );
+    }
+    if let Some(hw) = by_kind.get("highway") {
+        println!("highway vertices against shifted transforms (median m to the nearest multi-lane node):");
+        for sx in [-64.0, -32.0, 0.0, 32.0, 64.0] {
+            let row: Vec<String> = [-64.0, -32.0, 0.0, 32.0, 64.0]
+                .iter()
+                .map(|&sy| format!("{:6.1}", stats(hw, [sx, sy], &multi).0))
+                .collect();
+            println!("  dx={sx:+5}: dy=-64..+64 {}", row.join(" "));
+        }
+        let flipped: Vec<[f64; 2]> = hw.iter().map(|&[x, y]| [x, 1024.0 - y]).collect();
+        println!("  y flipped (control): median {:.1} m", stats(&flipped, [0.0, 0.0], &multi).0);
+    }
+    let snap = |label: &str, x: f64, y: f64| {
+        let g = map_to_game(x, y);
+        let line = |name: &str, hit: Option<(usize, f64)>| match hit {
+            Some((i, d)) => {
+                let n = &nodes[i];
+                format!(
+                    "{name} {:08x} ({:.1},{:.1},{:.1}) {d:.0} m lanes={} links={} class={} flags={:08x} street={:08x}",
+                    n.addr, n.pos[0], n.pos[1], n.pos[2], n.lanes, n.links, n.class, n.flags, n.street
+                )
+            }
+            None => format!("{name} none within 400 m"),
+        };
+        println!(
+            "{label} map=({x:.1},{y:.1}) game=({:.0},{:.0}) | {} | {}",
+            g[0],
+            g[1],
+            line("node", grid.nearest(g, 400.0, any)),
+            line("multi-lane", grid.nearest(g, 400.0, multi))
+        );
+    };
+    println!("route shields:");
+    for r in read("routes.json").as_array().expect("routes") {
+        snap(
+            &format!("  {} {}", r["ref"].as_str().unwrap_or("?"), r["kind"].as_str().unwrap_or("?")),
+            r["x"].as_f64().unwrap_or(0.0),
+            r["y"].as_f64().unwrap_or(0.0),
+        );
+    }
+    println!("places (transport, safehouse):");
+    for p in read("places.json").as_array().expect("places") {
+        if matches!(p["kind"].as_str(), Some("transport" | "safehouse")) {
+            snap(
+                &format!(
+                    "  {} {:?} [{}]",
+                    p["id"].as_str().unwrap_or("?"),
+                    p["name"].as_str().unwrap_or("?"),
+                    p["area"].as_str().unwrap_or("")
+                ),
+                p["x"].as_f64().unwrap_or(0.0),
+                p["y"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    println!("requested points (game x,y):");
+    for p in points {
+        let v: Vec<f64> = p.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if let [gx, gy] = v[..] {
+            snap(&format!("  {p}"), (gx + 16384.0) / 32.0, (16384.0 - gy) / 32.0);
+        }
+    }
 }
 
 fn cmd_nodes_stats(dir: &Path, gxt_tsv: Option<&str>) {
