@@ -24,9 +24,11 @@ pub struct Slot {
 /// One entry of a slot's turn table, as the game stores it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GameTurn {
-    /// The last route point before the maneuver's junction, which is the next point (evidence 7.8).
+    /// With flag 2, the last route point before the maneuver's junction, which is the next point (evidence 7.8).
+    /// With flag 1, the junction point itself: once the car reaches it the game drops the point before it from the
+    /// route and lists the entry at 0 (evidence 7.7).
     pub index: u32,
-    /// 0 marks the entry invalid.
+    /// 0 marks the entry invalid; 2 lists it ahead of its junction, 1 at it.
     pub flag: u32,
     /// 0: no instruction (straight on); 2, 4, 5: turns not told apart yet; 3: keeping to one side at a fork or
     /// exit (13° at most); 6: a U-turn; 7: the destination (evidence 7.7).
@@ -51,7 +53,8 @@ impl GameTurn {
             2 => Side::Left,
             _ => return None,
         };
-        Some(GivenTurn { index: (self.index as usize + 1).checked_sub(from)?, kind, side })
+        let junction = self.index as usize + usize::from(self.flag != 1);
+        Some(GivenTurn { index: junction.checked_sub(from)?, kind, side })
     }
 }
 
@@ -287,6 +290,14 @@ mod tests {
         let (turn, keep, back) = (Some(TurnKind::Turn), Some(TurnKind::Keep), Some(TurnKind::UTurn));
         assert_eq!([2, 3, 4, 5, 6].map(kind), [turn, keep, turn, turn, back]);
         assert_eq!([0, 1, 7, 8].map(kind), [None; 4]);
+    }
+
+    #[test]
+    fn a_turn_the_car_has_reached_stays_at_its_junction_point() {
+        let at = |index, flag| GameTurn { index, flag, maneuver: 4, side: 2 }.given(0).map(|t| t.index);
+        // Ahead, the entry names the point before the junction; at the junction the game names that point itself.
+        assert_eq!(at(0, 2), Some(1));
+        assert_eq!(at(0, 1), Some(0));
     }
 
     /// A slot laid out in this process's memory as the game lays it out: `points` and a turn table of `turns`
