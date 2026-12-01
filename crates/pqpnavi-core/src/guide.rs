@@ -110,7 +110,8 @@ const CAMERA_SHARE: f64 = 0.35;
 const MOVING_MIN_SPEED: f32 = 2.0;
 /// Lane guidance needs at least this many lanes in the route's direction before the maneuver.
 const LANE_GUIDANCE_MIN_LANES: u8 = 2;
-const FOG_REPEAT_MS: u32 = 600_000;
+/// A weather's warning is said again only this long after the last one.
+const WEATHER_REPEAT_MS: u32 = 600_000;
 const OFF_ROUTE_M: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -374,9 +375,29 @@ pub struct Snapshot {
     pub heading_deg: f32,
     pub speed: f32,
     pub route: RouteState,
-    pub foggy: bool,
+    pub weather: Weather,
     /// The street of the road node nearest the car is a highway; the speed limit off the route.
     pub highway: bool,
+}
+
+/// The weather, as far as driving in it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Weather {
+    #[default]
+    Clear,
+    /// Rain or drizzle: the road is wet.
+    Rain,
+    Fog,
+}
+
+impl Weather {
+    fn warning(self) -> Option<Event> {
+        match self {
+            Weather::Clear => None,
+            Weather::Rain => Some(Event::Rain),
+            Weather::Fog => Some(Event::Fog),
+        }
+    }
 }
 
 /// Speed limits in m/s, by whether the street is a highway. The game posts none, so they are settings.
@@ -1004,7 +1025,7 @@ pub struct Guide {
     arrived: bool,
     played: HashSet<Key>,
     announcement: Option<Announcement>,
-    /// Fog and speeding warnings.
+    /// Weather and speeding warnings.
     notices: Vec<Announcement>,
     wrong_way_since: Option<u32>,
     wrong_way_said: bool,
@@ -1019,8 +1040,10 @@ pub struct Guide {
     /// The next maneuver seen last step, to notice when the car passed it.
     next_maneuver: Option<Key>,
     continue_since: Option<u32>,
-    was_foggy: bool,
-    fog_said: Option<u32>,
+    /// The weather at the last step, clear on foot.
+    weather_was: Weather,
+    /// When each weather was last warned of.
+    weather_said: Vec<(Weather, u32)>,
     speeding_since: Option<u32>,
     speeding_said: Option<u32>,
     /// The car has moved off since the player got in.
@@ -1062,8 +1085,8 @@ impl Guide {
             forks_into: Vec::new(),
             next_maneuver: None,
             continue_since: None,
-            was_foggy: false,
-            fog_said: None,
+            weather_was: Weather::Clear,
+            weather_said: Vec::new(),
             speeding_since: None,
             speeding_said: None,
             moved_off: false,
@@ -1512,13 +1535,17 @@ impl Guide {
                     candidates = self.route_candidates(route, s, &mut step);
                 }
             }
-            if s.foggy && !self.was_foggy && self.fog_said.is_none_or(|t| now.wrapping_sub(t) >= FOG_REPEAT_MS) {
-                self.fog_said = Some(now);
-                self.notice(Event::Fog, now);
+            if let Some(event) = s.weather.warning()
+                && s.weather != self.weather_was
+                && self.weather_said.iter().all(|&(w, t)| w != s.weather || now.wrapping_sub(t) >= WEATHER_REPEAT_MS)
+            {
+                self.weather_said.retain(|&(w, _)| w != s.weather);
+                self.weather_said.push((s.weather, now));
+                self.notice(event, now);
             }
             self.check_speed(s);
         }
-        self.was_foggy = s.foggy && s.driving;
+        self.weather_was = if s.driving { s.weather } else { Weather::Clear };
 
         if let Some(a) = self.announcement.take() {
             // The start greeting belongs to the route, not to a moment, so it waits out cues that came first.

@@ -6,7 +6,7 @@ use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
     CameraMode, Crossing, Fork, GivenFork, GivenLane, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions,
     Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, Structure, Toll, TurnKind,
-    V3, has_camera, highway_by_name, is_highway,
+    V3, Weather, has_camera, highway_by_name, is_highway,
     is_highway_with, maneuvers,
 };
 
@@ -21,7 +21,7 @@ fn book_ms(ms: u32, missing: &[u16]) -> Phrasebook {
         .chain(300..=353)
         .chain(400..=449)
         .chain(900..=907)
-        .chain([1001, 1003, 1010, 1013, 1090, 2101, 2102, 2106, 9001, 9005, 9006])
+        .chain([1001, 1003, 1005, 1010, 1013, 1090, 2101, 2102, 2106, 9001, 9005, 9006])
         .chain(2200..=2209)
         .filter(|id| !missing.contains(id))
         .map(|id| (id, ms))
@@ -87,7 +87,8 @@ fn build(legs: &[Leg]) -> Route {
 
 struct Drive {
     speed: f32,
-    foggy_after_m: Option<f32>,
+    /// The weather turns to this once the car is this far along.
+    weather_after: Option<(Weather, f32)>,
     /// The road node nearest the car is on a highway.
     highway: bool,
 }
@@ -95,7 +96,7 @@ struct Drive {
 const CITY: Drive = at(12.0);
 
 const fn at(speed: f32) -> Drive {
-    Drive { speed, foggy_after_m: None, highway: false }
+    Drive { speed, weather_after: None, highway: false }
 }
 
 fn limits() -> Limits {
@@ -165,7 +166,7 @@ fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
             heading_deg,
             speed: d.speed,
             route: if a < total { RouteState::Ready(trimmed(route, k)) } else { RouteState::None },
-            foggy: d.foggy_after_m.is_some_and(|m| a >= m),
+            weather: d.weather_after.filter(|&(_, m)| a >= m).map_or(Weather::Clear, |(w, _)| w),
             highway: d.highway,
         };
         if let Some(s) = guide.step(&snap).say {
@@ -610,12 +611,49 @@ fn gentle_bend_is_no_sharp_curve() {
 }
 
 #[test]
-fn fog_setting_in_is_announced_once() {
+fn fog_or_rain_setting_in_is_announced_once() {
     let route = build(&[leg(0.0, 1_500.0)]);
-    let said = drive(&route, &book(&[]), Drive { foggy_after_m: Some(300.0), ..at(12.0) });
-    let fog: Vec<f32> = said.iter().filter(|(_, s)| s.event == Event::Fog).map(|(a, _)| *a).collect();
-    assert_eq!(fog.len(), 1, "{fog:?}");
-    assert!(fog[0] >= 300.0);
+    for (weather, event, phrase) in
+        [(Weather::Fog, Event::Fog, phrase::FOG), (Weather::Rain, Event::Rain, phrase::SLIPPERY_ROAD)]
+    {
+        let said = drive(&route, &book(&[]), Drive { weather_after: Some((weather, 300.0)), ..at(12.0) });
+        let warned: Vec<f32> = said.iter().filter(|(_, s)| s.event == event).map(|(a, _)| *a).collect();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0] >= 300.0);
+        assert_eq!(phrases(&said, event), [vec![phrase]]);
+    }
+}
+
+/// When (s after the start) the guide warned of the weather while a car without a route drove through
+/// `weather(s)` for `seconds`.
+fn weather_warnings(seconds: u32, weather: impl Fn(u32) -> Weather) -> Vec<(u32, Event)> {
+    let mut guide = Guide::new(book(&[]), limits());
+    (0..seconds * 1_000)
+        .step_by(TICK_MS as usize)
+        .filter_map(|t| {
+            let snap = Snapshot {
+                time_ms: 1_000 + t,
+                driving: true,
+                pos: [0.0; 3],
+                heading_deg: 0.0,
+                speed: 10.0,
+                route: RouteState::None,
+                weather: weather(t / 1_000),
+                highway: false,
+            };
+            guide.step(&snap).say.filter(|s| matches!(s.event, Event::Fog | Event::Rain)).map(|s| (t / 1_000, s.event))
+        })
+        .collect()
+}
+
+#[test]
+fn each_weather_is_warned_of_again_only_10_minutes_after_its_last_warning() {
+    let said = weather_warnings(700, |s| match s {
+        10..20 | 40..50 | 650.. => Weather::Rain,
+        60..70 => Weather::Fog,
+        _ => Weather::Clear,
+    });
+    assert_eq!(said, [(10, Event::Rain), (60, Event::Fog), (650, Event::Rain)]);
 }
 
 /// When (ms after the start) the guide warned of speeding while a car without a route drove for 10 s at
@@ -633,7 +671,7 @@ fn speeding_warnings(street: &str, book: &Phrasebook, speed: impl Fn(u32) -> f32
                 heading_deg: 0.0,
                 speed: speed(t),
                 route: RouteState::None,
-                foggy: false,
+                weather: Weather::Clear,
                 highway: is_highway(street),
             };
             guide.step(&snap).say.filter(|s| s.event == Event::Speeding).map(|s| {
@@ -694,7 +732,7 @@ fn safe_starts(ticks: &[(bool, f32, bool)]) -> Vec<u32> {
                 heading_deg: 0.0,
                 speed,
                 route: if routed { RouteState::Ready(route.clone()) } else { RouteState::None },
-                foggy: false,
+                weather: Weather::Clear,
                 highway: false,
             };
             guide.step(&snap).say.filter(|s| s.event == Event::SafeStart).map(|s| {
@@ -810,7 +848,7 @@ fn standing_car_gets_no_camera_warning() {
             heading_deg: 0.0,
             speed: 0.0,
             route: RouteState::Ready(route.clone()),
-            foggy: false,
+            weather: Weather::Clear,
             highway: false,
         };
         guide.step(&snap).say.is_some_and(|s| s.event == Event::RedLightCamera)
@@ -997,7 +1035,7 @@ fn greeting_drive(remaining_m: f32, greeting_ms: u32, speed: impl Fn(u32) -> f32
             heading_deg: 0.0,
             speed: speed(t),
             route: RouteState::Ready(ahead),
-            foggy: false,
+            weather: Weather::Clear,
             highway: false,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
@@ -1094,7 +1132,7 @@ fn facing_away(start_ms: u32, ms: u32) -> Vec<(u32, Event)> {
             heading_deg: 180.0,
             speed: 5.0,
             route: RouteState::Ready(route.clone()),
-            foggy: false,
+            weather: Weather::Clear,
             highway: false,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
@@ -1134,7 +1172,7 @@ fn a_turn_cue_cuts_a_long_recompute_cue() {
             heading_deg: 0.0,
             speed,
             route: RouteState::Ready(ahead),
-            foggy: false,
+            weather: Weather::Clear,
             highway: false,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
@@ -1165,7 +1203,7 @@ fn start_cue_survives_a_wrong_way_warning_the_voice_cannot_say() {
             heading_deg: 180.0,
             speed: 5.0,
             route: RouteState::Ready(route.clone()),
-            foggy: false,
+            weather: Weather::Clear,
             highway: false,
         };
         said.extend(guide.step(&snap).say.map(|s| s.event));
@@ -1196,7 +1234,7 @@ fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideCo
             heading_deg,
             speed: d.speed,
             route: if a < total { RouteState::Ready(trimmed(route, k)) } else { RouteState::None },
-            foggy: d.foggy_after_m.is_some_and(|m| a >= m),
+            weather: d.weather_after.filter(|&(_, m)| a >= m).map_or(Weather::Clear, |(w, _)| w),
             highway: d.highway,
         };
         if let Some(s) = guide.step(&snap).say {
