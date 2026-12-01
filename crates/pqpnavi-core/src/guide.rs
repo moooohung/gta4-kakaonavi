@@ -142,7 +142,7 @@ pub struct Route {
     /// The road at each point; points past its end are plain road.
     pub roads: Vec<RoadPoint>,
     pub crossings: Vec<Crossing>,
-    /// Traffic lights the route reaches.
+    /// Traffic lights or camera sites the route reaches.
     pub signals: Vec<Landmark>,
     /// Toll booth sites the route passes, each once.
     pub tolls: Vec<Landmark>,
@@ -214,7 +214,13 @@ impl Limits {
 /// Whether the street named `name` (English) gets the highway speed limit: one of Liberty City's freeways, or
 /// a highway by its words.
 pub fn is_highway(name: &str) -> bool {
-    FREEWAYS.contains(&name) || highway_by_name(name)
+    is_highway_with(name, &FREEWAYS)
+}
+
+/// Whether the street named `name` (English) gets the highway speed limit: one of `freeways`, or a highway by
+/// the Crime and Consequence word rules (excluding names ending in a street type).
+pub fn is_highway_with(name: &str, freeways: &[&str]) -> bool {
+    freeways.contains(&name) || highway_by_name(name)
 }
 
 /// Whether a street named `name` is a highway by its words: Crime and Consequence's rule (its .NET `\b` word
@@ -254,6 +260,43 @@ pub const CITY_STAGES: &[u32] = &[550, 330];
 const CONTEXT_STAGES: &[u32] = &[330];
 /// A sharp curve gets one warning ahead of it.
 const CURVE_STAGES: &[u32] = &[200];
+
+/// Distance stages in metres for a game map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stages {
+    pub fast: &'static [u32],
+    pub city: &'static [u32],
+    pub context: &'static [u32],
+    pub curve: &'static [u32],
+}
+
+impl Stages {
+    pub const GTA4: Stages =
+        Stages { fast: FAST_STAGES, city: CITY_STAGES, context: CONTEXT_STAGES, curve: CURVE_STAGES };
+}
+
+/// How red-light/speed cameras are sourced along a route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraMode {
+    /// GTA IV (Crime and Consequence): filter `route.signals` through `has_camera(pos)`.
+    SignalsByCell,
+    /// Real map cameras only: announce every landmark in `route.signals` directly and ignore `has_camera`.
+    ExplicitOnly,
+}
+
+/// Configuration for [`Guide::with_config`].
+#[derive(Clone, Copy, Debug)]
+pub struct GuideConfig {
+    pub limits: Limits,
+    pub stages: Stages,
+    pub camera_mode: CameraMode,
+}
+
+impl GuideConfig {
+    pub fn gta4(limits: Limits) -> GuideConfig {
+        GuideConfig { limits, stages: Stages::GTA4, camera_mode: CameraMode::SignalsByCell }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Say {
@@ -465,6 +508,11 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
 /// Road contexts on the route in route order: sharp curves, tunnels, overpasses, underpasses, red-light
 /// cameras and toll booths.
 pub fn contexts(route: &Route) -> Vec<Point> {
+    contexts_with(route, CameraMode::SignalsByCell)
+}
+
+/// Road contexts on the route in route order, using `camera_mode` to determine camera warnings.
+pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
     let p = &route.points;
     let cum = cumulative(p);
     let mut out = Vec::new();
@@ -476,8 +524,10 @@ pub fn contexts(route: &Route) -> Vec<Point> {
         Point { node: l.at, ahead_m: (cum[l.seg + 1] - cum[l.seg]) * t, ..point(l.seg, event) }
     };
     let on_route = |l: &&Landmark| l.seg + 1 < p.len();
-    for s in route.signals.iter().filter(on_route).filter(|s| has_camera(s.at)) {
-        out.push(place(s, Event::RedLightCamera));
+    for s in route.signals.iter().filter(on_route) {
+        if camera_mode == CameraMode::ExplicitOnly || has_camera(s.at) {
+            out.push(place(s, Event::RedLightCamera));
+        }
     }
     for t in route.tolls.iter().filter(on_route) {
         out.push(place(t, Event::Toll));
@@ -651,6 +701,8 @@ struct Pair {
 pub struct Guide {
     book: Phrasebook,
     limits: Limits,
+    stages: Stages,
+    camera_mode: CameraMode,
     busy_until: u32,
     /// When the audio of the last cue ends, before the pause that follows it.
     speaking_until: u32,
@@ -688,9 +740,15 @@ pub struct Guide {
 
 impl Guide {
     pub fn new(book: Phrasebook, limits: Limits) -> Guide {
+        Guide::with_config(book, GuideConfig::gta4(limits))
+    }
+
+    pub fn with_config(book: Phrasebook, config: GuideConfig) -> Guide {
         Guide {
             book,
-            limits,
+            limits: config.limits,
+            stages: config.stages,
+            camera_mode: config.camera_mode,
             busy_until: 0,
             speaking_until: 0,
             dest: None,
@@ -955,11 +1013,11 @@ impl Guide {
     }
 
     /// The stages of a maneuver at route point `index`, and whether it gets a cue right before it.
-    fn maneuver_stages(route: &Route, event: Event, index: usize) -> (&'static [u32], bool) {
+    fn maneuver_stages(&self, route: &Route, event: Event, index: usize) -> (&'static [u32], bool) {
         match event {
-            Event::Destination => (CITY_STAGES, false),
-            _ if route.fast(index) || route.fast(index.saturating_sub(1)) => (FAST_STAGES, true),
-            _ => (CITY_STAGES, true),
+            Event::Destination => (self.stages.city, false),
+            _ if route.fast(index) || route.fast(index.saturating_sub(1)) => (self.stages.fast, true),
+            _ => (self.stages.city, true),
         }
     }
 
@@ -1035,7 +1093,7 @@ impl Guide {
             }) {
                 self.played.insert(Key::new(m.node, m.event, None));
             }
-            let stages = Self::maneuver_stages(route, m.event, m.index);
+            let stages = self.maneuver_stages(route, m.event, m.index);
             out.extend(self.due(m.event, stages, rem, s.speed, m.node, (Rank::AtManeuver, Rank::Distance), step));
             self.maneuver_cue_in_m = self
                 .cues(m.event, stages.0, stages.1, rem, s.speed, m.node)
@@ -1054,7 +1112,7 @@ impl Guide {
                 if n.event.and_then().and_then(|e| self.utter(e, When::Now)).is_some() {
                     self.pair = Some(Pair { first: Key::new(m.node, m.event, None), then: **n, remaining: n_rem });
                 } else {
-                    let stages = Self::maneuver_stages(route, n.event, n.index);
+                    let stages = self.maneuver_stages(route, n.event, n.index);
                     out.extend(self.due(
                         n.event,
                         stages,
@@ -1067,15 +1125,15 @@ impl Guide {
                 }
             }
         }
-        for c in contexts(route) {
+        for c in contexts_with(route, self.camera_mode) {
             let rem = cum[c.index] + c.ahead_m - at.along_m;
             if rem <= 0.0 || (c.event == Event::RedLightCamera && s.speed < MOVING_MIN_SPEED) {
                 continue;
             }
             let stages = match c.event {
-                Event::SharpCurve => (CURVE_STAGES, false),
-                Event::RedLightCamera | Event::Toll => (CONTEXT_STAGES, false),
-                _ => (CONTEXT_STAGES, true),
+                Event::SharpCurve => (self.stages.curve, false),
+                Event::RedLightCamera | Event::Toll => (self.stages.context, false),
+                _ => (self.stages.context, true),
             };
             out.extend(self.due(
                 c.event,
@@ -1087,7 +1145,7 @@ impl Guide {
                 step,
             ));
         }
-        let stages = Self::maneuver_stages(route, Event::Destination, end);
+        let stages = self.maneuver_stages(route, Event::Destination, end);
         out.extend(self.due(
             Event::Destination,
             stages,
