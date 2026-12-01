@@ -665,7 +665,11 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
     };
     for (s, e) in runs(route, &cum, HIGHWAY_MIN_M, |i| route.fast(i)) {
         if s > 0 {
-            out.retain(|m| !(m.index <= s && cum[s] - cum[m.index] <= RAMP_M));
+            // A game's own turns name the ramp where they name it; the shape's ramp junctions lie just before.
+            match route.turns {
+                Some(_) => out.retain(|m| m.index != s),
+                None => out.retain(|m| !(m.index <= s && cum[s] - cum[m.index] <= RAMP_M)),
+            }
             let lanes = route.road(s).lanes;
             out.push(Point { index: s, node: p[s], event: Event::HighwayEnter, turn_deg: 0.0, lanes, ahead_m: 0.0 });
         }
@@ -676,9 +680,14 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
         {
             let turn = turn_at(route, j, DIRECTION_SPAN_M * 2.0);
             out.retain(|m| !(m.index >= j && m.index <= e));
+            let given = route.turns.iter().flatten().find(|t| (j..=e).contains(&t.index));
             let roads = groups.iter().position(|g| g.contains(&j)).and_then(|g| route.junctions.get(g));
-            let event =
-                roads.and_then(exit_event).unwrap_or(if turn > 0.0 { Event::ExitLeft } else { Event::ExitRight });
+            let left = match (given, roads.and_then(exit_event)) {
+                (Some(t), _) => t.side == Side::Left,
+                (None, Some(event)) => event == Event::ExitLeft,
+                (None, None) => turn > 0.0,
+            };
+            let event = if left { Event::ExitLeft } else { Event::ExitRight };
             out.push(Point { index: j, node: p[j], event, turn_deg: turn, lanes: route.road(j).lanes, ahead_m: 0.0 });
         }
     }
