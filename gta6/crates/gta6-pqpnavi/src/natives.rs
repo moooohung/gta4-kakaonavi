@@ -55,15 +55,47 @@ pub const GET_PLAYERS_LAST_VEHICLE: Command =
 /// through 0x1A5F680.
 pub const SET_PED_INTO_VEHICLE: Command =
     Command { name: "SET_PED_INTO_VEHICLE", rva: 0x4BF_A240, id: 0xEE3A_097B_6582_F6EB, id_at: 0x58 };
+/// `(ped reference, vehicle reference, position, f32 speed, i32 slot 7, (slot 8 unread), i32 driving style,
+/// f32 stop range, f32)`; 0x44DA850 asks 0x1945420 for the goto task that suits the vehicle's type (jump table
+/// 0x676FE80 on `[vehicle+0xFA]`; cars get the task with vtable 0x66BEB80, built by 0x18546A0). This is the
+/// road-following drive; the name is openrage's.
+pub const TASK_VEHICLE_DRIVE_TO_COORD: Command =
+    Command { name: "TASK_VEHICLE_DRIVE_TO_COORD", rva: 0x44C_9120, id: 0x9A62_8858_1D5D_55D0, id_at: 0x90 };
 /// `(ped reference, vehicle reference, position, f32 speed, i32 driving style, f32)`; 0x44D8FA0 fills vehicle
 /// mission parameters (target `+0x110`, style `+0x40`, default `0x104083`, cruise speed `+0xD4` when > 0) and
-/// gives the ped a vehicle task (0x5749280 under 0x1854450, 0x1B7E490).
-pub const TASK_VEHICLE_DRIVE_TO_COORD: Command =
-    Command { name: "TASK_VEHICLE_DRIVE_TO_COORD", rva: 0x44C_9870, id: 0xC310_1D11_E6A5_114E, id_at: 0x7C };
+/// always builds one task class (0x5749280, vtable 0x66BF460) whatever the vehicle. openrage names it
+/// `TASK_VEHICLE_GOTO_NAVMESH`.
+pub const TASK_VEHICLE_GOTO_NAVMESH: Command =
+    Command { name: "TASK_VEHICLE_GOTO_NAVMESH", rva: 0x44C_9870, id: 0xC310_1D11_E6A5_114E, id_at: 0x7C };
 /// `(ped reference, vehicle reference, f32 speed, i32 driving style, bool)`; 0x1B7E0E0 builds the same vehicle
 /// task with mission 7 (0x1B7E470) and no target.
 pub const TASK_VEHICLE_DRIVE_WANDER: Command =
     Command { name: "TASK_VEHICLE_DRIVE_WANDER", rva: 0x44C_9430, id: 0x62CC_82FF_B7FE_BD6A, id_at: 0x69 };
+/// `(u64 model key)`: adds a streaming request as a resource of the calling script (0x19477F0).
+pub const REQUEST_MODEL: Command =
+    Command { name: "REQUEST_MODEL", rva: 0x446_1060, id: 0x9DB9_03CF_05D7_01C5, id_at: 0x3C };
+/// `(u64 model key)` -> bool; 0x1B95E00 resolves the key (0xBF810) and checks the model's assets (0x4F16110),
+/// for a vehicle model also those of the model at `+0x3C8`.
+pub const HAS_MODEL_LOADED: Command =
+    Command { name: "HAS_MODEL_LOADED", rva: 0x446_95E0, id: 0x622A_2E49_ED7C_4747, id_at: 0x46 };
+/// `(u64 model key)` -> bool; 0x166AE10: the key resolves to a model id (0xBF810, else 0xE2A370).
+pub const IS_MODEL_VALID: Command =
+    Command { name: "IS_MODEL_VALID", rva: 0x445_F9B0, id: 0xF848_F103_C6D3_7271, id_at: 0x46 };
+/// `(u64 model key)` -> bool; 0x5E523C0: the model's type (`[info+0x99] & 7`) is 5, vehicle.
+pub const IS_MODEL_A_VEHICLE: Command =
+    Command { name: "IS_MODEL_A_VEHICLE", rva: 0x446_0540, id: 0xD218_24F5_CAB0_9D98, id_at: 0x46 };
+/// `(u64 model key)`; 0x4482280 removes the calling script's streaming resource for the model.
+pub const SET_MODEL_AS_NO_LONGER_NEEDED: Command =
+    Command { name: "SET_MODEL_AS_NO_LONGER_NEEDED", rva: 0x446_0770, id: 0xD742_B065_B526_9106, id_at: 0x3C };
+/// `(ped reference, i32 level)`; the reference is resolved as a ped (0x526E340), then 0x3E952C0. Level 0 clears.
+pub const SET_PLAYER_WANTED_LEVEL: Command =
+    Command { name: "SET_PLAYER_WANTED_LEVEL", rva: 0x3E9_1DB0, id: 0x88C9_7E5E_37D8_2C5F, id_at: 0x64 };
+/// `(i32 level)`; 0x3E960C0.
+pub const SET_MAX_WANTED_LEVEL: Command =
+    Command { name: "SET_MAX_WANTED_LEVEL", rva: 0x3E9_0B70, id: 0x11DC_91E6_D75B_42D3, id_at: 0x3B };
+/// `(entity reference, bool)`; 0x3C26990.
+pub const SET_ENTITY_INVINCIBLE: Command =
+    Command { name: "SET_ENTITY_INVINCIBLE", rva: 0x3C1_4370, id: 0x3BD9_0347_5A3C_78C9, id_at: 0x4D };
 
 /// The driving style the title's own drive tasks default to.
 pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
@@ -71,14 +103,23 @@ pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
 pub const SEAT_DRIVER: i32 = -1;
 pub const SEAT_ANY_FREE: i32 = -2;
 
-const COMMANDS: [Command; 7] = [
+const COMMANDS: [Command; 16] = [
     GET_PLAYER_PED,
     SET_ENTITY_COORDS,
     SET_WAYPOINT,
     GET_PLAYERS_LAST_VEHICLE,
     SET_PED_INTO_VEHICLE,
     TASK_VEHICLE_DRIVE_TO_COORD,
+    TASK_VEHICLE_GOTO_NAVMESH,
     TASK_VEHICLE_DRIVE_WANDER,
+    REQUEST_MODEL,
+    HAS_MODEL_LOADED,
+    IS_MODEL_VALID,
+    IS_MODEL_A_VEHICLE,
+    SET_MODEL_AS_NO_LONGER_NEEDED,
+    SET_PLAYER_WANTED_LEVEL,
+    SET_MAX_WANTED_LEVEL,
+    SET_ENTITY_INVINCIBLE,
 ];
 
 /// Where jobs run: the entry of `GET_PLAYER_PED`, which scripts call to reach the local player. Its first 14
@@ -452,9 +493,39 @@ impl OnScriptThread {
         self.call(SET_PED_INTO_VEHICLE, &mut args);
     }
 
+    /// The road-following drive. `speed` in m/s; `style` is a driving-style bit set (`DEFAULT_DRIVING_STYLE`);
+    /// `stop_m` is the stop range `[추정]`. Slot 7 is 0 (2 would add style bit `0x400`); slot 11 is -1, which
+    /// makes 0x44DA850 use its default.
+    pub fn task_vehicle_drive_to_coord(
+        &self,
+        ped: ScriptRef,
+        vehicle: ScriptRef,
+        to: [f32; 3],
+        speed: f32,
+        style: u32,
+        stop_m: f32,
+    ) {
+        let [v0, v1] = vector_slots(to);
+        let mut args = [
+            ped.0[0],
+            ped.0[1],
+            vehicle.0[0],
+            vehicle.0[1],
+            v0,
+            v1,
+            f32_slot(speed),
+            0,
+            0,
+            u64::from(style),
+            f32_slot(stop_m),
+            f32_slot(-1.0),
+        ];
+        self.call(TASK_VEHICLE_DRIVE_TO_COORD, &mut args);
+    }
+
     /// `speed` in m/s; `style` is a driving-style bit set (`DEFAULT_DRIVING_STYLE`); the last argument's use is
     /// unknown and passed as `arrive_m`.
-    pub fn task_vehicle_drive_to_coord(
+    pub fn task_vehicle_goto_navmesh(
         &self,
         ped: ScriptRef,
         vehicle: ScriptRef,
@@ -475,7 +546,65 @@ impl OnScriptThread {
             u64::from(style),
             f32_slot(arrive_m),
         ];
-        self.call(TASK_VEHICLE_DRIVE_TO_COORD, &mut args);
+        self.call(TASK_VEHICLE_GOTO_NAVMESH, &mut args);
+    }
+
+    fn model_query(&self, c: Command, model: u64) -> bool {
+        self.call(c, &mut [model])[0] & 0xFF != 0
+    }
+
+    pub fn request_model(&self, model: u64) {
+        self.call(REQUEST_MODEL, &mut [model]);
+    }
+
+    pub fn has_model_loaded(&self, model: u64) -> bool {
+        self.model_query(HAS_MODEL_LOADED, model)
+    }
+
+    pub fn is_model_valid(&self, model: u64) -> bool {
+        self.model_query(IS_MODEL_VALID, model)
+    }
+
+    pub fn is_model_a_vehicle(&self, model: u64) -> bool {
+        self.model_query(IS_MODEL_A_VEHICLE, model)
+    }
+
+    pub fn set_model_as_no_longer_needed(&self, model: u64) {
+        self.call(SET_MODEL_AS_NO_LONGER_NEEDED, &mut [model]);
+    }
+
+    pub fn set_player_wanted_level(&self, ped: ScriptRef, level: i32) {
+        self.call(SET_PLAYER_WANTED_LEVEL, &mut [ped.0[0], ped.0[1], u64::from(level.cast_unsigned())]);
+    }
+
+    pub fn set_max_wanted_level(&self, level: i32) {
+        self.call(SET_MAX_WANTED_LEVEL, &mut [u64::from(level.cast_unsigned())]);
+    }
+
+    pub fn set_entity_invincible(&self, entity: ScriptRef, on: bool) {
+        self.call(SET_ENTITY_INVINCIBLE, &mut [entity.0[0], entity.0[1], u64::from(on)]);
+    }
+
+    /// The script reference of a game entity, as the title's own handlers make one (0x2A6520(entity, &out, 2)).
+    fn script_ref(&self, entity: usize) -> ScriptRef {
+        let mut out = ScriptRef::default();
+        let make: unsafe extern "system" fn(usize, *mut ScriptRef, u32) =
+            unsafe { core::mem::transmute::<usize, _>(self.base + MAKE_SCRIPT_REF.rva) };
+        unsafe { make(entity, &raw mut out, 2) };
+        out
+    }
+
+    /// Submits a vehicle creation through the title's own request entry 0x4ABE250 and returns its request id and
+    /// status (5: accepted; the vehicle is built later by a job).
+    fn create_vehicle_request(&self, model: u64, at: [f32; 3], heading_rad: f32) -> (u32, i32) {
+        let mut request = VehicleRequest::new(model, at, heading_rad);
+        request.mods = request.inline_mods.as_ptr();
+        let callbacks = NoCallbacks([0; 12]);
+        let mut status = 0i32;
+        let create: unsafe extern "system" fn(*mut VehicleRequest, *const NoCallbacks, *mut i32) -> u32 =
+            unsafe { core::mem::transmute::<usize, _>(self.base + CREATE_VEHICLE_REQUEST.rva) };
+        let id = unsafe { create(&raw mut request, &raw const callbacks, &raw mut status) };
+        (id, status)
     }
 
     pub fn task_vehicle_drive_wander(&self, ped: ScriptRef, vehicle: ScriptRef, speed: f32, style: u32) {
@@ -509,6 +638,316 @@ pub fn call_teleport_and_set_waypoint(
         },
         timeout,
     )?
+}
+
+/// A model key: MurmurHash3 x64-128, seed 0, of the lower-case model name; the low 64 bits (h1). The title's
+/// hash 0x4F66DE0 uses the MurmurHash3 x64 constants; the algorithm and the key values in the tests are
+/// gta6master's (analysis/vehicle-model-catalog-scarlett.md).
+pub fn model_key(name: &str) -> u64 {
+    const C1: u64 = 0x87C3_7B91_1142_53D5;
+    const C2: u64 = 0x4CF5_AD43_2745_937F;
+    fn fmix(mut k: u64) -> u64 {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        k ^ (k >> 33)
+    }
+    let mix1 = |k: u64| k.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+    let mix2 = |k: u64| k.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+    let data: Vec<u8> = name.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    let (mut h1, mut h2) = (0u64, 0u64);
+    let (blocks, tail) = data.as_chunks::<16>();
+    for block in blocks {
+        let (k1, k2) = block.split_at(8);
+        h1 ^= mix1(u64::from_le_bytes(k1.try_into().unwrap_or_default()));
+        h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52DC_E729);
+        h2 ^= mix2(u64::from_le_bytes(k2.try_into().unwrap_or_default()));
+        h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5AB5);
+    }
+    let lane = |bytes: &[u8]| bytes.iter().rev().fold(0u64, |k, &b| (k << 8) | u64::from(b));
+    if tail.len() > 8 {
+        h2 ^= mix2(lane(&tail[8..]));
+    }
+    if !tail.is_empty() {
+        h1 ^= mix1(lane(&tail[..tail.len().min(8)]));
+    }
+    let len = data.len() as u64;
+    h1 ^= len;
+    h2 ^= len;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1.wrapping_add(h2)
+}
+
+/// A game function called directly, not a script handler; `verify_code` checks its first bytes.
+#[derive(Clone, Copy)]
+struct Code {
+    name: &'static str,
+    rva: usize,
+    prologue: &'static [u8],
+}
+
+/// `(request*, callbacks*, i32* status)` -> request id. Status 0 at entry, 1 queue not ready, 2 model/position
+/// check failed (0x4AB8720), 3 not a vehicle model (0x4AB8800), 4 submit failed, 5 accepted (0x4ABE6C5).
+/// Found by gta6master (analysis/vehicle-spawn-scarlett.md).
+const CREATE_VEHICLE_REQUEST: Code = Code {
+    name: "CreateVehicleRequest",
+    rva: 0x4AB_E250,
+    prologue: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x68, 0x08, 0x00, 0x00],
+};
+/// `(entity*, ScriptRef* out, 2)`: the script reference handlers return for an entity.
+const MAKE_SCRIPT_REF: Code =
+    Code { name: "MakeScriptRef", rva: 0x2A_6520, prologue: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38] };
+
+fn verify_code(image: &Image, c: Code) -> Result<(), String> {
+    let mut found = vec![0u8; c.prologue.len()];
+    if mem::read_bytes(image.at(c.rva), &mut found) && found == c.prologue {
+        Ok(())
+    } else {
+        Err(format!("{} at RVA {:#X}: first bytes {found:02X?}, not the expected ones", c.name, c.rva))
+    }
+}
+
+// The request layout and the spawn sequence below are adapted from gta6master's src/vehicle_spawn.cpp:
+// Copyright (c) 2026 gta6master contributors, MIT License.
+
+/// The request 0x4ABE250 reads, 0xC0 bytes (gta6master's layout; the offsets 0x4ABE250 itself reads are `+0x20`,
+/// `+0x39`, `+0x3A`, `+0x46`, `+0x48`, `+0x64`, `+0x68`, `+0xA0`, `+0xB0`, `+0xB4`, `+0xB8`).
+#[repr(C, align(16))]
+struct VehicleRequest {
+    model: u64,
+    random_type: u32,
+    reserved0: u32,
+    variation: usize,
+    variation_key: u32,
+    region: i32,
+    position: [f32; 4],
+    heading_rad: f32,
+    ground_offset: f32,
+    flags: [u8; 0x18],
+    tuning: f32,
+    placement_radius: f32,
+    reserved1: u64,
+    mod_capacity: u32,
+    mod_count: u32,
+    mods: *const u32,
+    inline_mods: [u32; 9],
+    reserved2: [u32; 3],
+    rotation: [f32; 4],
+    script_hash: u32,
+    source_index: i32,
+    extra_tuning: f32,
+    reserved3: u32,
+}
+
+const _: () = {
+    assert!(size_of::<VehicleRequest>() == 0xC0);
+    assert!(core::mem::offset_of!(VehicleRequest, position) == 0x20);
+    assert!(core::mem::offset_of!(VehicleRequest, flags) == 0x38);
+    assert!(core::mem::offset_of!(VehicleRequest, mods) == 0x68);
+    assert!(core::mem::offset_of!(VehicleRequest, rotation) == 0xA0);
+    assert!(core::mem::offset_of!(VehicleRequest, extra_tuning) == 0xB8);
+};
+
+impl VehicleRequest {
+    /// gta6master's basic spawn: only the options `+0x3A` and `+0x45` set, placement radius 3.0, nine inline mod
+    /// slots and none used. `mods` must point at `inline_mods` once the request is in place.
+    fn new(model: u64, at: [f32; 3], heading_rad: f32) -> VehicleRequest {
+        let mut flags = [0u8; 0x18];
+        flags[0x3A - 0x38] = 1;
+        flags[0x45 - 0x38] = 1;
+        VehicleRequest {
+            model,
+            random_type: 0,
+            reserved0: 0,
+            variation: 0,
+            variation_key: 0,
+            region: -1,
+            position: [at[0], at[1], at[2], 0.0],
+            heading_rad,
+            ground_offset: 0.0,
+            flags,
+            tuning: 0.0,
+            placement_radius: 3.0,
+            reserved1: 0,
+            mod_capacity: 9,
+            mod_count: 0,
+            mods: core::ptr::null(),
+            inline_mods: [0; 9],
+            reserved2: [0; 3],
+            rotation: [0.0; 4],
+            script_hash: 0,
+            source_index: -1,
+            extra_tuning: 0.0,
+            reserved3: 0,
+        }
+    }
+}
+
+/// Three empty callback descriptors (0x20 bytes each): each is installed only when its `+8` function is set.
+#[repr(C, align(16))]
+struct NoCallbacks([u64; 12]);
+
+/// The vehicle pool `[0xABBE8C8]` the factory 0xF3E640 allocates from: entries of `stride` bytes at `storage`,
+/// one `u32` per slot at `slots`; an allocated slot has all `mask` bits set and changes when reused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VehiclePool {
+    storage: usize,
+    stride: usize,
+    capacity: usize,
+    slots: usize,
+    mask: u32,
+}
+
+const VEHICLE_POOL_RVA: usize = 0xABB_E8C8;
+
+impl VehiclePool {
+    /// The pool, if its header has the layout gta6master found (stride 0x100, mask 0x1FFFF).
+    fn read(base: usize) -> Option<VehiclePool> {
+        let pool = mem::ptr(base + VEHICLE_POOL_RVA)?;
+        let p = VehiclePool {
+            storage: mem::ptr(pool)?,
+            stride: mem::read::<u32>(pool + 0x8)? as usize,
+            capacity: mem::read::<u32>(pool + 0xC)? as usize,
+            slots: mem::ptr(pool + 0x28)?,
+            mask: mem::read::<u32>(pool + 0x30)?,
+        };
+        (p.stride == 0x100 && (1..=16_384).contains(&p.capacity) && p.mask == 0x1_FFFF).then_some(p)
+    }
+
+    fn slot_states(&self) -> Option<Vec<u32>> {
+        let mut bytes = vec![0u8; self.capacity * 4];
+        mem::read_bytes(self.slots, &mut bytes)
+            .then(|| bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect())
+    }
+
+    /// The vehicles of `model` in slots allocated since `before`: the entity's model info (`+0x20`) holds the
+    /// model key at `+0x60` (as 0x1B95E00 reads it) and type 5 at `+0x99`.
+    fn new_vehicles(&self, before: &[u32], model: u64) -> Option<Vec<usize>> {
+        let after = self.slot_states()?;
+        Some(
+            after
+                .iter()
+                .zip(before)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b && *a & self.mask == self.mask)
+                .map(|(i, _)| self.storage + i * self.stride)
+                .filter(|&entity| {
+                    mem::ptr(entity + 0x20).is_some_and(|info| {
+                        mem::read::<u64>(info + 0x60) == Some(model)
+                            && mem::read::<u8>(info + 0x99).is_some_and(|t| t & 7 == 5)
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+/// How often `spawn_vehicle` checks the model and the pool, and waits after a busy queue (gta6master's periods).
+const SPAWN_POLL: Duration = Duration::from_millis(100);
+const SPAWN_QUEUE_BUSY: Duration = Duration::from_millis(250);
+
+/// Test runs: spawns a vehicle of `model` (a `model_key`) at `at`, facing `heading_rad` (radians, as gta6master
+/// found for the title's headings), through the title's own request path, and returns its script reference.
+/// Requests the model, waits until it is loaded, submits one creation request (0x4ABE250), then waits for a new
+/// vehicle of that model in the vehicle pool; releases the model on every path. Blocks the calling thread, never
+/// the script thread; `timeout` bounds the whole spawn. A new vehicle of the same model built by the game at the
+/// same moment makes the result ambiguous, which is an error.
+pub fn spawn_vehicle(
+    image: &Image,
+    model: u64,
+    at: [f32; 3],
+    heading_rad: f32,
+    timeout: Duration,
+) -> Result<ScriptRef, String> {
+    install(image)?;
+    verify_code(image, CREATE_VEHICLE_REQUEST)?;
+    verify_code(image, MAKE_SCRIPT_REF)?;
+    let deadline = std::time::Instant::now() + timeout;
+    let valid = run(
+        move |t| {
+            let valid = t.is_model_valid(model) && t.is_model_a_vehicle(model);
+            if valid {
+                t.request_model(model);
+            }
+            valid
+        },
+        timeout,
+    )
+    .map_err(|e| format!("model check: {e}"))?;
+    if !valid {
+        return Err(format!("model {model:#018X} is not a valid vehicle model"));
+    }
+    spawn_requested(model, at, heading_rad, deadline).map_err(|e| {
+        match run(move |t| t.set_model_as_no_longer_needed(model), timeout) {
+            Ok(()) => e,
+            Err(r) => format!("{e}; releasing the model failed too: {r}"),
+        }
+    })
+}
+
+fn spawn_requested(
+    model: u64,
+    at: [f32; 3],
+    heading_rad: f32,
+    deadline: std::time::Instant,
+) -> Result<ScriptRef, String> {
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    let past = || format!("model {model:#018X}: no vehicle within the timeout");
+    while !run(move |t| t.has_model_loaded(model), left()).map_err(|e| format!("load check: {e}"))? {
+        if left() < SPAWN_POLL {
+            return Err(format!("{}; the model did not load", past()));
+        }
+        std::thread::sleep(SPAWN_POLL);
+    }
+    let (pool, before, id) = loop {
+        let submitted = run(
+            move |t| {
+                let pool = VehiclePool::read(t.base).ok_or("the vehicle pool does not have the expected layout")?;
+                let before = pool.slot_states().ok_or("the vehicle pool slots could not be read")?;
+                let (id, status) = t.create_vehicle_request(model, at, heading_rad);
+                Ok::<_, &str>((pool, before, id, status))
+            },
+            left(),
+        )
+        .map_err(|e| format!("create request: {e}"))??;
+        match submitted {
+            (pool, before, id, 5) => break (pool, before, id),
+            (.., 1) if left() > SPAWN_QUEUE_BUSY => std::thread::sleep(SPAWN_QUEUE_BUSY),
+            (.., status) => return Err(format!("CreateVehicleRequest refused the request, status {status}")),
+        }
+    };
+    loop {
+        let before = before.clone();
+        let found = run(
+            move |t| {
+                if VehiclePool::read(t.base) != Some(pool) {
+                    return Err("the vehicle pool changed".to_owned());
+                }
+                let new = pool.new_vehicles(&before, model).ok_or("the vehicle pool slots could not be read")?;
+                match new[..] {
+                    [] => Ok(None),
+                    [entity] => {
+                        t.set_model_as_no_longer_needed(model);
+                        Ok(Some(t.script_ref(entity)))
+                    }
+                    _ => Err(format!("{} new vehicles of the model; which one is request {id} is unknown", new.len())),
+                }
+            },
+            left(),
+        )
+        .map_err(|e| format!("pool check: {e}"))??;
+        if let Some(vehicle) = found {
+            return Ok(vehicle);
+        }
+        if left() < SPAWN_POLL {
+            return Err(format!("{}; request {id} was accepted", past()));
+        }
+        std::thread::sleep(SPAWN_POLL);
+    }
 }
 
 // Test-run logging of vehicle creation (docs/gta6-natives.md 3.2): the spawn-request builder 0x4AB94C0 that the
@@ -788,6 +1227,14 @@ pub fn take_spawn_log() -> (Vec<SpawnRequestCall>, Vec<SpawnBuildCall>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_keys_match_the_keys_the_game_uses() {
+        assert_eq!(model_key("yosemite"), 0x3A3B_70BC_9FAE_DEE9);
+        assert_eq!(model_key("swamp"), 0x1064_EA86_4C37_F874);
+        assert_eq!(model_key("Digger"), 0xC5D7_B9CD_1CA9_D5DE);
+        assert_eq!(model_key("caracara4x4"), 0x72FF_33CB_56CB_AFCB);
+    }
 
     #[test]
     fn a_spawn_call_in_flight_during_a_take_keeps_its_result() {
