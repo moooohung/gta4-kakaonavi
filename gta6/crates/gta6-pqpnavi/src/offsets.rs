@@ -82,6 +82,9 @@ pub mod vehicle {
     /// driver's (`SET_PED_INTO_VEHICLE` seat -1 plus one, 0x2145EF0).
     pub const SEAT_HANDLES: usize = 0x84;
     pub const SEAT_EMPTY: u32 = 0x1_FFFF;
+    /// An entity's model info, and the model key in it (0x1B95E00 reads `[info+0x60]`).
+    pub const MODEL_INFO: usize = 0x20;
+    pub const MODEL_KEY: usize = 0x60;
 }
 
 pub mod weather {
@@ -118,6 +121,9 @@ pub mod path {
     pub const LINK_FLAGS: usize = 0x14;
     pub const LINK_LANES_FORWARD: usize = 0x1B;
     pub const JUNCTION_MIN_LINKS: u8 = 3;
+    /// The node classes (`+0x2B`) nearest the car while it drove the GPS route of the 03:02 run (evidence 7.6);
+    /// the footpath nodes seen have class 7, 10 or 12 and flag 0x1000.
+    pub const ROAD_CLASSES: [u8; 2] = [1, 3];
     /// 512 m regions on a 60 x 80 grid; region `row * 60 + col` starts at ((col - 30) * 512, (row - 40) * 512).
     pub const REGION_M: f32 = 512.0;
     pub const GRID_COLS: i32 = 60;

@@ -58,6 +58,11 @@ pub fn last_vehicle(img: &Image, guid: u32) -> Option<Vehicle> {
     vehicle(img, ptr)
 }
 
+/// The model key of an entity's model.
+pub fn model_key(entity: usize) -> Option<u64> {
+    mem::read::<u64>(mem::ptr(entity + veh::MODEL_INFO)? + veh::MODEL_KEY)
+}
+
 /// The handle of whoever sits in the car's driver seat, `SEAT_EMPTY` when no one does.
 pub fn driver_handle(img: &Image, car_guid: u32) -> Option<u32> {
     let kind = ((car_guid >> veh::GUID_TYPE_SHIFT) & veh::GUID_TYPE_BITS) as usize;

@@ -70,7 +70,8 @@ pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], pos: V3) -> RouteSt
     })
 }
 
-fn segment_dist(a: V3, b: V3, p: V3) -> f32 {
+/// The 2D distance from `p` to the segment `a`-`b`.
+pub fn segment_dist(a: V3, b: V3, p: V3) -> f32 {
     let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
     let len2 = ab[0] * ab[0] + ab[1] * ab[1];
     let t = if len2 > 0.0 { ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
