@@ -95,6 +95,10 @@ pub unsafe extern "system" fn XInputGetState(user: u32, state: *mut c_void) -> u
         if pad.ly != 0 {
             (*state).ly = pad.ly;
         }
+        if pad.lx != 0 {
+            (*state).lx = pad.lx;
+        }
+        (*state).triggers[1] = (*state).triggers[1].max(pad.rt);
     }
     ERROR_SUCCESS
 }

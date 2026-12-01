@@ -271,19 +271,20 @@ impl Probe {
         self.emit(
             "ped",
             format!(
-                "ptr={:X} guid={:08X} pos={:.1},{:.1},{:.1} comp={comp:X?} comp_flags={flag:X?} {}",
+                "ptr={:X} guid={:08X} pos={:.1},{:.1},{:.1} cell={:?} comp={comp:X?} comp_flags={flag:X?} {}",
                 player.ped,
                 player.guid,
                 player.pos[0],
                 player.pos[1],
                 player.pos[2],
+                world::cell(player.ped),
                 basis(&axes)
             ),
         );
         let line = match &player.vehicle {
             None => "none".to_owned(),
             Some(v) => format!(
-                "ptr={:X} guid={:08X} entity_flags={:X?} personal={:?} pos={:.1},{:.1},{:.1} {}",
+                "ptr={:X} guid={:08X} entity_flags={:X?} personal={:?} pos={:.1},{:.1},{:.1} cell={:?} {}",
                 v.ptr,
                 v.guid,
                 world::entity_flags(img, v.guid),
@@ -291,6 +292,7 @@ impl Probe {
                 v.pos[0],
                 v.pos[1],
                 v.pos[2],
+                world::cell(v.ptr),
                 basis(&v.axes)
             ),
         };

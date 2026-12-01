@@ -200,14 +200,17 @@ fn test_pad(img: &Image, phase: PadPhase, now: u32) -> PadPhase {
         PadPhase::Probe { start_at } => match testpad::probe_moves(now - start_at) {
             None => PadPhase::Done,
             Some((name, held)) => {
-                testpad::set(Some(held));
+                let in_car = player.as_ref().is_some_and(|p| p.vehicle.is_some());
+                testpad::set(Some(if in_car { held.driving() } else { held }));
                 if let (Some(n), Some(p)) = (name, &player) {
                     let axes = [0x40, 0x50].map(|o| mem::v3(p.ped + o).unwrap_or_default());
                     log!(
-                        "TESTPAD gt={now} move={n} pos={:.2},{:.2},{:.2} fwd_hdg={:.1} right_hdg={:.1}",
+                        "TESTPAD gt={now} move={n} in_car={} pos={:.2},{:.2},{:.2} cell={:?} fwd_hdg={:.1} right_hdg={:.1}",
+                        in_car as u8,
                         p.pos[0],
                         p.pos[1],
                         p.pos[2],
+                        world::cell(p.ped),
                         world::heading_deg(axes[1]),
                         world::heading_deg(axes[0])
                     );

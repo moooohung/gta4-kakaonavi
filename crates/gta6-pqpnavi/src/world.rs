@@ -57,13 +57,28 @@ pub fn entity_flags(img: &Image, guid: u32) -> Option<u8> {
     mem::read::<u8>(mem::ptr(img.at(veh::ENTITY_FLAGS))? + index as usize)
 }
 
+/// The 32 m cell an entity's position is in, as the game packs it.
+pub fn cell(entity: usize) -> Option<[i16; 2]> {
+    mem::read::<[i16; 2]>(entity + ped::CELL)
+}
+
+/// The world position of a cell-local position.
+pub fn in_world(local: V3, cell: [i16; 2]) -> V3 {
+    [local[0] + cell[0] as f32 * ped::CELL_M, local[1] + cell[1] as f32 * ped::CELL_M, local[2]]
+}
+
+/// An entity's world position.
+pub fn position(entity: usize) -> Option<V3> {
+    Some(in_world(mem::v3(entity + ped::POSITION)?, cell(entity)?))
+}
+
 pub fn vehicle(img: &Image, ptr: usize) -> Option<Vehicle> {
     let guid = mem::read::<u32>(ptr + ped::GUID)?;
     let m = ptr + ped::MATRIX;
     Some(Vehicle {
         ptr,
         guid,
-        pos: mem::v3(ptr + ped::POSITION)?,
+        pos: position(ptr)?,
         axes: [mem::v3(m)?, mem::v3(m + 0x10)?, mem::v3(m + 0x20)?],
         personal: entity_flags(img, guid).map(|f| f & veh::PERSONAL_BIT != 0),
     })
@@ -72,12 +87,7 @@ pub fn vehicle(img: &Image, ptr: usize) -> Option<Vehicle> {
 pub fn player(img: &Image) -> Option<Player> {
     let ped = mem::ptr(img.at(ped::PLAYER))?;
     let guid = mem::read::<u32>(ped + ped::GUID)?;
-    Some(Player {
-        ped,
-        guid,
-        pos: mem::v3(ped + ped::POSITION)?,
-        vehicle: vehicle_of(img, guid).and_then(|v| vehicle(img, v)),
-    })
+    Some(Player { ped, guid, pos: position(ped)?, vehicle: vehicle_of(img, guid).and_then(|v| vehicle(img, v)) })
 }
 
 /// Heading in degrees, 0 facing +y and growing counter-clockwise, of a forward vector.
@@ -230,6 +240,16 @@ mod tests {
         // nodes1396.bin holds n[0] = (-6689.5, -8389.5).
         assert_eq!(region_at([-6689.5, -8389.5, 0.3]), Some(1396));
         assert_eq!(region_at([-20_000.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn world_position_adds_the_cell_times_32_m_to_x_and_y_only() {
+        // From the 23-minute run: y wrapped 31.98 -> 0.45 between two samples 0.1 s apart while x stayed at
+        // -20.1, so the cell's y index went up by one and the world position moved 0.47 m, not 31.5 m.
+        let before = in_world([-20.08, 31.98, 3.4], [-40, 12]);
+        let after = in_world([-20.16, 0.45, 3.4], [-40, 13]);
+        assert!((after[1] - before[1] - 0.47).abs() < 1e-3);
+        assert_eq!(before, [-20.08 - 1280.0, 31.98 + 384.0, 3.4]);
     }
 
     #[test]

@@ -40,7 +40,12 @@ pub mod ped {
     pub const GUID: usize = 0x9C;
     /// Entity matrix: right, forward, up rows then the position (`mat34V`).
     pub const MATRIX: usize = 0x40;
+    /// The position row: x, y, z within a 32 m cell, then the cell's x and y index as two i16 in the w lane.
+    /// 0x640C2 and 0x104E52 unpack them (`vpunpckhwd`, `vpsrad 16`, `vcvtdq2ps`) and add them times
+    /// (32, 32, 0, 0) from 0x6159C90.
     pub const POSITION: usize = 0x70;
+    pub const CELL: usize = 0x7C;
+    pub const CELL_M: f32 = 32.0;
     /// 0x4DD7540: the component table that maps a ped guid to its vehicle component.
     pub const GUID_TYPE_MASK: u32 = 0x3E_0000;
     pub const GUID_TYPE_PED: u32 = 0x6_0000;
