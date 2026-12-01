@@ -35,7 +35,10 @@ fn parse_turns(line: &str) -> Result<Option<Vec<GameTurn>>, String> {
     if !text.starts_with('[') {
         return Err(format!("turns={text}: not ? or [...]"));
     }
-    bracket(line, "turns=[")
+    let key = "turns=[";
+    let rest = &line[line.find(key).map_or(line.len(), |s| s + key.len())..];
+    let Some(end) = rest.find(']') else { return Err("turns=[...: no closing ]".to_owned()) };
+    rest[..end]
         .split_whitespace()
         .map(|w| {
             let v: Vec<u32> = w.split(':').map(|n| n.parse().ok()).collect::<Option<_>>().unwrap_or_default();
@@ -172,8 +175,14 @@ mod tests {
 
     #[test]
     fn a_malformed_turn_entry_rejects_the_line_and_the_log() {
-        for tail in ["turns=[1:2:4]", "turns=[1:2:4:2:9]", "turns=[1:2:x:2]", "turns=[1:2:4:2 -1:2:4:2]", "turns=nope"]
-        {
+        for tail in [
+            "turns=[1:2:4]",
+            "turns=[1:2:4:2:9]",
+            "turns=[1:2:x:2]",
+            "turns=[1:2:4:2 -1:2:4:2]",
+            "turns=nope",
+            "turns=[1:2:4:2",
+        ] {
             assert!(parse_route(&format!("{ROUTE} {tail}")).is_err(), "accepted: {tail}");
         }
         let log = format!("T gt=1 car=0 pos=0.00,0.00,0.00 hdg=0.0 spd=0.00 fog=0 hw=0 key=0\n{ROUTE} turns=[1:2:4]\n");

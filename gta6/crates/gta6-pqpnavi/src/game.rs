@@ -373,6 +373,8 @@ struct Navi {
     logged: [String; SLOT_COUNT],
     /// What last went wrong reading each slot (`GPSREAD` lines when it changes).
     read_trouble: [Option<&'static str>; SLOT_COUNT],
+    /// The slot the guidance followed last tick.
+    picked: Option<usize>,
     focused: bool,
     trace: bool,
     car_seen: Option<(u32, Option<bool>)>,
@@ -398,6 +400,7 @@ impl Navi {
             roads: Default::default(),
             logged: Default::default(),
             read_trouble: Default::default(),
+            picked: None,
             focused: true,
             trace,
             car_seen: None,
@@ -443,17 +446,19 @@ impl Navi {
         };
 
         let mut slots: Vec<Slot> = Vec::with_capacity(SLOT_COUNT);
-        let mut torn = false;
+        // Only the slot being followed is worth a skipped tick; another torn slot reads as empty this tick.
+        let (followed, mut torn) = (self.picked, false);
         for (i, logged) in self.read_trouble.iter_mut().enumerate() {
             let (slot, trouble) = match gps::read_slot(img, i) {
                 Some(s) if s.turns.is_none() => (s, Some("turn table unreadable; turns from the route's shape")),
                 Some(s) => (s, None),
                 // No GPS manager (a loading screen): no route.
                 None if gps::slot_base(img, i).is_none() => (Slot::default(), None),
-                None => {
+                None if followed == Some(i) => {
                     torn = true;
-                    (Slot::default(), Some("the slot changed under every read; tick skipped"))
+                    (Slot::default(), Some("the followed slot changed under every read; tick skipped"))
                 }
+                None => (Slot::default(), Some("the slot changed under every read; read as empty")),
             };
             if trouble != *logged {
                 log!("GPSREAD gt={now} slot={i} {}", trouble.unwrap_or("read whole"));
@@ -476,6 +481,7 @@ impl Navi {
             }
         }
         let picked = gps::pick_slot(&slots);
+        self.picked = picked;
         let route = gps::route_state(picked.map(|i| &slots[i]), picked.map_or(&[], |i| &self.roads[i].roads), pos);
         let frame = Frame {
             time_ms: now,
