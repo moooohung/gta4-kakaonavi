@@ -2,8 +2,9 @@
 setlocal EnableExtensions
 rem Runs GTA 6 once with PqpNavi's test settings and then puts the user's own files back, whichever way the game
 rem ends. The game starts the way Foxhound's README says (Foxhound.exe --play): the saved launcher.ini settings and
-rem the shader and pipeline caches built with them. If an earlier run never got to put the files back, they go back
-rem before anything else.
+rem the shader and pipeline caches built with them. The title's saves and storage (%LOCALAPPDATA%\victory\data, the
+rem story progress among them) are mirrored first and mirrored back afterwards, so a test drive changes no save. If an
+rem earlier run never got to put the files back, they go back before anything else.
 rem The test files are applied, the game run and the files put back by a supervisor this launcher starts in a
 rem console of its own, so closing or killing this launcher still restores them when the game exits. The supervisor
 rem inherits the lock, and the game gets this run's token (PQPNAVI_TEST_RUN, also in the pending mark): PqpNavi
@@ -95,6 +96,12 @@ for %%F in (%GAME_FILES%) do (
 call :backup_one "%FOXHOUND_DIR%\launcher.ini" "%BACKUP%\foxhound\launcher.ini" || goto backup_failed
 call :backup_one "%FOXHOUND_DIR%\controls.txt" "%BACKUP%\foxhound\controls.txt" || goto backup_failed
 call :backup_one "%TITLE_DATA_DIR%\victory-settings.txt" "%BACKUP%\victory\victory-settings.txt" || goto backup_failed
+if exist "%TITLE_DATA_DIR%\data\" (
+    robocopy "%TITLE_DATA_DIR%\data" "%BACKUP%\victory-data" /MIR /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+    if errorlevel 8 goto backup_failed
+) else (
+    type nul > "%BACKUP%\victory-data-absent" || goto backup_failed
+)
 
 set "PQPNAVI_TEST_RUN=%RANDOM%%RANDOM%-%RANDOM%%RANDOM%-%RANDOM%%RANDOM%"
 (echo %PQPNAVI_TEST_RUN%)>"%PENDING%" || goto backup_failed
@@ -154,9 +161,10 @@ echo Could not apply the test settings; putting the previous files back.
 call :restore
 exit /b 1
 
-rem Waits while a Foxhound.exe or victory.exe of this game folder runs; another install's do not count.
+rem Waits while a Foxhound.exe or victory.exe of this game folder runs; another install's do not count. One whose path
+rem cannot be read any more (a process being torn down still holds its files) counts until it is gone.
 :wait_game
-pwsh -NoProfile -NonInteractive -Command "$d = [IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd('\') + '\'; while (@(Get-CimInstance Win32_Process -Filter 'name=''victory.exe'' or name=''Foxhound.exe''' -ErrorAction Stop | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }).Count) { Start-Sleep -Seconds 2 }" || (
+pwsh -NoProfile -NonInteractive -Command "$d = [IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd('\') + '\'; while (@(Get-CimInstance Win32_Process -Filter 'name=''victory.exe'' or name=''Foxhound.exe''' -ErrorAction Stop | Where-Object { -not $_.ExecutablePath -or $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }).Count) { Start-Sleep -Seconds 2 }" || (
     echo Could not tell whether the game still runs; the files stay as they are.
     exit /b 1
 )
@@ -178,6 +186,16 @@ for %%F in (%GAME_FILES%) do (
 call :restore_one "%FOXHOUND_DIR%\launcher.ini" "%BACKUP%\foxhound\launcher.ini"
 call :restore_one "%FOXHOUND_DIR%\controls.txt" "%BACKUP%\foxhound\controls.txt"
 call :restore_one "%TITLE_DATA_DIR%\victory-settings.txt" "%BACKUP%\victory\victory-settings.txt"
+if exist "%BACKUP%\victory-data\" (
+    robocopy "%BACKUP%\victory-data" "%TITLE_DATA_DIR%\data" /MIR /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+    if errorlevel 8 set "FAILED=1"
+    rem The mirror changes files inside folders it keeps, which moves those folders' times; this puts them back.
+    robocopy "%BACKUP%\victory-data" "%TITLE_DATA_DIR%\data" /E /DCOPY:T /XF * /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+    if errorlevel 8 set "FAILED=1"
+) else if exist "%BACKUP%\victory-data-absent" (
+    if exist "%TITLE_DATA_DIR%\data\" rd /s /q "%TITLE_DATA_DIR%\data"
+    if exist "%TITLE_DATA_DIR%\data\" set "FAILED=1"
+)
 
 if defined FAILED (
     echo Could not put every previous file back; the test settings stay marked pending and the next launch retries.
