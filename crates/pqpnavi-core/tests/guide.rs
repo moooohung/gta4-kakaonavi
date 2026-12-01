@@ -449,6 +449,19 @@ fn close_second_turn_is_announced_with_and_then() {
 }
 
 #[test]
+fn close_second_turn_gets_its_own_cue_once_the_car_is_past_the_first() {
+    // From GTA 6 runs: "이어서" followed the first turn's own cue, and past that turn the second was never
+    // announced again.
+    let route = build(&[leg(0.0, 150.0), turn(90.0, 60.0), turn(0.0, 400.0)]);
+    let said = drive(&route, &book(&[]), CITY);
+    let e = events(&said);
+    let and_then = said.iter().find(|(_, s)| s.event == Event::AndThenTurnRight).expect("no and-then cue").0;
+    assert!(said.iter().any(|(a, s)| s.event == Event::TurnLeft && s.at_m.is_none() && *a < and_then), "{e:?}");
+    let own = said.iter().find(|(a, s)| *a > 150.0 && s.event == Event::TurnRight && s.at_m.is_none());
+    assert!(own.is_some_and(|(a, _)| *a < 210.0), "{e:?}");
+}
+
+#[test]
 fn close_second_turn_without_and_then_gets_its_own_cue_before_the_first() {
     let route = build(&[leg(0.0, 600.0), turn(90.0, 60.0), turn(0.0, 400.0)]);
     let said = drive(&route, &book(&[phrase::AND_THEN]), CITY);
@@ -1166,6 +1179,36 @@ fn a_wrong_way_warning_cuts_a_long_start_cue() {
     let said = facing_away(13_200, 10_000);
     assert_eq!(said[0], (0, Event::Start));
     assert!(said.iter().any(|&(t, e)| e == Event::UTurn && t < 3_000), "{said:?}");
+}
+
+#[test]
+fn a_route_the_game_moves_onto_the_next_lane_is_no_reroute() {
+    // From a GTA 6 run: on a highway the game moved the route's first points 2 to 3 m and the guide said
+    // "경로를 재탐색합니다" with the car still on it.
+    let route = build(&[leg(0.0, 1_000.0), turn(90.0, 300.0)]);
+    let mut next_lane = route.clone();
+    next_lane.points.iter_mut().for_each(|p| p[0] += 3.0);
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..30_000).step_by(TICK_MS as usize) {
+        let k = (along / STEP_M) as usize;
+        let shown = if t < 15_000 { &route } else { &next_lane };
+        let ahead = Route { points: shown.points[k..].to_vec(), roads: shown.roads[k..].to_vec(), ..shown.clone() };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, along, 0.0],
+            heading_deg: 0.0,
+            speed: 12.0,
+            route: RouteState::Ready(ahead),
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| s.event));
+        along += 12.0 * TICK_MS as f32 / 1000.0;
+    }
+    assert!(!said.contains(&Event::Recompute), "{said:?}");
 }
 
 #[test]
