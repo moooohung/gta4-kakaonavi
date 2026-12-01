@@ -4,8 +4,8 @@
 
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
-    Crossing, Guide, Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Snapshot, V3, has_camera,
-    highway_by_name, is_highway, maneuvers,
+    CameraMode, Crossing, Guide, GuideConfig, Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say,
+    Snapshot, Stages, V3, has_camera, highway_by_name, is_highway, is_highway_with, maneuvers,
 };
 
 const STEP_M: f32 = 20.0;
@@ -766,4 +766,97 @@ fn start_cue_survives_a_wrong_way_warning_the_voice_cannot_say() {
         said.extend(guide.step(&snap).say.map(|s| s.event));
     }
     assert_eq!(said, [Event::TurnLeft, Event::Start]);
+}
+
+fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideConfig) -> Vec<(f32, Say)> {
+    let p = &route.points;
+    let mut cum = vec![0.0];
+    for w in p.windows(2) {
+        cum.push(cum.last().unwrap() + ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt());
+    }
+    let total = *cum.last().unwrap();
+    let mut guide = Guide::with_config(book.clone(), config);
+    let mut said = Vec::new();
+    let (mut along, mut time) = (0.0f32, 1_000u32);
+    while along <= total + 30.0 {
+        let a = along.min(total);
+        let k = cum.partition_point(|&c| c <= a).clamp(1, p.len() - 1) - 1;
+        let t = (a - cum[k]) / (cum[k + 1] - cum[k]);
+        let pos: V3 = [p[k][0] + (p[k + 1][0] - p[k][0]) * t, p[k][1] + (p[k + 1][1] - p[k][1]) * t, p[k][2]];
+        let heading_deg = (-(p[k + 1][0] - p[k][0])).atan2(p[k + 1][1] - p[k][1]).to_degrees();
+        let trimmed = Route {
+            dest: route.dest,
+            points: p[k..].to_vec(),
+            roads: route.roads[k..].to_vec(),
+            crossings: route
+                .crossings
+                .iter()
+                .filter(|c| c.seg >= k)
+                .map(|c| Crossing { seg: c.seg - k, ..*c })
+                .collect(),
+            signals: from_point(&route.signals, k),
+            tolls: from_point(&route.tolls, k),
+        };
+        let snap = Snapshot {
+            time_ms: time,
+            driving: true,
+            pos,
+            heading_deg,
+            speed: d.speed,
+            route: if a < total { RouteState::Ready(trimmed) } else { RouteState::None },
+            foggy: d.foggy_after_m.is_some_and(|m| a >= m),
+            highway: d.highway,
+        };
+        if let Some(s) = guide.step(&snap).say {
+            said.push((a, s));
+        }
+        along += d.speed * TICK_MS as f32 / 1000.0;
+        time += TICK_MS;
+    }
+    said
+}
+
+#[test]
+fn custom_stages_fire_longer_distance_cues_without_overstating_remaining() {
+    const LARGE_FAST: &[u32] = &[2_100, 1_100, 650, 330];
+    const LARGE_CITY: &[u32] = &[1_100, 550, 330];
+    let config = GuideConfig {
+        limits: limits(),
+        stages: Stages { fast: LARGE_FAST, city: LARGE_CITY, context: &[550], curve: &[330] },
+        camera_mode: CameraMode::ExplicitOnly,
+    };
+    let route = build(&[fast(leg(0.0, 2_500.0)), turn(90.0, 400.0)]);
+    let said: Vec<Say> = drive_with_config(&route, &book(&[]), at(18.0), config).into_iter().map(|(_, s)| s).collect();
+    let turn_stages: Vec<Option<u32>> = said.iter().filter(|s| s.event == Event::ExitLeft).map(|s| s.at_m).collect();
+    assert_eq!(turn_stages, [Some(2_100), Some(1_100), Some(650), Some(330), None]);
+    for s in &said {
+        if let (Some(named), Some(rem)) = (s.utterance.distance_m(), s.remaining_m) {
+            assert!(named as f32 <= rem + 1.0, "said {named}m with {rem:.1}m left");
+        }
+    }
+}
+
+#[test]
+fn explicit_camera_mode_ignores_synthetic_signal_cells_and_announces_real_cameras() {
+    // -60,-60 lies outside Crime and Consequence camera cells; ExplicitOnly announces it anyway.
+    let route = signalled_route(-60.0);
+    assert!(!has_camera(route.signals[0].at));
+    assert!(!drive(&route, &book(&[]), CITY).iter().any(|(_, s)| s.event == Event::RedLightCamera));
+
+    let config = GuideConfig { limits: limits(), stages: Stages::GTA4, camera_mode: CameraMode::ExplicitOnly };
+    let said = drive_with_config(&route, &book(&[]), CITY, config);
+    let cams: Vec<V3> =
+        said.iter().filter(|(_, s)| s.event == Event::RedLightCamera).map(|(_, s)| s.node.unwrap()).collect();
+    assert_eq!(cams, [route.signals[0].at]);
+}
+
+#[test]
+fn custom_freeways_extend_highway_rule_without_breaking_street_type_exclusions() {
+    let custom = ["Vice Beach Causeway", "I-97"];
+    assert!(is_highway_with("Vice Beach Causeway", &custom));
+    assert!(is_highway_with("I-97", &custom));
+    assert!(is_highway_with("Leonida Expressway", &custom));
+    assert!(!is_highway_with("Expressway Street North", &custom));
+    assert!(!is_highway_with("Bridge Lane", &custom));
+    assert!(!is_highway_with("Union Drive East", &custom));
 }
