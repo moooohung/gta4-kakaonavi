@@ -4,8 +4,9 @@
 
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
-    CameraMode, Crossing, Guide, GuideConfig, JunctionGeometry, Junctions, Landmark, Limits, Phrasebook, RoadPoint,
-    Route, RouteState, Say, Snapshot, Stages, V3, has_camera, highway_by_name, is_highway, is_highway_with, maneuvers,
+    CameraMode, Crossing, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions, Landmark, Limits, Phrasebook,
+    RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, TurnKind, V3, has_camera, highway_by_name, is_highway,
+    is_highway_with, maneuvers,
 };
 
 const STEP_M: f32 = 20.0;
@@ -104,6 +105,12 @@ fn from_point(landmarks: &[Landmark], k: usize) -> Vec<Landmark> {
     landmarks.iter().filter(|l| l.seg >= k).map(|l| Landmark { seg: l.seg - k, ..*l }).collect()
 }
 
+/// The game's turn list of the route that starts at point `k`.
+fn turns_from(route: &Route, k: usize) -> Option<Vec<GivenTurn>> {
+    let turns = route.turns.as_ref()?;
+    Some(turns.iter().filter(|t| t.index >= k).map(|t| GivenTurn { index: t.index - k, ..*t }).collect())
+}
+
 /// What the guide said while a car drove the whole route, with how far along the route the car was then.
 fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
     let p = &route.points;
@@ -133,6 +140,7 @@ fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
                 .collect(),
             signals: from_point(&route.signals, k),
             tolls: from_point(&route.tolls, k),
+            turns: turns_from(route, k),
             ..Route::default()
         };
         let snap = Snapshot {
@@ -187,6 +195,51 @@ fn logged_route(points: &[[f32; 2]], junctions: &[usize]) -> Route {
             .collect(),
         ..Route::default()
     }
+}
+
+fn given(index: usize, kind: TurnKind, side: Side) -> GivenTurn {
+    GivenTurn { index, kind, side }
+}
+
+#[test]
+fn a_turn_the_game_lists_is_announced_where_the_route_shape_shows_none() {
+    // A GTA 6 route without road nodes: no junction and no bend where the game turns left.
+    let mut route = build(&[leg(0.0, 1_400.0), leg(0.0, 200.0)]);
+    assert!(phrases(&drive(&route, &book(&[]), CITY), Event::TurnLeft).is_empty());
+    route.turns = Some(vec![given(70, TurnKind::Turn, Side::Left)]);
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::TurnLeft), [vec![104, 300], vec![102, 300], vec![101, 300]]);
+}
+
+#[test]
+fn a_game_turn_list_replaces_the_turns_the_route_shape_shows() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(-90.0, 200.0)]);
+    route.turns = Some(Vec::new());
+    assert!(phrases(&drive(&route, &book(&[]), CITY), Event::TurnRight).is_empty());
+}
+
+#[test]
+fn each_listed_kind_and_side_becomes_its_cue() {
+    let mut route = build(&[leg(0.0, 1_000.0)]);
+    route.turns = Some(vec![
+        given(10, TurnKind::Turn, Side::Right),
+        given(20, TurnKind::Keep, Side::Left),
+        given(30, TurnKind::Exit, Side::Right),
+        given(40, TurnKind::UTurn, Side::Left),
+        given(99, TurnKind::Turn, Side::Left),
+    ]);
+    let events: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    assert_eq!(events, [Event::TurnRight, Event::KeepLeft, Event::ExitRight, Event::UTurn]);
+}
+
+#[test]
+fn highway_entries_and_exits_still_come_from_the_fast_stretches_with_a_game_turn_list() {
+    let mut route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), turn(-40.0, 300.0)]);
+    let shape: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    assert_eq!(shape, [Event::HighwayEnter, Event::ExitRight]);
+    route.turns = Some(Vec::new());
+    let listed: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    assert_eq!(listed, shape);
 }
 
 #[test]
@@ -868,6 +921,7 @@ fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideCo
                 .collect(),
             signals: from_point(&route.signals, k),
             tolls: from_point(&route.tolls, k),
+            turns: turns_from(route, k),
             ..Route::default()
         };
         let snap = Snapshot {
