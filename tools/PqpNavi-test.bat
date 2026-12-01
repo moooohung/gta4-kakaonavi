@@ -4,6 +4,10 @@ rem Runs GTA 6 once with PqpNavi's test settings and then puts the user's own fi
 rem ends. The game starts the way Foxhound's README says (Foxhound.exe --play): the saved launcher.ini settings and
 rem the shader and pipeline caches built with them. If an earlier run never got to put the files back, they go back
 rem before anything else.
+rem The test files are applied, the game run and the files put back by a supervisor this launcher starts in a
+rem console of its own, so closing or killing this launcher still restores them when the game exits. The supervisor
+rem inherits the lock, and the game gets this run's token (PQPNAVI_TEST_RUN, also in the pending mark): PqpNavi
+rem turns its test behaviour on only when the two match, so test files left behind do nothing in a normal launch.
 rem   PqpNavi-test.bat           run with _pqpnavi-test\PqpNavi.test.ini (requires it unless dry-run)
 rem   PqpNavi-test.bat dry-run   back up, apply and restore the files without starting the game
 rem   PqpNavi-test.bat restore   only put back what an interrupted run left
@@ -38,6 +42,8 @@ set "GAME_FILES=xinput1_4.dll winmm.dll PqpNavi6.dll PqpNavi.ini PqpNavi.test.in
 set "FOXHOUND_DIR=%LOCALAPPDATA%\foxhound"
 set "TITLE_DATA_DIR=%LOCALAPPDATA%\victory"
 
+if "%~1"=="__supervise" goto supervise
+
 rem One launcher at a time: the lock file stays open for writing while a run lasts, and no second launcher can
 rem open it. Child processes inherit the handle, so a launcher killed mid-run keeps the lock until exit.
 if not exist "%STATE%" md "%STATE%"
@@ -56,7 +62,7 @@ if not defined LOCKED (
 exit /b %RC%
 
 :main
-call :wait_game
+call :wait_game || exit /b 1
 if exist "%PENDING%" (
     call :restore || exit /b 1
 )
@@ -90,7 +96,23 @@ call :backup_one "%FOXHOUND_DIR%\launcher.ini" "%BACKUP%\foxhound\launcher.ini" 
 call :backup_one "%FOXHOUND_DIR%\controls.txt" "%BACKUP%\foxhound\controls.txt" || goto backup_failed
 call :backup_one "%TITLE_DATA_DIR%\victory-settings.txt" "%BACKUP%\victory\victory-settings.txt" || goto backup_failed
 
-type nul > "%PENDING%" || goto backup_failed
+set "PQPNAVI_TEST_RUN=%RANDOM%%RANDOM%-%RANDOM%%RANDOM%-%RANDOM%%RANDOM%"
+(echo %PQPNAVI_TEST_RUN%)>"%PENDING%" || goto backup_failed
+
+start "PqpNavi GTA 6 test run" /wait /min cmd /d /c ""%~f0" __supervise"
+exit /b %ERRORLEVEL%
+
+:supervise
+set "MARK="
+if exist "%PENDING%" set /p MARK=<"%PENDING%"
+if not defined PQPNAVI_TEST_RUN (
+    echo Only PqpNavi-test.bat starts a supervisor.
+    exit /b 1
+)
+if not "%MARK%"=="%PQPNAVI_TEST_RUN%" (
+    echo Only PqpNavi-test.bat starts a supervisor.
+    exit /b 1
+)
 
 rem Apply test files / staged DLLs if present in _pqpnavi-test, and wipe stale PqpNavi.log.
 for %%F in (xinput1_4.dll winmm.dll PqpNavi6.dll PqpNavi.ini PqpNavi.test.ini) do (
@@ -103,9 +125,6 @@ if exist "%GAME_DIR%\PqpNavi.log" del "%GAME_DIR%\PqpNavi.log"
 set "RUN_RC=0"
 if defined DRY_RUN goto ran
 
-rem Foxhound sets every switch itself from launcher.ini; one left in this environment would override it.
-for /f "delims==" %%V in ('set VICTORY_ 2^>nul') do set "%%V="
-
 rem A batch file waits for Foxhound.exe, which prepares shaders and pipelines and then starts victory.exe;
 rem :wait_game below waits for whichever of them outlives it.
 pushd "%GAME_DIR%"
@@ -114,8 +133,7 @@ set "RUN_RC=%ERRORLEVEL%"
 popd
 
 :ran
-
-call :wait_game
+call :wait_game || exit /b 1
 call :restore || exit /b 1
 exit /b %RUN_RC%
 
@@ -136,13 +154,11 @@ echo Could not apply the test settings; putting the previous files back.
 call :restore
 exit /b 1
 
+rem Waits while a Foxhound.exe or victory.exe of this game folder runs; another install's do not count.
 :wait_game
-set "BUSY="
-for /f "tokens=1" %%P in ('tasklist /fi "imagename eq victory.exe" /nh 2^>nul') do if /i "%%P"=="victory.exe" set "BUSY=1"
-for /f "tokens=1" %%P in ('tasklist /fi "imagename eq Foxhound.exe" /nh 2^>nul') do if /i "%%P"=="Foxhound.exe" set "BUSY=1"
-if defined BUSY (
-    ping -n 3 127.0.0.1 >nul
-    goto wait_game
+pwsh -NoProfile -NonInteractive -Command "$d = [IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd('\') + '\'; while (@(Get-CimInstance Win32_Process -Filter 'name=''victory.exe'' or name=''Foxhound.exe''' | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }).Count) { Start-Sleep -Seconds 2 }" || (
+    echo Could not tell whether the game still runs; the files stay as they are.
+    exit /b 1
 )
 exit /b 0
 
