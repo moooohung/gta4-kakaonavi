@@ -5,7 +5,7 @@
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
     Crossing, Guide, Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Snapshot, V3, has_camera,
-    highway_by_name, is_highway,
+    highway_by_name, is_highway, maneuvers,
 };
 
 const STEP_M: f32 = 20.0;
@@ -173,14 +173,56 @@ fn said_before(said: &[(f32, Say)], event: Event, along: f32) -> bool {
 #[test]
 fn city_turn_gets_each_city_stage_then_soon() {
     let route = build(&[leg(0.0, 1_400.0), turn(-90.0, 200.0)]);
-    let said = drive(&route, &book(&[]), at(20.0));
+    let said = drive(&route, &book(&[]), CITY);
     assert_eq!(phrases(&said, Event::TurnRight), [vec![104, 301], vec![102, 301], vec![101, 301]]);
+}
+
+/// A route through `points` (x, y), with the points whose index is in `junctions` at junctions.
+fn logged_route(points: &[[f32; 2]], junctions: &[usize]) -> Route {
+    Route {
+        points: points.iter().map(|p| [p[0], p[1], 0.0]).collect(),
+        roads: (0..points.len())
+            .map(|i| RoadPoint { junction: junctions.contains(&i), ..RoadPoint::default() })
+            .collect(),
+        ..Route::default()
+    }
+}
+
+#[test]
+fn a_crossing_the_gps_draws_as_a_zigzag_is_one_maneuver_the_way_the_road_goes() {
+    // Logged GPS routes: the car bore left through both crossings, by 24 and 31 degrees.
+    let bear_left = logged_route(
+        &[[940.0, 0.0], [1001.2, 113.6], [1086.1, 247.1], [1098.0, 247.1], [1099.2, 321.9], [1100.0, 400.0]],
+        &[2, 3],
+    );
+    let events: Vec<Event> = maneuvers(&bear_left).iter().map(|m| m.event).collect();
+    assert_eq!(events, [Event::KeepLeft]);
+    let left_then_right = logged_route(
+        &[[966.0, -200.0], [966.0, -84.9], [966.0, -7.1], [941.9, 14.4], [949.0, 16.2], [993.5, 95.9], [1020.0, 150.0]],
+        &[2, 3, 4],
+    );
+    let events: Vec<Event> = maneuvers(&left_then_right).iter().map(|m| m.event).collect();
+    assert_eq!(events, [Event::KeepLeft, Event::TurnRight]);
+}
+
+#[test]
+fn fast_car_skips_the_stages_that_would_follow_the_next_cue_within_12_s() {
+    let route = build(&[leg(0.0, 1_400.0), turn(-90.0, 200.0)]);
+    let said = drive(&route, &book(&[]), at(30.0));
+    assert_eq!(phrases(&said, Event::TurnRight), [vec![104, 301], vec![101, 301]]);
+    let fast_road = build(&[fast(leg(0.0, 1_600.0)), fast(turn(-90.0, 200.0))]);
+    let turns: Vec<Option<u32>> = drive(&fast_road, &book(&[]), at(25.0))
+        .iter()
+        .filter(|(_, s)| s.event == Event::TurnRight)
+        .map(|(_, s)| s.at_m)
+        .collect();
+    assert_eq!(turns, [Some(1_100), Some(550), None]);
 }
 
 #[test]
 fn turn_on_a_fast_road_gets_the_fast_stages() {
     let route = build(&[fast(leg(0.0, 1_600.0)), fast(turn(-90.0, 200.0))]);
-    let said = drive(&route, &book(&[]), at(25.0));
+    let said = drive(&route, &book(&[]), at(18.0));
     let turns: Vec<Option<u32>> =
         said.iter().filter(|(_, s)| s.event == Event::TurnRight).map(|(_, s)| s.at_m).collect();
     assert_eq!(turns, [Some(1_100), Some(550), Some(330), None]);
@@ -580,7 +622,7 @@ fn lanes(l: Leg, lanes: u8) -> Leg {
 #[test]
 fn turn_from_a_multi_lane_road_gets_its_lane_cue_after_the_last_stage() {
     let right = build(&[lanes(leg(0.0, 1_400.0), 2), turn(-90.0, 200.0)]);
-    let said = drive(&right, &book(&[]), at(20.0));
+    let said = drive(&right, &book(&[]), CITY);
     let around: Vec<(Event, Option<u32>)> =
         events(&said).into_iter().filter(|(e, _)| matches!(e, Event::TurnRight | Event::LaneRight)).collect();
     assert_eq!(

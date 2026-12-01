@@ -32,8 +32,14 @@ const WRONG_WAY_MIN_SPEED: f32 = 2.0;
 const SEARCH_SEGMENTS: usize = 3;
 /// Junctions this close along the route are one maneuver.
 const SAME_TURN_M: f32 = 40.0;
+/// Junction nodes this close along the route are one crossing (logged GPS routes put a crossing's nodes 7 to
+/// 12 m apart).
+const SAME_JUNCTION_M: f32 = 20.0;
 /// A maneuver this close after another is announced with it ("이어서").
 const COMPOUND_M: f32 = 120.0;
+/// Cues of one place start at least this far apart in time: KakaoNavi's closest city stages, 350 m and 150 m,
+/// at 60 km/h.
+const MIN_CUE_GAP_S: f32 = 12.0;
 /// "다음 안내까지 직진" after a maneuver when the next instruction is farther than this.
 const CONTINUE_M: f32 = 600.0;
 /// Highway stretches shorter than this are fast ramps or connectors, not a highway to enter.
@@ -366,30 +372,34 @@ fn runs(route: &Route, cum: &[f32], min_m: f32, f: impl Fn(usize) -> bool) -> Ve
 }
 
 /// The route's junctions (point indices) grouped into turns: junction nodes this close (both carriageways of
-/// a divided road) make one turn, unless the route turns one way at one and the other way at the next (a jog,
-/// two maneuvers).
+/// a divided road, or a road that wiggles through a junction) make one turn, judged by its net bend. Only a jog
+/// is several maneuvers: a turn whose bend the rest of the group mostly undoes, which splits the group between
+/// junctions farther apart than one crossing. The GPS draws a crossing's nodes as zigzag chords, so the bends
+/// inside one crossing never split it.
 pub fn junction_groups(route: &Route) -> Vec<Vec<usize>> {
     let cum = cumulative(&route.points);
-    let opposite = |a: usize, b: usize| {
-        let (ta, tb) = (turn_at(route, a, DIRECTION_SPAN_M), turn_at(route, b, DIRECTION_SPAN_M));
-        ta.abs() >= KEEP_MIN_DEG && tb.abs() >= KEEP_MIN_DEG && ta.signum() != tb.signum()
-    };
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for k in (1..route.points.len().saturating_sub(1)).filter(|&k| route.junction(k)) {
         match groups.last_mut() {
-            Some(g) if cum[k] - cum[*g.last().unwrap()] <= SAME_TURN_M && !opposite(*g.last().unwrap(), k) => g.push(k),
+            Some(g) if cum[k] - cum[*g.last().unwrap()] <= SAME_TURN_M => g.push(k),
             _ => groups.push(vec![k]),
         }
     }
-    // Turns that mostly cancel out are a jog even when one of them is slight.
     groups
         .into_iter()
         .flat_map(|g| {
             let strongest = g.iter().map(|&k| turn_at(route, k, DIRECTION_SPAN_M).abs()).fold(0.0, f32::max);
-            match g.len() > 1 && group_turn(route, &g).abs() < strongest / 2.0 {
-                true => g.into_iter().map(|k| vec![k]).collect(),
-                false => vec![g],
+            if strongest < TURN_MIN_DEG || group_turn(route, &g).abs() >= strongest / 2.0 {
+                return vec![g];
             }
+            let mut parts: Vec<Vec<usize>> = Vec::new();
+            for k in g {
+                match parts.last_mut() {
+                    Some(part) if cum[k] - cum[*part.last().unwrap()] <= SAME_JUNCTION_M => part.push(k),
+                    _ => parts.push(vec![k]),
+                }
+            }
+            parts
         })
         .collect()
 }
@@ -658,6 +668,8 @@ pub struct Guide {
     waiting: Vec<(Key, Say)>,
     pair: Option<Pair>,
     follow_up: Option<(Key, Say, u32)>,
+    /// The maneuver the last "이어서" cue announced, and when it started.
+    and_then_said: Option<(V3, u32)>,
     /// The next maneuver seen last step, to notice when the car passed it.
     next_maneuver: Option<Key>,
     continue_since: Option<u32>,
@@ -694,6 +706,7 @@ impl Guide {
             waiting: Vec::new(),
             pair: None,
             follow_up: None,
+            and_then_said: None,
             next_maneuver: None,
             continue_since: None,
             was_foggy: false,
@@ -728,6 +741,7 @@ impl Guide {
         self.wrong_way_said = false;
         self.pair = None;
         self.follow_up = None;
+        self.and_then_said = None;
         self.next_maneuver = None;
         self.continue_since = None;
         self.speeding_since = None;
@@ -849,7 +863,16 @@ impl Guide {
             cues.push((at_turn_m(speed, u.1), say(None, u)));
         }
         cues.sort_by(|a, b| b.0.total_cmp(&a.0));
-        cues
+        // A fast car reaches the stages in quick succession; a stage the next kept cue would follow too soon is
+        // skipped, so the earliest warning and the cue at the place remain.
+        let mut kept: Vec<(f32, Say)> = Vec::new();
+        for cue in cues.into_iter().rev() {
+            if kept.last().is_none_or(|k| cue.0 - k.0 >= speed * MIN_CUE_GAP_S) {
+                kept.push(cue);
+            }
+        }
+        kept.reverse();
+        kept
     }
 
     /// The cue of `event` due at `remaining`: the last one whose trigger distance was crossed. Earlier crossed
@@ -1006,6 +1029,12 @@ impl Guide {
         }
 
         if let (Some(m), Some(rem)) = (ahead.first(), next_m) {
+            // "이어서" just named this maneuver; its own cue would follow too soon.
+            if self.and_then_said.is_some_and(|(node, t)| {
+                dist2d(node, m.node) < SAME_NODE_M && now.wrapping_sub(t) < (MIN_CUE_GAP_S * 1000.0) as u32
+            }) {
+                self.played.insert(Key::new(m.node, m.event, None));
+            }
             let stages = Self::maneuver_stages(route, m.event, m.index);
             out.extend(self.due(m.event, stages, rem, s.speed, m.node, (Rank::AtManeuver, Rank::Distance), step));
             self.maneuver_cue_in_m = self
@@ -1015,16 +1044,15 @@ impl Guide {
                 .map(|(trigger, _)| rem - trigger)
                 .reduce(f32::min);
             out.extend(self.lane_cue(m, stages.0, rem));
-            // Maneuvers following closely get "이어서" after the cue before them; a voice without that cue
-            // announces them with their own cues, which come due while the car is still before the first.
-            for (i, w) in ahead.windows(2).enumerate() {
-                let (prev, n) = (w[0], w[1]);
-                if cum[n.index] - cum[prev.index] > COMPOUND_M {
-                    break;
-                }
+            // The maneuver following closely gets "이어서" after the cue of the next one; a voice without that cue
+            // announces it with its own cues, which come due while the car is still before the first. Later ones
+            // wait until they are next.
+            if let [prev, n, ..] = ahead.as_slice()
+                && cum[n.index] - cum[prev.index] <= COMPOUND_M
+            {
                 let n_rem = cum[n.index] - at.along_m;
-                if i == 0 && n.event.and_then().and_then(|e| self.utter(e, When::Now)).is_some() {
-                    self.pair = Some(Pair { first: Key::new(m.node, m.event, None), then: *n, remaining: n_rem });
+                if n.event.and_then().and_then(|e| self.utter(e, When::Now)).is_some() {
+                    self.pair = Some(Pair { first: Key::new(m.node, m.event, None), then: **n, remaining: n_rem });
                 } else {
                     let stages = Self::maneuver_stages(route, n.event, n.index);
                     out.extend(self.due(
@@ -1189,6 +1217,7 @@ impl Guide {
                 self.played.insert(key);
                 if c.rank == Rank::AndThen {
                     self.follow_up = None;
+                    self.and_then_said = c.say.node.map(|n| (n, now));
                 }
                 if c.rank == Rank::Continue {
                     self.continue_since = None;
