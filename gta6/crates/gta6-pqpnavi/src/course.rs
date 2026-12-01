@@ -12,7 +12,6 @@ use crate::gps::{self, Slot};
 use crate::mem::Image;
 use crate::natives::{self, DEFAULT_DRIVING_STYLE, SEAT_DRIVER, ScriptRef};
 use crate::offsets::path::ROAD_CLASSES;
-use crate::offsets::vehicle::SEAT_EMPTY;
 use crate::world::{self, Node, Player, Vehicle};
 use pqpnavi_core::guide::{V3, dist2d};
 use pqpnavi_core::log;
@@ -186,10 +185,12 @@ fn driving(img: &Image, player: &Player, car: Option<u32>) -> Option<Result<Vehi
     {
         return Some(Err(format!("in car {:08X}, not {car:08X}", v.guid)));
     }
-    Some(match world::driver_handle(img, v.guid)? {
-        d if d == player.guid => Ok(v.clone()),
-        SEAT_EMPTY => Err(format!("in car {:08X} with the driver seat empty", v.guid)),
-        d => Err(format!("in car {:08X}; the driver seat holds {d:08X}, not the player {:08X}", v.guid, player.guid)),
+    Some(match world::driver(img, v.guid)? {
+        Some(d) if d == player.ped => Ok(v.clone()),
+        None => Err(format!("in car {:08X} with the driver seat empty", v.guid)),
+        Some(d) => {
+            Err(format!("in car {:08X}; the driver seat holds ped {d:X}, not the player {:X}", v.guid, player.ped))
+        }
     })
 }
 
@@ -488,15 +489,20 @@ fn run(img: &Image, course: &Course, clock: &Clock) {
     }
 
     let mut last = "not read".to_owned();
-    let seated = clock.wait_for(SEATED_WITHIN, || match driving(img, &world::player(img)?, want) {
-        Some(Ok(v)) => Some(v),
-        Some(Err(why)) => {
-            last = why;
-            None
-        }
-        None => {
-            last = "in a car; its driver seat unreadable".to_owned();
-            None
+    let seated = clock.wait_for(SEATED_WITHIN, || {
+        let p = world::player(img)?;
+        match driving(img, &p, want) {
+            Some(Ok(v)) => Some(v),
+            Some(Err(why)) => {
+                last = why;
+                None
+            }
+            None => {
+                let car = p.vehicle.map_or(0, |v| v.guid);
+                let handle = world::driver_handle(img, car);
+                last = format!("in car {car:08X}; driver seat handle {handle:08X?} does not resolve to a ped");
+                None
+            }
         }
     });
     let Some((in_car, after)) = seated else {

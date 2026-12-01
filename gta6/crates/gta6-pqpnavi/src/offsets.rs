@@ -82,6 +82,17 @@ pub mod vehicle {
     /// driver's (`SET_PED_INTO_VEHICLE` seat -1 plus one, 0x2145EF0).
     pub const SEAT_HANDLES: usize = 0x84;
     pub const SEAT_EMPTY: u32 = 0x1_FFFF;
+    /// 0x4DB6390 turns an occupant handle into its ped: the handle's low 17 bits index the pool `[OCCUPANT_POOL]`
+    /// (storage `+0x0`, element size `+0x8`, slot words `+0x28`, allocated mask `+0x30`), and its high bits must
+    /// equal the slot word's generation bits.
+    pub const OCCUPANT_POOL: usize = 0xABB_6918;
+    pub const POOL_STORAGE: usize = 0x0;
+    pub const POOL_SIZE: usize = 0x8;
+    pub const POOL_SLOTS: usize = 0x28;
+    pub const POOL_MASK: usize = 0x30;
+    pub const HANDLE_INDEX: u32 = 0x1_FFFF;
+    pub const HANDLE_GENERATION: u32 = 0xFFFE_0000;
+    pub const SLOT_GENERATION: u32 = 0x7FE_0000;
     /// An entity's model info, and the model key in it (0x1B95E00 reads `[info+0x60]`).
     pub const MODEL_INFO: usize = 0x20;
     pub const MODEL_KEY: usize = 0x60;
