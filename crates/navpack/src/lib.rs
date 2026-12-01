@@ -38,6 +38,8 @@ macro_rules! events {
 events! {
     /// A route was set.
     Start = "start",
+    /// The car moved off for the first time without a route (KakaoNavi's 안전운전).
+    SafeStart = "safe_start",
     /// Distance stages to the destination.
     Destination = "destination",
     Arrive = "arrive",
@@ -136,6 +138,8 @@ pub mod phrase {
     pub const RECOMPUTE: u16 = 902;
     pub const CHECK_SPEED_LIMIT: u16 = 907;
     pub const SHARP_CURVE: u16 = 1001;
+    /// "안전운전을 시작합니다".
+    pub const SAFE_DRIVING: u16 = 9001;
     pub const FOG: u16 = 1003;
     /// Same line as `FOG`, recorded again.
     pub const FOG_AGAIN: u16 = 1031;
@@ -187,6 +191,7 @@ pub mod phrase {
         LEFT_LANES,
         RIGHT_LANES,
         STRAIGHT_LANE,
+        SAFE_DRIVING,
     ];
 }
 
@@ -301,6 +306,7 @@ fn notice(has: &impl Fn(u16) -> bool, event: Event) -> Option<u16> {
     use phrase::*;
     match event {
         Event::Start => first(has, &[START]),
+        Event::SafeStart => first(has, &[SAFE_DRIVING]),
         Event::Arrive => first(has, &[ARRIVE]),
         Event::Recompute => first(has, &[RECOMPUTE]),
         Event::Speeding => first(has, &[CHECK_SPEED_LIMIT]),
@@ -319,7 +325,7 @@ pub fn compose(event: Event, when: When, has: impl Fn(u16) -> bool) -> Option<Ut
     let mut u = Utterance::default();
     if let Some(id) = notice(&has, event) {
         let lead = match event {
-            Event::Start => Some(effect::START),
+            Event::Start | Event::SafeStart => Some(effect::START),
             Event::Arrive => Some(effect::ARRIVE),
             _ => None,
         };
@@ -501,6 +507,7 @@ mod tests {
     fn effects_lead_start_arrival_and_the_last_stage_only() {
         let fx = |e: Event, w: When| compose(e, w, |_| true).map(|u| u.ids().to_vec());
         assert_eq!(fx(Event::Start, When::Now), Some(vec![effect::START, 900]));
+        assert_eq!(fx(Event::SafeStart, When::Now), Some(vec![effect::START, 9001]));
         assert_eq!(fx(Event::Arrive, When::Now), Some(vec![effect::ARRIVE, 901]));
         assert_eq!(fx(Event::TurnLeft, When::Now), Some(vec![effect::LAST_STAGE, 101, 300]));
         assert_eq!(fx(Event::TurnLeft, When::Stage(250.0)), Some(vec![effect::LAST_STAGE, 101, 300]));

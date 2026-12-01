@@ -19,7 +19,7 @@ fn book_ms(ms: u32, missing: &[u16]) -> Phrasebook {
         .chain(300..=340)
         .chain([400])
         .chain(900..=907)
-        .chain([1001, 1003, 1090, 2101, 2102, 2106])
+        .chain([1001, 1003, 1090, 2101, 2102, 2106, 9001])
         .filter(|id| !missing.contains(id))
         .map(|id| (id, ms))
         .collect()
@@ -401,6 +401,46 @@ fn speeding_on_a_route_is_told_by_the_route_points_street_not_the_nearest_node()
 fn unnamed_route_points_take_the_nearest_named_streets_limit() {
     assert!(!speeding_on_route(None, true, 105.0));
     assert!(speeding_on_route(None, false, 90.0));
+}
+
+/// The times the guide said "안전운전을 시작합니다" over ticks of whether the player drives, the speed in m/s and
+/// whether the game has a route.
+fn safe_starts(ticks: &[(bool, f32, bool)]) -> Vec<u32> {
+    let route = build(&[leg(0.0, 1_500.0)]);
+    let mut guide = Guide::new(book(&[]), limits());
+    ticks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(driving, speed, routed))| {
+            let t = i as u32 * TICK_MS;
+            let snap = Snapshot {
+                time_ms: 1_000 + t,
+                driving,
+                pos: [0.0; 3],
+                heading_deg: 0.0,
+                speed,
+                route: if routed { RouteState::Ready(route.clone()) } else { RouteState::None },
+                foggy: false,
+                highway: false,
+            };
+            guide.step(&snap).say.filter(|s| s.event == Event::SafeStart).map(|s| {
+                assert_eq!(s.utterance.ids(), [phrase::SAFE_DRIVING]);
+                t
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn moving_off_without_a_destination_starts_safe_driving_once_per_ride() {
+    let ride = |n: usize, speed: f32| std::iter::repeat_n((true, speed, false), n);
+    let out = std::iter::repeat_n((false, 0.0, false), 5);
+    let ticks: Vec<_> = ride(20, 0.0).chain(ride(30, 10.0)).chain(ride(5, 0.0)).chain(ride(30, 10.0)).collect();
+    assert_eq!(safe_starts(&ticks), [2_000], "standing in the car says nothing; moving off says it once");
+    let two_rides: Vec<_> = ride(20, 10.0).chain(out).chain(ride(20, 10.0)).collect();
+    assert_eq!(safe_starts(&two_rides), [0, 2_500], "getting in again starts a new ride");
+    let routed: Vec<_> = std::iter::repeat_n((true, 10.0, true), 40).collect();
+    assert!(safe_starts(&routed).is_empty(), "a route gets the route start instead");
 }
 
 #[test]
