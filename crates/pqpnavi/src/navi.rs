@@ -153,17 +153,22 @@ pub struct Navi {
     street_read: Option<u32>,
     /// The game's English text by key, for the street names the speed limits are told by.
     english: Names,
+    /// The game window had focus at the last tick. The game keeps running but goes silent without it (FusionFix
+    /// BlockOnLostFocus = 0), so the voice goes silent too.
+    focused: bool,
+}
+
+/// The game's window is the foreground window.
+fn game_focused() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    pid == unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() }
 }
 
 pub fn key_pressed(vk: i32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
-        pid == windows_sys::Win32::System::Threading::GetCurrentProcessId()
-            && (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
-    }
+    game_focused() && (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
 }
 
 fn cue_text(s: &Say) -> String {
@@ -222,6 +227,7 @@ impl Navi {
             street: String::new(),
             street_read: None,
             english: english_text.unwrap_or_default(),
+            focused: true,
         };
         log!("voices: {:?}, {} effects", navi.ids, navi.effects.loaded());
         gps::set_muted(navi.speaker.is_some() && !navi.ids.is_empty());
@@ -319,7 +325,7 @@ impl Navi {
         let owned = self.cars.set_voice(car, &id);
         self.use_voice(&id);
         log!("SWITCH gt={now} car={:?} owned={owned} voice={id}", self.car);
-        let gain = self.settings.gain();
+        let gain = self.gain();
         if let (Some(speaker), Some(v)) = (&self.speaker, self.voices.get(&id))
             && let Some(u) = v.preview()
         {
@@ -393,7 +399,20 @@ impl Navi {
         }
     }
 
+    /// The voice's volume: the setting's, or none while the game window is in the background.
+    fn gain(&self) -> f32 {
+        if self.focused { self.settings.gain() } else { 0.0 }
+    }
+
     pub fn tick(&mut self, ped: u32, now: u32) {
+        let focused = game_focused();
+        if focused != self.focused {
+            self.focused = focused;
+            if let Some(speaker) = &self.speaker {
+                speaker.set_volume(self.gain());
+            }
+            log!("FOCUS gt={now} focused={focused}");
+        }
         self.observe_car(ped, now);
         let key = key_pressed(self.settings.switch_key);
         if key && !self.key_was_down {
@@ -457,7 +476,7 @@ impl Navi {
             log!("DROP gt={now} {}", cue_text(d));
         }
         let Some(say) = step.say else { return };
-        let gain = self.settings.gain();
+        let gain = self.gain();
         let voice = self.voice.clone().unwrap_or_default();
         if let (Some(speaker), Some(v)) = (&self.speaker, self.voices.get(&voice)) {
             speaker.play(v.clips(&say.utterance, &self.effects), gain);
