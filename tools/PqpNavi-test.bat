@@ -156,7 +156,7 @@ exit /b 1
 
 rem Waits while a Foxhound.exe or victory.exe of this game folder runs; another install's do not count.
 :wait_game
-pwsh -NoProfile -NonInteractive -Command "$d = [IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd('\') + '\'; while (@(Get-CimInstance Win32_Process -Filter 'name=''victory.exe'' or name=''Foxhound.exe''' | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }).Count) { Start-Sleep -Seconds 2 }" || (
+pwsh -NoProfile -NonInteractive -Command "$d = [IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd('\') + '\'; while (@(Get-CimInstance Win32_Process -Filter 'name=''victory.exe'' or name=''Foxhound.exe''' -ErrorAction Stop | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }).Count) { Start-Sleep -Seconds 2 }" || (
     echo Could not tell whether the game still runs; the files stay as they are.
     exit /b 1
 )
