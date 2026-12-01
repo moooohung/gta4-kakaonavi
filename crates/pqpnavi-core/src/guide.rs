@@ -1,7 +1,7 @@
 //! PqpNavi guidance: a pure state machine that turns snapshots of a route polyline and the car into the voice
 //! cues to speak. Plain data goes in and out, so recorded logs replay it exactly; nothing here knows the game.
 
-use navpack::{Event, Utterance, When, compose};
+use navpack::{Detail, Event, Utterance, When, compose_with};
 use std::collections::{HashMap, HashSet};
 
 pub type V3 = [f32; 3];
@@ -155,6 +155,16 @@ pub struct Route {
     /// route's junctions and shape. An empty list means the game names no maneuver. Highway entries and exits
     /// still come from the route's fast stretches.
     pub turns: Option<Vec<GivenTurn>>,
+    /// The lanes the game names for maneuvers, where it names them.
+    pub lane_numbers: Vec<GivenLane>,
+}
+
+/// The lane to drive in, counted from the left from 1, for the maneuver at route point `index` or at the
+/// junction group that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GivenLane {
+    pub index: usize,
+    pub lane: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +300,14 @@ impl Route {
 
     fn tunnel(&self, i: usize) -> bool {
         self.road(i).tunnel
+    }
+
+    /// The lane the game names for the maneuver at point `index`.
+    fn given_lane(&self, index: usize) -> Option<u8> {
+        let groups = junction_groups(self);
+        let group = groups.iter().find(|g| g.contains(&index));
+        let here = |i: usize| i == index || group.is_some_and(|g| g.contains(&i));
+        self.lane_numbers.iter().find(|l| here(l.index)).map(|l| l.lane)
     }
 }
 
@@ -1011,7 +1029,11 @@ impl Guide {
 
     /// What the voice says for `event` `when`, and how long that takes; None when it cannot say it.
     fn utter(&self, event: Event, when: When) -> Option<(Utterance, u32)> {
-        let u = compose(event, when, |id| self.book.contains_key(&id))?;
+        self.utter_with(event, when, Detail::None)
+    }
+
+    fn utter_with(&self, event: Event, when: When, detail: Detail) -> Option<(Utterance, u32)> {
+        let u = compose_with(event, when, detail, |id| self.book.contains_key(&id))?;
         Some((u, u.ids().iter().map(|id| self.book[id]).sum()))
     }
 
@@ -1199,23 +1221,25 @@ impl Guide {
         Some(Candidate { rank, say: cue, key: Some(key), late_below_m })
     }
 
-    /// "왼쪽/오른쪽 차로로 주행하세요" for maneuver `m`, `remaining` metres ahead, when its road has lanes to choose
-    /// from: once, from its last distance stage until its cue at the junction.
-    fn lane_cue(&self, m: &Point, stages: &[u32], remaining: f32) -> Option<Candidate> {
+    /// The lane cue of maneuver `m` on `route`, `remaining` metres ahead: the lane the game names for it ("2차로로
+    /// 주행하세요"), else "왼쪽/오른쪽 차로로 주행하세요" when its road has lanes to choose from. Once, from its
+    /// last distance stage until its cue at the junction.
+    fn lane_cue(&self, route: &Route, m: &Point, stages: &[u32], remaining: f32) -> Option<Candidate> {
         let event = match m.event {
             Event::TurnLeft | Event::KeepLeft | Event::ExitLeft => Event::LaneLeft,
             Event::TurnRight | Event::KeepRight | Event::ExitRight => Event::LaneRight,
             _ => return None,
         };
         let key = Key::new(m.node, event, None);
+        let lane = route.given_lane(m.index);
         let due = remaining <= *stages.last()? as f32
-            && m.lanes >= LANE_GUIDANCE_MIN_LANES
+            && (lane.is_some() || m.lanes >= LANE_GUIDANCE_MIN_LANES)
             && !self.played.contains(&key)
             && !self.played.contains(&Key::new(m.node, m.event, None));
         if !due {
             return None;
         }
-        let (utterance, duration_ms) = self.utter(event, When::Now)?;
+        let (utterance, duration_ms) = self.utter_with(event, When::Now, lane.map_or(Detail::None, Detail::Lane))?;
         let say = Say { event, at_m: None, duration_ms, remaining_m: Some(remaining), node: Some(m.node), utterance };
         Some(Candidate::new(Rank::Lane, say, Some(key)))
     }
@@ -1309,7 +1333,7 @@ impl Guide {
                 .filter(|(trigger, c)| *trigger < rem && !self.played.contains(&Key::new(m.node, m.event, c.at_m)))
                 .map(|(trigger, _)| rem - trigger)
                 .reduce(f32::min);
-            out.extend(self.lane_cue(m, stages.0, rem));
+            out.extend(self.lane_cue(route, m, stages.0, rem));
             // The maneuver following closely gets "이어서" after the cue of the next one; a voice without that cue
             // announces it with its own cues, which come due while the car is still before the first. Later ones
             // wait until they are next.

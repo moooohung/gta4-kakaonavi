@@ -4,7 +4,7 @@
 
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
-    CameraMode, Crossing, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions, Landmark, Limits, Phrasebook,
+    CameraMode, Crossing, GivenLane, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions, Landmark, Limits, Phrasebook,
     RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, TurnKind, V3, has_camera, highway_by_name, is_highway,
     is_highway_with, maneuvers,
 };
@@ -21,6 +21,7 @@ fn book_ms(ms: u32, missing: &[u16]) -> Phrasebook {
         .chain([400])
         .chain(900..=907)
         .chain([1001, 1003, 1090, 2101, 2102, 2106, 9001])
+        .chain(2200..=2209)
         .filter(|id| !missing.contains(id))
         .map(|id| (id, ms))
         .collect()
@@ -111,6 +112,26 @@ fn turns_from(route: &Route, k: usize) -> Option<Vec<GivenTurn>> {
     Some(turns.iter().filter(|t| t.index >= k).map(|t| GivenTurn { index: t.index - k, ..*t }).collect())
 }
 
+/// The route as the game shows it once the car passed point `k`.
+fn trimmed(route: &Route, k: usize) -> Route {
+    Route {
+        dest: route.dest,
+        points: route.points[k..].to_vec(),
+        roads: route.roads[k..].to_vec(),
+        crossings: route.crossings.iter().filter(|c| c.seg >= k).map(|c| Crossing { seg: c.seg - k, ..*c }).collect(),
+        signals: from_point(&route.signals, k),
+        tolls: from_point(&route.tolls, k),
+        turns: turns_from(route, k),
+        lane_numbers: route
+            .lane_numbers
+            .iter()
+            .filter(|l| l.index >= k)
+            .map(|l| GivenLane { index: l.index - k, ..*l })
+            .collect(),
+        ..Route::default()
+    }
+}
+
 /// What the guide said while a car drove the whole route, with how far along the route the car was then.
 fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
     let p = &route.points;
@@ -128,28 +149,13 @@ fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
         let t = (a - cum[k]) / (cum[k + 1] - cum[k]);
         let pos: V3 = [p[k][0] + (p[k + 1][0] - p[k][0]) * t, p[k][1] + (p[k + 1][1] - p[k][1]) * t, p[k][2]];
         let heading_deg = (-(p[k + 1][0] - p[k][0])).atan2(p[k + 1][1] - p[k][1]).to_degrees();
-        let trimmed = Route {
-            dest: route.dest,
-            points: p[k..].to_vec(),
-            roads: route.roads[k..].to_vec(),
-            crossings: route
-                .crossings
-                .iter()
-                .filter(|c| c.seg >= k)
-                .map(|c| Crossing { seg: c.seg - k, ..*c })
-                .collect(),
-            signals: from_point(&route.signals, k),
-            tolls: from_point(&route.tolls, k),
-            turns: turns_from(route, k),
-            ..Route::default()
-        };
         let snap = Snapshot {
             time_ms: time,
             driving: true,
             pos,
             heading_deg,
             speed: d.speed,
-            route: if a < total { RouteState::Ready(trimmed) } else { RouteState::None },
+            route: if a < total { RouteState::Ready(trimmed(route, k)) } else { RouteState::None },
             foggy: d.foggy_after_m.is_some_and(|m| a >= m),
             highway: d.highway,
         };
@@ -817,6 +823,47 @@ fn single_lane_road_or_voice_without_the_phrase_gets_no_lane_cue() {
     assert_eq!(lane_cues(&two, &book(&[phrase::RIGHT_LANES])), 0);
 }
 
+fn lane_cues(said: &[(f32, Say)]) -> Vec<(Event, Vec<u16>)> {
+    said.iter()
+        .filter(|(_, s)| matches!(s.event, Event::LaneLeft | Event::LaneRight))
+        .map(|(_, s)| (s.event, s.utterance.ids().to_vec()))
+        .collect()
+}
+
+#[test]
+fn a_lane_the_game_names_is_the_maneuvers_one_lane_cue() {
+    let mut route = build(&[lanes(leg(0.0, 1_400.0), 3), turn(-90.0, 200.0)]);
+    route.lane_numbers = vec![GivenLane { index: 70, lane: 3 }];
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(lane_cues(&said), [(Event::LaneRight, vec![2202])]);
+    let around: Vec<(Event, Option<u32>)> =
+        events(&said).into_iter().filter(|(e, _)| matches!(e, Event::TurnRight | Event::LaneRight)).collect();
+    assert_eq!(around[2..], [(Event::LaneRight, None), (Event::TurnRight, None)]);
+}
+
+#[test]
+fn a_named_lane_is_said_where_the_lane_count_is_unknown() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(90.0, 200.0)]);
+    route.lane_numbers = vec![GivenLane { index: 70, lane: 1 }];
+    assert_eq!(lane_cues(&drive(&route, &book(&[]), CITY)), [(Event::LaneLeft, vec![2200])]);
+}
+
+#[test]
+fn a_named_lane_belongs_to_the_maneuver_at_its_junction_group_only() {
+    // The GPS draws the crossing as two junction nodes 20 m apart; the lane is named at the first.
+    let mut route = build(&[leg(0.0, 1_380.0), turn(0.0, 20.0), turn(-90.0, 200.0)]);
+    route.lane_numbers = vec![GivenLane { index: 69, lane: 2 }, GivenLane { index: 40, lane: 1 }];
+    assert_eq!(lane_cues(&drive(&route, &book(&[]), CITY)), [(Event::LaneRight, vec![2201])]);
+}
+
+#[test]
+fn a_voice_without_the_lane_numbers_says_the_side_once() {
+    let mut route = build(&[lanes(leg(0.0, 1_400.0), 3), turn(-90.0, 200.0)]);
+    route.lane_numbers = vec![GivenLane { index: 70, lane: 3 }];
+    let said = drive(&route, &book(&[2202]), CITY);
+    assert_eq!(lane_cues(&said), [(Event::LaneRight, vec![phrase::RIGHT_LANES])]);
+}
+
 #[test]
 fn long_greeting_yields_to_a_turn_cue() {
     let route = build(&[leg(0.0, 200.0), turn(90.0, 300.0)]);
@@ -1037,28 +1084,13 @@ fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideCo
         let t = (a - cum[k]) / (cum[k + 1] - cum[k]);
         let pos: V3 = [p[k][0] + (p[k + 1][0] - p[k][0]) * t, p[k][1] + (p[k + 1][1] - p[k][1]) * t, p[k][2]];
         let heading_deg = (-(p[k + 1][0] - p[k][0])).atan2(p[k + 1][1] - p[k][1]).to_degrees();
-        let trimmed = Route {
-            dest: route.dest,
-            points: p[k..].to_vec(),
-            roads: route.roads[k..].to_vec(),
-            crossings: route
-                .crossings
-                .iter()
-                .filter(|c| c.seg >= k)
-                .map(|c| Crossing { seg: c.seg - k, ..*c })
-                .collect(),
-            signals: from_point(&route.signals, k),
-            tolls: from_point(&route.tolls, k),
-            turns: turns_from(route, k),
-            ..Route::default()
-        };
         let snap = Snapshot {
             time_ms: time,
             driving: true,
             pos,
             heading_deg,
             speed: d.speed,
-            route: if a < total { RouteState::Ready(trimmed) } else { RouteState::None },
+            route: if a < total { RouteState::Ready(trimmed(route, k)) } else { RouteState::None },
             foggy: d.foggy_after_m.is_some_and(|m| a >= m),
             highway: d.highway,
         };

@@ -112,7 +112,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &SlotRoads) -> RouteState {
                 signals: roads.signals.clone(),
                 tolls: roads.tolls.clone(),
                 junctions: roads.junctions.clone(),
-                turns: None,
+                ..Route::default()
             })
         }
         Some(s) => RouteState::Calculating { dest: s.dest },
