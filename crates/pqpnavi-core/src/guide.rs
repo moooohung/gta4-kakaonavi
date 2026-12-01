@@ -1041,8 +1041,6 @@ pub struct Guide {
     waiting: Vec<(Key, Say)>,
     pair: Option<Pair>,
     follow_up: Option<(Key, Say, u32)>,
-    /// The maneuver the last "이어서" cue announced, and when it started.
-    and_then_said: Option<(V3, u32)>,
     /// The forks into tunnels, overpasses and underpasses the route showed, by node: their cues announce the
     /// structure, so it gets no cue of its own.
     forks_into: Vec<(V3, Event)>,
@@ -1090,7 +1088,6 @@ impl Guide {
             waiting: Vec::new(),
             pair: None,
             follow_up: None,
-            and_then_said: None,
             forks_into: Vec::new(),
             next_maneuver: None,
             continue_since: None,
@@ -1126,7 +1123,6 @@ impl Guide {
         self.wrong_way_said = false;
         self.pair = None;
         self.follow_up = None;
-        self.and_then_said = None;
         self.forks_into.clear();
         self.next_maneuver = None;
         self.continue_since = None;
@@ -1430,12 +1426,6 @@ impl Guide {
         }
 
         if let (Some(m), Some(rem)) = (ahead.first(), next_m) {
-            // "이어서" just named this maneuver; its own cue would follow too soon.
-            if self.and_then_said.is_some_and(|(node, t)| {
-                dist2d(node, m.node) < SAME_NODE_M && now.wrapping_sub(t) < (MIN_CUE_GAP_S * 1000.0) as u32
-            }) {
-                self.played.insert(Key::new(m.node, m.event, None));
-            }
             let stages = self.maneuver_stages(route, m.event, m.index);
             let cue = (m.event, m.detail);
             out.extend(self.due(cue, stages, rem, s.speed, m.node, (Rank::AtManeuver, Rank::Distance), step));
@@ -1638,7 +1628,6 @@ impl Guide {
                 self.played.insert(key);
                 if c.rank == Rank::AndThen {
                     self.follow_up = None;
-                    self.and_then_said = c.say.node.map(|n| (n, now));
                 }
                 if c.rank == Rank::Continue {
                     self.continue_since = None;
