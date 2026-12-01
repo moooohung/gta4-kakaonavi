@@ -82,8 +82,13 @@ events! {
     Speeding = "speeding",
     /// A signal-controlled junction ahead has a red-light camera.
     RedLightCamera = "red_light_camera",
-    /// The route passes a toll booth ahead.
+    /// The route passes a toll booth ahead; at the booth, its fare where the route knows it.
     Toll = "toll",
+    /// The route crosses a railway at the level of the road.
+    RailCrossing = "rail_crossing",
+    /// The route passes a rest area, or the last one before the destination.
+    RestArea = "rest_area",
+    LastRestArea = "last_rest_area",
     /// The next maneuver, to the left or right, is taken from those lanes, or from the lane the route names.
     LaneLeft = "lane_left",
     LaneRight = "lane_right",
@@ -142,6 +147,22 @@ pub mod phrase {
     pub const OVERPASS_FORK: [u16; 4] = [346, 347, 348, 349];
     pub const UNDERPASS_FORK: [u16; 4] = [350, 351, 352, 353];
     pub const TOLL: u16 = 400;
+    /// "요금은", then the fare's digits, then "원입니다".
+    pub const FARE: u16 = 401;
+    pub const WON: u16 = 402;
+    /// The phrase of digit `d` (1 to 9) of the tens, hundreds, thousands and ten-thousands of a fare:
+    /// `FARE_DIGITS[place][d - 1]`, "10" to "9만".
+    pub const FARE_DIGITS: [[u16; 9]; 4] = [
+        [411, 412, 413, 414, 415, 416, 417, 418, 419],
+        [421, 422, 423, 424, 425, 426, 427, 428, 429],
+        [431, 432, 433, 434, 435, 436, 437, 438, 439],
+        [441, 442, 443, 444, 445, 446, 447, 448, 449],
+    ];
+    /// "철도 건널목이 있습니다. 일시정지 이후 통과하세요".
+    pub const RAIL_CROSSING: u16 = 1010;
+    /// "경로상 마지막 휴게소입니다" and "휴게소가 있습니다".
+    pub const LAST_REST_AREA: u16 = 9005;
+    pub const REST_AREA: u16 = 9006;
     pub const START: u16 = 900;
     pub const ARRIVE: u16 = 901;
     pub const RECOMPUTE: u16 = 902;
@@ -206,6 +227,47 @@ pub mod phrase {
         352,
         353,
         TOLL,
+        FARE,
+        WON,
+        411,
+        412,
+        413,
+        414,
+        415,
+        416,
+        417,
+        418,
+        419,
+        421,
+        422,
+        423,
+        424,
+        425,
+        426,
+        427,
+        428,
+        429,
+        431,
+        432,
+        433,
+        434,
+        435,
+        436,
+        437,
+        438,
+        439,
+        441,
+        442,
+        443,
+        444,
+        445,
+        446,
+        447,
+        448,
+        449,
+        RAIL_CROSSING,
+        LAST_REST_AREA,
+        REST_AREA,
         START,
         ARRIVE,
         RECOMPUTE,
@@ -285,6 +347,8 @@ pub enum Detail {
     Lane(u8),
     /// A tunnel, overpass or underpass cue where the road forks before it.
     Fork(Fork),
+    /// A toll cue's fare in won, said at the booth.
+    Fare(u32),
 }
 
 /// The clips of one utterance in playing order: phrase ids of the voice, and effect ids (see `effect`).
@@ -374,6 +438,9 @@ fn maneuver(has: &impl Fn(u16) -> bool, event: Event, detail: Detail) -> Option<
         Event::SteepGrade => (None, first(has, &[STEEP_GRADE])?),
         Event::RedLightCamera => (None, first(has, &[RED_LIGHT_CAMERA])?),
         Event::Toll => (None, first(has, &[TOLL])?),
+        Event::RailCrossing => (None, first(has, &[RAIL_CROSSING])?),
+        Event::RestArea => (None, first(has, &[REST_AREA])?),
+        Event::LastRestArea => (None, first(has, &[LAST_REST_AREA])?),
         Event::Destination => (None, first(has, &[NEAR_DESTINATION])?),
         _ => return None,
     })
@@ -408,8 +475,31 @@ pub fn compose(event: Event, when: When, has: impl Fn(u16) -> bool) -> Option<Ut
     compose_with(event, when, Detail::None, has)
 }
 
+/// "요금은 2500원입니다": a phrase for each non-zero digit of `won` from its tens to its ten-thousands. None when
+/// it has other digits, too many to fit an utterance, or a phrase the voice lacks.
+fn fare(has: &impl Fn(u16) -> bool, won: u32) -> Option<Utterance> {
+    if !won.is_multiple_of(10) || won >= 100_000 {
+        return None;
+    }
+    let digits: Vec<u16> = (0..phrase::FARE_DIGITS.len())
+        .rev()
+        .filter_map(|place| {
+            let d = won / 10u32.pow(place as u32 + 1) % 10;
+            (d > 0).then(|| phrase::FARE_DIGITS[place][d as usize - 1])
+        })
+        .collect();
+    if digits.is_empty() || digits.len() > Utterance::MAX - 2 {
+        return None;
+    }
+    let ids: Vec<u16> = [phrase::FARE].into_iter().chain(digits).chain([phrase::WON]).collect();
+    ids.iter().all(|&id| has(id)).then(|| Utterance::from_ids(&ids))
+}
+
 /// The utterance for `event` said `when` with `detail`, as `compose`.
 pub fn compose_with(event: Event, when: When, detail: Detail, has: impl Fn(u16) -> bool) -> Option<Utterance> {
+    if let (Event::Toll, When::Now, Detail::Fare(won)) = (event, when, detail) {
+        return fare(&has, won);
+    }
     let mut u = Utterance::default();
     if let Some(id) = notice(&has, event, detail) {
         let lead = match event {
@@ -613,7 +703,13 @@ mod tests {
     fn details() -> Vec<Detail> {
         let lanes = (0..=11).map(Detail::Lane);
         let forks = [Side::Left, Side::Right].into_iter().flat_map(|s| [Fork::Into(s), Fork::Beside(s)]);
-        [Detail::None].into_iter().chain(lanes).chain(forks.map(Detail::Fork)).collect()
+        let fares = (1..=4).flat_map(|place| (1..=9).map(move |d| d * 10u32.pow(place))).chain([0, 2_500, 12_500]);
+        [Detail::None]
+            .into_iter()
+            .chain(lanes)
+            .chain(forks.map(Detail::Fork))
+            .chain(fares.map(Detail::Fare))
+            .collect()
     }
 
     #[test]
@@ -669,6 +765,29 @@ mod tests {
         assert_eq!(fork(Event::Underpass, Fork::Beside(Side::Left), &[351]), None);
         assert_eq!(fork(Event::Tunnel, Fork::Into(Side::Left), &[342, 340]), None);
         assert_eq!(ids_with(Event::Overpass, When::Now, Detail::None, voice(&[])), Some(vec![101, 310]));
+    }
+
+    #[test]
+    fn toll_fare_is_said_at_the_booth_digit_by_digit_within_one_utterance() {
+        let toll = |when, won, missing: &[u16]| ids_with(Event::Toll, when, Detail::Fare(won), voice(missing));
+        assert_eq!(toll(When::Now, 2_500, &[]), Some(vec![401, 432, 425, 402]));
+        assert_eq!(toll(When::Now, 1_000, &[]), Some(vec![401, 431, 402]));
+        assert_eq!(toll(When::Now, 50_000, &[]), Some(vec![401, 445, 402]));
+        assert_eq!(toll(When::Now, 990, &[]), Some(vec![401, 429, 419, 402]));
+        assert_eq!(toll(When::Stage(320.0), 2_500, &[]), Some(vec![102, phrase::TOLL]));
+        assert_eq!(toll(When::Now, 12_500, &[]), None);
+        assert_eq!(toll(When::Now, 2_505, &[]), None);
+        assert_eq!(toll(When::Now, 100_000, &[]), None);
+        assert_eq!(toll(When::Now, 0, &[]), None);
+        assert_eq!(toll(When::Now, 2_500, &[425]), None);
+    }
+
+    #[test]
+    fn rail_crossing_and_rest_areas_are_said_with_their_distance() {
+        assert_eq!(ids(Event::RailCrossing, When::Stage(320.0), voice(&[])), Some(vec![102, 1010]));
+        assert_eq!(ids(Event::RestArea, When::Stage(320.0), |id| id != 101), Some(vec![102, 9006]));
+        assert_eq!(ids(Event::LastRestArea, When::Stage(320.0), |id| id != 101), Some(vec![102, 9005]));
+        assert_eq!(ids(Event::RestArea, When::Stage(320.0), |id| id != 9006), None);
     }
 
     #[test]

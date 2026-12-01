@@ -5,7 +5,8 @@
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
     CameraMode, Crossing, Fork, GivenFork, GivenLane, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions,
-    Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, Structure, TurnKind, V3, has_camera, highway_by_name, is_highway,
+    Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, Structure, Toll, TurnKind,
+    V3, has_camera, highway_by_name, is_highway,
     is_highway_with, maneuvers,
 };
 
@@ -18,9 +19,9 @@ fn book_ms(ms: u32, missing: &[u16]) -> Phrasebook {
     (100..=110)
         .chain(200..=203)
         .chain(300..=353)
-        .chain([400])
+        .chain(400..=449)
         .chain(900..=907)
-        .chain([1001, 1003, 1013, 1090, 2101, 2102, 2106, 9001])
+        .chain([1001, 1003, 1010, 1013, 1090, 2101, 2102, 2106, 9001, 9005, 9006])
         .chain(2200..=2209)
         .filter(|id| !missing.contains(id))
         .map(|id| (id, ms))
@@ -120,7 +121,14 @@ fn trimmed(route: &Route, k: usize) -> Route {
         roads: route.roads[k..].to_vec(),
         crossings: route.crossings.iter().filter(|c| c.seg >= k).map(|c| Crossing { seg: c.seg - k, ..*c }).collect(),
         signals: from_point(&route.signals, k),
-        tolls: from_point(&route.tolls, k),
+        tolls: route
+            .tolls
+            .iter()
+            .filter(|t| t.site.seg >= k)
+            .map(|t| Toll { site: Landmark { seg: t.site.seg - k, ..t.site }, ..*t })
+            .collect(),
+        rail_crossings: from_point(&route.rail_crossings, k),
+        rest_areas: from_point(&route.rest_areas, k),
         turns: turns_from(route, k),
         lane_numbers: route
             .lane_numbers
@@ -818,8 +826,44 @@ fn toll_route(north: bool) -> Route {
         false => shifted(build(&[leg(180.0, 1_400.0)]), 0.0, 1_400.0),
     };
     let seg = route.points.iter().position(|p| (p[1] - 700.0).abs() < 1.0).unwrap();
-    route.tolls.push(Landmark { seg, at: [-12.0, 700.0, 0.0] });
+    route.tolls.push(Toll { site: Landmark { seg, at: [-12.0, 700.0, 0.0] }, fare_won: None });
     route
+}
+
+#[test]
+fn a_toll_with_a_fare_the_voice_can_say_gets_it_at_the_booth() {
+    let mut route = toll_route(true);
+    route.tolls[0].fare_won = Some(2_500);
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::Toll), [vec![102, phrase::TOLL], vec![401, 432, 425, 402]]);
+    route.tolls[0].fare_won = Some(12_500);
+    assert_eq!(phrases(&drive(&route, &book(&[]), CITY), Event::Toll), [vec![102, phrase::TOLL]]);
+}
+
+#[test]
+fn a_rail_crossing_of_two_tracks_is_warned_once_with_its_distance() {
+    let mut route = build(&[leg(0.0, 1_400.0)]);
+    route.rail_crossings = vec![Landmark { seg: 35, at: [0.0, 710.0, 0.0] }, Landmark { seg: 35, at: [0.0, 714.0, 0.0] }];
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::RailCrossing), [vec![102, phrase::RAIL_CROSSING]]);
+    assert!(phrases(&drive(&route, &book(&[phrase::RAIL_CROSSING]), CITY), Event::RailCrossing).is_empty());
+}
+
+#[test]
+fn the_last_rest_area_on_the_route_is_named_the_last() {
+    let mut route = build(&[leg(0.0, 2_000.0)]);
+    route.rest_areas =
+        vec![Landmark { seg: 75, at: [-15.0, 1_510.0, 0.0] }, Landmark { seg: 30, at: [-15.0, 610.0, 0.0] }];
+    let said = drive(&route, &book(&[]), CITY);
+    let rest: Vec<(Event, Vec<u16>)> = said
+        .iter()
+        .filter(|(_, s)| matches!(s.event, Event::RestArea | Event::LastRestArea))
+        .map(|(_, s)| (s.event, s.utterance.ids().to_vec()))
+        .collect();
+    assert_eq!(
+        rest,
+        [(Event::RestArea, vec![102, phrase::REST_AREA]), (Event::LastRestArea, vec![102, phrase::LAST_REST_AREA])]
+    );
 }
 
 #[test]
