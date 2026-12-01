@@ -10,7 +10,7 @@
 //!   name table at 0x1032FE8. It only copies the phrase into the entity, and both callers ignore its result.
 
 use crate::mem;
-use pqpnavi_core::guide::{Crossing, Landmark, RoadPoint, Route, RouteState, V3, dist2d, is_highway};
+use pqpnavi_core::guide::{Crossing, Junctions, Landmark, RoadPoint, Route, RouteState, V3, dist2d, is_highway};
 use pqpnavi_core::log;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -76,6 +76,8 @@ pub struct SlotRoads {
     pub crossings: Vec<Crossing>,
     pub signals: Vec<Landmark>,
     pub tolls: Vec<Landmark>,
+    /// The roads at the route's junction groups.
+    pub junctions: Junctions,
 }
 
 /// Whether a path link with byte +5 `link` leads to traffic lights.
@@ -109,6 +111,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &SlotRoads) -> RouteState {
                 crossings: roads.crossings.clone(),
                 signals: roads.signals.clone(),
                 tolls: roads.tolls.clone(),
+                junctions: roads.junctions.clone(),
             })
         }
         Some(s) => RouteState::Calculating { dest: s.dest },

@@ -4,8 +4,8 @@
 
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
-    CameraMode, Crossing, Guide, GuideConfig, Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say,
-    Snapshot, Stages, V3, has_camera, highway_by_name, is_highway, is_highway_with, maneuvers,
+    CameraMode, Crossing, Guide, GuideConfig, JunctionGeometry, Junctions, Landmark, Limits, Phrasebook, RoadPoint,
+    Route, RouteState, Say, Snapshot, Stages, V3, has_camera, highway_by_name, is_highway, is_highway_with, maneuvers,
 };
 
 const STEP_M: f32 = 20.0;
@@ -133,6 +133,7 @@ fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
                 .collect(),
             signals: from_point(&route.signals, k),
             tolls: from_point(&route.tolls, k),
+            ..Route::default()
         };
         let snap = Snapshot {
             time_ms: time,
@@ -203,6 +204,77 @@ fn a_crossing_the_gps_draws_as_a_zigzag_is_one_maneuver_the_way_the_road_goes() 
     );
     let events: Vec<Event> = maneuvers(&left_then_right).iter().map(|m| m.event).collect();
     assert_eq!(events, [Event::KeepLeft, Event::TurnRight]);
+}
+
+/// The maneuvers of a route that runs north to a junction at its point 1 and leaves it bending `bend` degrees
+/// (positive left), where the map gives the roads there, if any, as bends from the approach: the route's road
+/// and the other roads a car can leave on.
+fn at_junction(bend: f32, roads: Option<(f32, &[f32])>) -> Vec<Event> {
+    let out = unit(bend);
+    let mut route = logged_route(&[[0.0, 0.0], [0.0, 100.0], [out[0] * 100.0, 100.0 + out[1] * 100.0]], &[1]);
+    if let Some((selected, others)) = roads {
+        let roads = JunctionGeometry::new(unit(0.0), unit(selected), others.iter().map(|&d| unit(d)).collect());
+        route.junctions = Junctions::for_route(&route, vec![(1, roads.unwrap())]).unwrap();
+    }
+    maneuvers(&route).iter().map(|m| m.event).collect()
+}
+
+#[test]
+fn a_fork_is_kept_to_the_side_of_the_route_road_from_the_other_road_not_the_way_it_bends() {
+    // The route bends 10 degrees right, the other road 40 degrees right: the route takes the left road.
+    assert_eq!(at_junction(-10.0, Some((-10.0, &[-40.0]))), [Event::KeepLeft]);
+    // The route bends 30 degrees right, the other road 5 degrees left: the route takes the right road.
+    assert_eq!(at_junction(-30.0, Some((-30.0, &[5.0]))), [Event::KeepRight]);
+    // The route goes straight on while a road peels off to the right.
+    assert_eq!(at_junction(0.0, Some((0.0, &[-35.0]))), [Event::KeepLeft]);
+}
+
+#[test]
+fn the_middle_of_three_roads_and_a_lone_bend_get_no_keep_cue() {
+    assert_eq!(at_junction(0.0, Some((0.0, &[35.0, -35.0]))), []);
+    assert_eq!(at_junction(40.0, Some((40.0, &[]))), []);
+}
+
+#[test]
+fn going_straight_through_a_slanted_crossroads_gets_no_keep_cue() {
+    // The route's road bends 30 degrees left; the cross road leaves 100 degrees left and 80 right.
+    assert_eq!(at_junction(30.0, Some((30.0, &[100.0, -80.0]))), []);
+}
+
+#[test]
+fn turns_and_u_turns_go_the_way_of_the_route_road_not_its_gps_chord() {
+    // The GPS chord bends 40 degrees right, but the road the route takes leaves at 90.
+    assert_eq!(at_junction(-40.0, Some((-90.0, &[0.0]))), [Event::TurnRight]);
+    assert_eq!(at_junction(-40.0, Some((170.0, &[0.0, -90.0]))), [Event::UTurn]);
+}
+
+#[test]
+fn a_junction_whose_roads_are_unknown_is_judged_by_the_route_bend() {
+    assert_eq!(at_junction(30.0, None), [Event::KeepLeft]);
+    assert_eq!(at_junction(-90.0, None), [Event::TurnRight]);
+}
+
+#[test]
+fn a_highway_exit_is_on_the_side_of_the_road_that_continues_the_highway() {
+    // The exit bends 10 degrees left, the highway 30 degrees left: the exit leaves on the right.
+    let mut route = build(&[fast(leg(0.0, 400.0)), turn(10.0, 200.0)]);
+    let exit: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    assert_eq!(exit, [Event::ExitLeft]);
+    let roads = JunctionGeometry::new(unit(0.0), unit(10.0), vec![unit(30.0)]).unwrap();
+    route.junctions = Junctions::for_route(&route, vec![(20, roads)]).unwrap();
+    let exit: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    assert_eq!(exit, [Event::ExitRight]);
+}
+
+#[test]
+fn junction_roads_must_start_one_junction_group_each() {
+    let route = logged_route(&[[0.0, 0.0], [0.0, 100.0], [0.0, 200.0]], &[1]);
+    let roads = || JunctionGeometry::new([0.0, 1.0], [0.0, 1.0], vec![[1.0, 0.0]]).unwrap();
+    assert!(Junctions::for_route(&route, vec![(1, roads())]).is_some());
+    assert_eq!(Junctions::for_route(&route, vec![(2, roads())]), None);
+    assert_eq!(Junctions::for_route(&route, vec![(1, roads()), (1, roads())]), None);
+    assert_eq!(JunctionGeometry::new([0.0, 0.0], [0.0, 1.0], vec![]), None);
+    assert_eq!(JunctionGeometry::new([0.0, 1.0], [0.0, 1.0], vec![[f32::NAN, 1.0]]), None);
 }
 
 #[test]
@@ -796,6 +868,7 @@ fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideCo
                 .collect(),
             signals: from_point(&route.signals, k),
             tolls: from_point(&route.tolls, k),
+            ..Route::default()
         };
         let snap = Snapshot {
             time_ms: time,
