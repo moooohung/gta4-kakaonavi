@@ -3,6 +3,8 @@
 //! and V natives are called. Handler RVAs, ids and argument layouts: docs/gta6-natives.md.
 
 use crate::mem::{self, Image};
+use crate::world;
+use pqpnavi_core::guide::{V3, dist2d};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
@@ -595,7 +597,9 @@ impl OnScriptThread {
     }
 
     /// Submits a vehicle creation through the title's own request entry 0x4ABE250 and returns its request id and
-    /// status (5: accepted; the vehicle is built later by a job).
+    /// status (5: accepted; the vehicle is built later by a job). 0x4ABE250 reads the request before it returns
+    /// (into its own stack parameters, 0x4AB8920; the mod array and variation data are copied by value) and
+    /// passes only its own objects to the queue (0x7920B0), so the request may end with this call.
     fn create_vehicle_request(&self, model: u64, at: [f32; 3], heading_rad: f32) -> (u32, i32) {
         let mut request = VehicleRequest::new(model, at, heading_rad);
         request.mods = request.inline_mods.as_ptr();
@@ -824,27 +828,42 @@ impl VehiclePool {
             .then(|| bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect())
     }
 
-    /// The vehicles of `model` in slots allocated since `before`: the entity's model info (`+0x20`) holds the
-    /// model key at `+0x60` (as 0x1B95E00 reads it) and type 5 at `+0x99`.
-    fn new_vehicles(&self, before: &[u32], model: u64) -> Option<Vec<usize>> {
+    fn entity(&self, slot: usize) -> usize {
+        self.storage + slot * self.stride
+    }
+
+    /// Whether `slot` still holds the allocation `state` names and a vehicle of `model`: the entity's model info
+    /// (`+0x20`) holds the model key at `+0x60` (as 0x1B95E00 reads it) and type 5 at `+0x99`.
+    fn holds(&self, slot: usize, state: u32, model: u64) -> bool {
+        let entity = self.entity(slot);
+        state & self.mask == self.mask
+            && mem::read::<u32>(self.slots + slot * 4) == Some(state)
+            && mem::ptr(entity + 0x20).is_some_and(|info| {
+                mem::read::<u64>(info + 0x60) == Some(model) && mem::read::<u8>(info + 0x99).is_some_and(|t| t & 7 == 5)
+            })
+    }
+
+    /// The slots allocated since `before` that hold a vehicle of `model` whose world position is within
+    /// `SPAWN_MATCH_M` of `at` horizontally, with their slot states.
+    fn new_vehicles_near(&self, before: &[u32], model: u64, at: V3) -> Option<Vec<(usize, u32)>> {
         let after = self.slot_states()?;
         Some(
             after
-                .iter()
+                .into_iter()
                 .zip(before)
                 .enumerate()
-                .filter(|(_, (a, b))| a != b && *a & self.mask == self.mask)
-                .map(|(i, _)| self.storage + i * self.stride)
-                .filter(|&entity| {
-                    mem::ptr(entity + 0x20).is_some_and(|info| {
-                        mem::read::<u64>(info + 0x60) == Some(model)
-                            && mem::read::<u8>(info + 0x99).is_some_and(|t| t & 7 == 5)
-                    })
-                })
+                .filter(|&(slot, (state, &old))| state != old && self.holds(slot, state, model))
+                .filter(|&(slot, _)| world::position(self.entity(slot)).is_some_and(|p| dist2d(p, at) <= SPAWN_MATCH_M))
+                .map(|(slot, (state, _))| (slot, state))
                 .collect(),
         )
     }
 }
+
+/// How far from the requested point a new vehicle of the model may stand and still count as ours. The request
+/// asks for a 3 m placement radius (`+0x54`, gta6master); z is left out because 0x4AB8920 moves the point to
+/// the ground (0xFDBA70).
+const SPAWN_MATCH_M: f32 = 5.0;
 
 /// How often `spawn_vehicle` checks the model and the pool, and waits after a busy queue (gta6master's periods).
 const SPAWN_POLL: Duration = Duration::from_millis(100);
@@ -853,9 +872,13 @@ const SPAWN_QUEUE_BUSY: Duration = Duration::from_millis(250);
 /// Test runs: spawns a vehicle of `model` (a `model_key`) at `at`, facing `heading_rad` (radians, as gta6master
 /// found for the title's headings), through the title's own request path, and returns its script reference.
 /// Requests the model, waits until it is loaded, submits one creation request (0x4ABE250), then waits for a new
-/// vehicle of that model in the vehicle pool; releases the model on every path. Blocks the calling thread, never
-/// the script thread; `timeout` bounds the whole spawn. A new vehicle of the same model built by the game at the
-/// same moment makes the result ambiguous, which is an error.
+/// vehicle of that model within `SPAWN_MATCH_M` of `at` in the vehicle pool. Blocks the calling thread, never the
+/// script thread; `timeout` bounds the whole spawn. Two such vehicles at once make the result ambiguous, which is
+/// an error.
+///
+/// The model request is never released: `REQUEST_MODEL` files it under whichever script thread ran the job, so a
+/// release from a later job could remove another script's request, and a held request in a test run costs only
+/// the model staying loaded.
 pub fn spawn_vehicle(
     image: &Image,
     model: u64,
@@ -867,6 +890,7 @@ pub fn spawn_vehicle(
     verify_code(image, CREATE_VEHICLE_REQUEST)?;
     verify_code(image, MAKE_SCRIPT_REF)?;
     let deadline = std::time::Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
     let valid = run(
         move |t| {
             let valid = t.is_model_valid(model) && t.is_model_a_vehicle(model);
@@ -881,21 +905,6 @@ pub fn spawn_vehicle(
     if !valid {
         return Err(format!("model {model:#018X} is not a valid vehicle model"));
     }
-    spawn_requested(model, at, heading_rad, deadline).map_err(|e| {
-        match run(move |t| t.set_model_as_no_longer_needed(model), timeout) {
-            Ok(()) => e,
-            Err(r) => format!("{e}; releasing the model failed too: {r}"),
-        }
-    })
-}
-
-fn spawn_requested(
-    model: u64,
-    at: [f32; 3],
-    heading_rad: f32,
-    deadline: std::time::Instant,
-) -> Result<ScriptRef, String> {
-    let left = || deadline.saturating_duration_since(std::time::Instant::now());
     let past = || format!("model {model:#018X}: no vehicle within the timeout");
     while !run(move |t| t.has_model_loaded(model), left()).map_err(|e| format!("load check: {e}"))? {
         if left() < SPAWN_POLL {
@@ -927,14 +936,15 @@ fn spawn_requested(
                 if VehiclePool::read(t.base) != Some(pool) {
                     return Err("the vehicle pool changed".to_owned());
                 }
-                let new = pool.new_vehicles(&before, model).ok_or("the vehicle pool slots could not be read")?;
+                let new =
+                    pool.new_vehicles_near(&before, model, at).ok_or("the vehicle pool slots could not be read")?;
                 match new[..] {
-                    [] => Ok(None),
-                    [entity] => {
-                        t.set_model_as_no_longer_needed(model);
-                        Ok(Some(t.script_ref(entity)))
-                    }
-                    _ => Err(format!("{} new vehicles of the model; which one is request {id} is unknown", new.len())),
+                    [(slot, state)] if pool.holds(slot, state, model) => Ok(Some(t.script_ref(pool.entity(slot)))),
+                    [] | [_] => Ok(None),
+                    _ => Err(format!(
+                        "{} new vehicles of the model within {SPAWN_MATCH_M} m; which one is request {id} is unknown",
+                        new.len()
+                    )),
                 }
             },
             left(),
