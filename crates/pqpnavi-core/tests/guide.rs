@@ -4,8 +4,8 @@
 
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
-    CameraMode, Crossing, GivenLane, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions, Landmark, Limits, Phrasebook,
-    RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, TurnKind, V3, has_camera, highway_by_name, is_highway,
+    CameraMode, Crossing, Fork, GivenFork, GivenLane, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions,
+    Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, Structure, TurnKind, V3, has_camera, highway_by_name, is_highway,
     is_highway_with, maneuvers,
 };
 
@@ -17,7 +17,7 @@ const PHRASE_MS: u32 = 800;
 fn book_ms(ms: u32, missing: &[u16]) -> Phrasebook {
     (100..=110)
         .chain(200..=203)
-        .chain(300..=340)
+        .chain(300..=353)
         .chain([400])
         .chain(900..=907)
         .chain([1001, 1003, 1013, 1090, 2101, 2102, 2106, 9001])
@@ -128,6 +128,7 @@ fn trimmed(route: &Route, k: usize) -> Route {
             .filter(|l| l.index >= k)
             .map(|l| GivenLane { index: l.index - k, ..*l })
             .collect(),
+        forks: route.forks.iter().filter(|f| f.index >= k).map(|f| GivenFork { index: f.index - k, ..*f }).collect(),
         ..Route::default()
     }
 }
@@ -496,6 +497,37 @@ fn tunnel_is_announced_before_it_starts_unless_the_voice_has_no_tunnel_phrase() 
 fn short_tunnel_flag_run_is_ignored() {
     let route = build(&[leg(0.0, 500.0), tunnel(leg(0.0, 20.0)), leg(0.0, 300.0)]);
     assert!(!drive(&route, &book(&[]), CITY).iter().any(|(_, s)| s.event == Event::Tunnel));
+}
+
+fn fork(index: usize, structure: Structure, fork: Fork) -> Vec<GivenFork> {
+    vec![GivenFork { index, structure, fork }]
+}
+
+#[test]
+fn a_fork_into_a_tunnel_is_its_maneuver_named_with_its_side() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(15.0, 300.0)]);
+    route.forks = fork(70, Structure::Tunnel, Fork::Into(Side::Left));
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::Tunnel), [vec![104, 342], vec![102, 342], vec![101, 342]]);
+}
+
+#[test]
+fn a_fork_beside_an_overpass_replaces_the_keep_at_its_junction() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(-35.0, 300.0)]);
+    assert_eq!(phrases(&drive(&route, &book(&[]), CITY), Event::KeepRight).len(), 3);
+    route.forks = fork(70, Structure::Overpass, Fork::Beside(Side::Right));
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::Overpass), [vec![104, 349], vec![102, 349], vec![101, 349]]);
+    assert!(phrases(&said, Event::KeepRight).is_empty(), "{:?}", events(&said));
+}
+
+#[test]
+fn the_tunnel_a_fork_leads_into_gets_no_cue_of_its_own() {
+    let underground = tunnel(Leg { z: -20.0, ..leg(-15.0, 300.0) });
+    let mut route = build(&[leg(0.0, 1_400.0), turn(-15.0, 100.0), underground, leg(-15.0, 300.0)]);
+    route.forks = fork(70, Structure::Tunnel, Fork::Into(Side::Right));
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::Tunnel), [vec![104, 344], vec![102, 344], vec![101, 344]]);
 }
 
 fn grade_separated(route_z: f32, other_z: f32) -> Route {

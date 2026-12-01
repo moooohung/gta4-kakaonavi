@@ -68,11 +68,11 @@ events! {
     /// After a maneuver (or the start) when the next instruction is far away.
     ContinueStraight = "continue_straight",
     SharpCurve = "sharp_curve",
-    /// The route runs under water.
+    /// The route runs under water, or takes a road into or beside a tunnel where the road forks.
     Tunnel = "tunnel",
-    /// The route climbs over another road.
+    /// The route climbs over another road, or takes a road onto or beside an overpass where the road forks.
     Overpass = "overpass",
-    /// The route dips under another road.
+    /// The route dips under another road, or takes a road into or beside an underpass where the road forks.
     Underpass = "underpass",
     /// The route climbs or comes down steeply ahead.
     SteepGrade = "steep_grade",
@@ -134,6 +134,13 @@ pub mod phrase {
     pub const NEAR_DESTINATION: u16 = 314;
     pub const STRAIGHT: u16 = 338;
     pub const ENTER_TUNNEL: u16 = 340;
+    /// "터널 옆길입니다".
+    pub const BESIDE_TUNNEL: u16 = 341;
+    /// The roads of a fork before a tunnel, overpass or underpass, in the order into the left one, beside it on
+    /// the left, into the right one, beside it on the right: "왼쪽 터널로 진입하세요", "왼쪽 터널 옆길입니다", ...
+    pub const TUNNEL_FORK: [u16; 4] = [342, 343, 344, 345];
+    pub const OVERPASS_FORK: [u16; 4] = [346, 347, 348, 349];
+    pub const UNDERPASS_FORK: [u16; 4] = [350, 351, 352, 353];
     pub const TOLL: u16 = 400;
     pub const START: u16 = 900;
     pub const ARRIVE: u16 = 901;
@@ -185,6 +192,19 @@ pub mod phrase {
         NEAR_DESTINATION,
         STRAIGHT,
         ENTER_TUNNEL,
+        BESIDE_TUNNEL,
+        342,
+        343,
+        344,
+        345,
+        346,
+        347,
+        348,
+        349,
+        350,
+        351,
+        352,
+        353,
         TOLL,
         START,
         ARRIVE,
@@ -241,6 +261,21 @@ pub enum When {
     Now,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// The road a route takes where the road forks before a tunnel, overpass or underpass.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Fork {
+    /// The road on this side goes into the tunnel or underpass, or onto the overpass.
+    Into(Side),
+    /// The road on this side runs beside it.
+    Beside(Side),
+}
+
 /// What a cue tells beyond its event, where the route knows it; a detail a cue cannot say leaves it as it is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Detail {
@@ -248,6 +283,8 @@ pub enum Detail {
     None,
     /// A lane cue's lane, counted from the left from 1.
     Lane(u8),
+    /// A tunnel, overpass or underpass cue where the road forks before it.
+    Fork(Fork),
 }
 
 /// The clips of one utterance in playing order: phrase ids of the voice, and effect ids (see `effect`).
@@ -304,8 +341,22 @@ fn distance(has: &impl Fn(u16) -> bool, remaining: f32) -> Option<u16> {
         .or_else(|| first(has, &[phrase::SOON]))
 }
 
+/// The phrase of a tunnel, overpass or underpass cue: the road of the fork before it the route takes (`forks`
+/// in the order of `phrase::TUNNEL_FORK`), else plainly entering it (`enter`), or the plain road beside it
+/// (`beside`) where the voice has one.
+fn structure(has: &impl Fn(u16) -> bool, detail: Detail, enter: u16, beside: &[u16], forks: [u16; 4]) -> Option<u16> {
+    let (fork, fallback) = match detail {
+        Detail::Fork(Fork::Into(Side::Left)) => (forks[0], &[enter][..]),
+        Detail::Fork(Fork::Beside(Side::Left)) => (forks[1], beside),
+        Detail::Fork(Fork::Into(Side::Right)) => (forks[2], &[enter][..]),
+        Detail::Fork(Fork::Beside(Side::Right)) => (forks[3], beside),
+        _ => return first(has, &[enter]),
+    };
+    first(has, &[fork]).or_else(|| first(has, fallback))
+}
+
 /// The location and maneuver phrases of a place on the route.
-fn maneuver(has: &impl Fn(u16) -> bool, event: Event) -> Option<(Option<u16>, u16)> {
+fn maneuver(has: &impl Fn(u16) -> bool, event: Event, detail: Detail) -> Option<(Option<u16>, u16)> {
     use phrase::*;
     let side = |id| first(has, &[id]);
     Some(match event {
@@ -317,9 +368,9 @@ fn maneuver(has: &impl Fn(u16) -> bool, event: Event) -> Option<(Option<u16>, u1
         Event::HighwayEnter => (None, first(has, &[HIGHWAY_ENTRANCE])?),
         Event::ExitLeft => (side(LEFT_SIDE), first(has, &[HIGHWAY_EXIT])?),
         Event::ExitRight => (side(RIGHT_SIDE), first(has, &[HIGHWAY_EXIT])?),
-        Event::Overpass => (None, first(has, &[ENTER_OVERPASS])?),
-        Event::Underpass => (None, first(has, &[ENTER_UNDERPASS])?),
-        Event::Tunnel => (None, first(has, &[ENTER_TUNNEL])?),
+        Event::Overpass => (None, structure(has, detail, ENTER_OVERPASS, &[], OVERPASS_FORK)?),
+        Event::Underpass => (None, structure(has, detail, ENTER_UNDERPASS, &[], UNDERPASS_FORK)?),
+        Event::Tunnel => (None, structure(has, detail, ENTER_TUNNEL, &[BESIDE_TUNNEL], TUNNEL_FORK)?),
         Event::SteepGrade => (None, first(has, &[STEEP_GRADE])?),
         Event::RedLightCamera => (None, first(has, &[RED_LIGHT_CAMERA])?),
         Event::Toll => (None, first(has, &[TOLL])?),
@@ -373,7 +424,7 @@ pub fn compose_with(event: Event, when: When, detail: Detail, has: impl Fn(u16) 
         return Some(u);
     }
     if let Some(next) = event.and_then_of() {
-        let (location, action) = maneuver(&has, next)?;
+        let (location, action) = maneuver(&has, next, Detail::None)?;
         u.push(first(&has, &[phrase::AND_THEN])?);
         if let Some(id) = location {
             u.push(id);
@@ -381,7 +432,7 @@ pub fn compose_with(event: Event, when: When, detail: Detail, has: impl Fn(u16) 
         u.push(action);
         return Some(u);
     }
-    let (location, action) = maneuver(&has, event)?;
+    let (location, action) = maneuver(&has, event, detail)?;
     let lead = match when {
         When::Stage(remaining) => Some(distance(&has, remaining)?),
         When::Now => first(&has, &[phrase::SOON]),
@@ -561,7 +612,8 @@ mod tests {
     /// Every detail a cue can carry.
     fn details() -> Vec<Detail> {
         let lanes = (0..=11).map(Detail::Lane);
-        [Detail::None].into_iter().chain(lanes).collect()
+        let forks = [Side::Left, Side::Right].into_iter().flat_map(|s| [Fork::Into(s), Fork::Beside(s)]);
+        [Detail::None].into_iter().chain(lanes).chain(forks.map(Detail::Fork)).collect()
     }
 
     #[test]
@@ -601,6 +653,22 @@ mod tests {
         assert_eq!(lane(Event::LaneRight, Detail::Lane(11), voice(&[])), Some(vec![phrase::RIGHT_LANES]));
         assert_eq!(lane(Event::LaneLeft, Detail::Lane(0), voice(&[])), Some(vec![phrase::LEFT_LANES]));
         assert_eq!(lane(Event::LaneLeft, Detail::None, voice(&[])), Some(vec![phrase::LEFT_LANES]));
+    }
+
+    #[test]
+    fn fork_cue_names_the_road_the_route_takes_and_falls_back_within_the_voice() {
+        let fork = |event, f, missing: &[u16]| ids_with(event, When::Stage(320.0), Detail::Fork(f), voice(missing));
+        assert_eq!(fork(Event::Tunnel, Fork::Into(Side::Left), &[]), Some(vec![102, 342]));
+        assert_eq!(fork(Event::Tunnel, Fork::Beside(Side::Right), &[]), Some(vec![102, 345]));
+        assert_eq!(fork(Event::Overpass, Fork::Into(Side::Right), &[]), Some(vec![102, 348]));
+        assert_eq!(fork(Event::Overpass, Fork::Beside(Side::Left), &[]), Some(vec![102, 347]));
+        assert_eq!(fork(Event::Underpass, Fork::Into(Side::Left), &[]), Some(vec![102, 350]));
+        assert_eq!(fork(Event::Underpass, Fork::Beside(Side::Right), &[]), Some(vec![102, 353]));
+        assert_eq!(fork(Event::Tunnel, Fork::Into(Side::Right), &[344]), Some(vec![102, phrase::ENTER_TUNNEL]));
+        assert_eq!(fork(Event::Tunnel, Fork::Beside(Side::Left), &[343]), Some(vec![102, phrase::BESIDE_TUNNEL]));
+        assert_eq!(fork(Event::Underpass, Fork::Beside(Side::Left), &[351]), None);
+        assert_eq!(fork(Event::Tunnel, Fork::Into(Side::Left), &[342, 340]), None);
+        assert_eq!(ids_with(Event::Overpass, When::Now, Detail::None, voice(&[])), Some(vec![101, 310]));
     }
 
     #[test]
