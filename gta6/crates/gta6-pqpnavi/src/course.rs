@@ -201,6 +201,7 @@ fn run(img: &Image, course: &Course, clock: &Clock) {
         },
         JOB_TIMEOUT,
     )
+    .map_err(String::from)
     .and_then(|r| r);
     let (ped, car) = match called {
         Ok(refs) => refs,

@@ -6,7 +6,9 @@ use crate::mem::{self, Image};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, FlushInstructionCache, GetThreadContext,
 };
@@ -166,25 +168,84 @@ fn verify(image: &Image, c: Command) -> Result<(), String> {
     }
 }
 
-/// The ids of this process's threads other than the calling one.
-fn other_thread_ids() -> Result<Vec<u32>, String> {
+/// A thread of this process held for patching: open, and suspended unless it had already exited.
+struct Held {
+    id: u32,
+    handle: HANDLE,
+    suspended: bool,
+}
+
+/// Why the other threads could not all be held. Built while threads are suspended, so it carries no allocation.
+enum HoldError {
+    Snapshot,
+    Open { id: u32, error: u32 },
+    Suspend { id: u32 },
+    TooMany,
+}
+
+/// Room for every thread of the process, reserved before any is suspended.
+const MAX_THREADS: usize = 8192;
+
+/// Suspends every thread of this process but the calling one. Lists the threads again after each pass, since a
+/// thread may start meanwhile, until a listing shows none that is not held. A thread that exits between listing
+/// and opening is skipped. The thread listing works from virtual memory and a section, not the process heap,
+/// so it is safe while other threads are suspended.
+fn hold_other_threads(held: &mut Vec<Held>) -> Result<(), HoldError> {
     let (process, own) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err("could not list the process's threads".to_owned());
-    }
-    let mut entry: THREADENTRY32 = unsafe { core::mem::zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    let mut ids = Vec::new();
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == process && entry.th32ThreadID != own {
-            ids.push(entry.th32ThreadID);
+    loop {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(HoldError::Snapshot);
         }
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        let mut entry: THREADENTRY32 = unsafe { core::mem::zeroed() };
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut added = false;
+        let mut result = Ok(());
+        let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+        while more && result.is_ok() {
+            let id = entry.th32ThreadID;
+            if entry.th32OwnerProcessID == process && id != own && !held.iter().any(|h| h.id == id) {
+                result = hold(held, id);
+                added = true;
+            }
+            more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        unsafe { CloseHandle(snapshot) };
+        if result.is_err() || !added {
+            return result;
+        }
     }
-    unsafe { CloseHandle(snapshot) };
-    Ok(ids)
+}
+
+fn hold(held: &mut Vec<Held>, id: u32) -> Result<(), HoldError> {
+    let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SYNCHRONIZE;
+    let handle = unsafe { OpenThread(access, 0, id) };
+    if handle.is_null() {
+        return match unsafe { GetLastError() } {
+            ERROR_INVALID_PARAMETER => Ok(()),
+            error => Err(HoldError::Open { id, error }),
+        };
+    }
+    if held.len() == held.capacity() {
+        unsafe { CloseHandle(handle) };
+        return Err(HoldError::TooMany);
+    }
+    let suspended = unsafe { SuspendThread(handle) } != u32::MAX;
+    held.push(Held { id, handle, suspended });
+    if suspended || unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err(HoldError::Suspend { id })
+    }
+}
+
+fn release(held: &mut Vec<Held>) {
+    for h in held.drain(..) {
+        if h.suspended {
+            unsafe { ResumeThread(h.handle) };
+        }
+        unsafe { CloseHandle(h.handle) };
+    }
 }
 
 /// `GetThreadContext` needs a 16-byte aligned `CONTEXT`.
@@ -204,49 +265,46 @@ fn stopped_outside(thread: HANDLE, site: usize, len: usize) -> bool {
 /// A thread found inside the patched bytes leaves them within a few instructions once resumed.
 const PATCH_TRIES: u32 = 50;
 
+fn write_code<const N: usize>(site: usize, bytes: [u8; N]) -> bool {
+    mem::write(site, bytes) && unsafe { FlushInstructionCache(GetCurrentProcess(), site as *const _, N) } != 0
+}
+
 /// Writes `bytes` over live code at `site` while every other thread of the process is suspended and none is
-/// stopped inside the range, then flushes the instruction cache. Nothing allocates while threads are suspended,
-/// since a suspended thread may hold the heap lock. Threads started after the listing are not seen.
+/// stopped inside the range, then flushes the instruction cache. If the write or the flush fails, the original
+/// bytes are written back before any thread resumes, so an error means the game code is unchanged, except
+/// when the error says the restore failed too. Nothing allocates while threads are suspended, since a
+/// suspended thread may hold the heap lock.
 fn patch_code<const N: usize>(site: usize, bytes: [u8; N]) -> Result<(), String> {
-    let threads: Vec<HANDLE> = other_thread_ids()?
-        .into_iter()
-        .map(|id| unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SYNCHRONIZE, 0, id) })
-        .filter(|h| !h.is_null())
-        .collect();
-    let mut suspended = vec![false; threads.len()];
-    let mut written = None;
+    let mut original = [0u8; N];
+    if !mem::read_bytes(site, &mut original) {
+        return Err(format!("could not read {N} bytes at {site:#X}"));
+    }
+    let mut held = Vec::with_capacity(MAX_THREADS);
     for _ in 0..PATCH_TRIES {
-        for (&thread, s) in threads.iter().zip(&mut suspended) {
-            *s = unsafe { SuspendThread(thread) } != u32::MAX;
+        if let Err(e) = hold_other_threads(&mut held) {
+            release(&mut held);
+            return Err(match e {
+                HoldError::Snapshot => "could not list the process's threads".to_owned(),
+                HoldError::Open { id, error } => format!("could not open thread {id} (error {error})"),
+                HoldError::Suspend { id } => format!("could not suspend thread {id}"),
+                HoldError::TooMany => format!("more than {MAX_THREADS} threads"),
+            });
         }
-        let clear = threads.iter().zip(&suspended).all(|(&thread, &s)| {
-            let exited = || unsafe { WaitForSingleObject(thread, 0) } == WAIT_OBJECT_0;
-            if s { stopped_outside(thread, site, N) } else { exited() }
-        });
+        let clear = held.iter().all(|h| !h.suspended || stopped_outside(h.handle, site, N));
         if clear {
-            written = Some(
-                mem::write(site, bytes)
-                    && unsafe { FlushInstructionCache(GetCurrentProcess(), site as *const _, N) } != 0,
-            );
+            let written = write_code(site, bytes);
+            let restored = written || write_code(site, original);
+            release(&mut held);
+            return match (written, restored) {
+                (true, _) => Ok(()),
+                (false, true) => Err(format!("could not write {N} bytes at {site:#X}; the original bytes are back")),
+                (false, false) => Err(format!("could not write {N} bytes at {site:#X} nor restore the original ones")),
+            };
         }
-        for (&thread, &s) in threads.iter().zip(&suspended) {
-            if s {
-                unsafe { ResumeThread(thread) };
-            }
-        }
-        if written.is_some() {
-            break;
-        }
+        release(&mut held);
         std::thread::sleep(Duration::from_millis(1));
     }
-    for thread in threads {
-        unsafe { CloseHandle(thread) };
-    }
-    match written {
-        Some(true) => Ok(()),
-        Some(false) => Err(format!("could not write {N} bytes at {site:#X}")),
-        None => Err(format!("a thread stayed inside {site:#X}..+{N} or could not be checked, {PATCH_TRIES} tries")),
-    }
+    Err(format!("a thread stayed inside {site:#X}..+{N} or could not be checked, {PATCH_TRIES} tries"))
 }
 
 /// Keeps this DLL loaded until the process ends: patched game code jumps into it.
@@ -287,12 +345,43 @@ const QUEUED: u8 = 0;
 const STARTED: u8 = 1;
 const CANCELLED: u8 = 2;
 
+/// Why `run` returned no result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunError {
+    /// No script call started the job within the timeout: it was cancelled and never runs.
+    NotStarted { timeout: Duration, hook_hits: u64 },
+    /// The job started but did not finish within a further timeout. A started job cannot be cancelled: it may
+    /// still be running on the script thread, and may finish later.
+    Unfinished { timeout: Duration },
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::NotStarted { timeout, hook_hits } => write!(
+                f,
+                "no script called {} within {timeout:?} ({hook_hits} hook entries so far); the job was cancelled",
+                HOOK.name
+            ),
+            RunError::Unfinished { timeout } => {
+                write!(f, "the job started but did not finish within {timeout:?}; it cannot be cancelled")
+            }
+        }
+    }
+}
+
+impl From<RunError> for String {
+    fn from(e: RunError) -> String {
+        e.to_string()
+    }
+}
+
 /// Runs `job` inside the next script call of `HOOK` and returns its result. If no script call starts it within
-/// `timeout`, it is cancelled and never runs; one that started before then is waited for.
+/// `timeout`, it is cancelled and never runs. One that started by then gets `timeout` again to finish.
 pub fn run<T: Send + 'static>(
     job: impl FnOnce(&OnScriptThread) -> T + Send + 'static,
     timeout: Duration,
-) -> Result<T, String> {
+) -> Result<T, RunError> {
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(AtomicU8::new(QUEUED));
     let claim = Arc::clone(&state);
@@ -308,13 +397,9 @@ pub fn run<T: Send + 'static>(
     match rx.recv_timeout(timeout) {
         Ok(result) => Ok(result),
         Err(_) if state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
-            Err(format!(
-                "no script called {} within {timeout:?} ({} hook entries so far); the job was cancelled",
-                HOOK.name,
-                HOOK_HITS.load(Ordering::Relaxed)
-            ))
+            Err(RunError::NotStarted { timeout, hook_hits: HOOK_HITS.load(Ordering::Relaxed) })
         }
-        Err(_) => rx.recv().map_err(|_| "the job started but sent no result".to_owned()),
+        Err(_) => rx.recv_timeout(timeout).map_err(|_| RunError::Unfinished { timeout }),
     }
 }
 
@@ -341,7 +426,8 @@ impl OnScriptThread {
         ScriptRef(self.call(GET_PLAYER_PED, &mut [0xFF]))
     }
 
-    /// Moves `entity` to `pos` (world metres) facing `heading` (degrees).
+    /// Moves `entity` to `pos` (world metres). `heading` goes in the last `f32` slot; that it is a heading in
+    /// degrees is unverified.
     pub fn set_entity_coords(&self, entity: ScriptRef, pos: [f32; 3], heading: f32) {
         let [v0, v1] = vector_slots(pos);
         let mut args = [entity.0[0], entity.0[1], v0, v1, 0, 0, 0, 0, f32_slot(heading)];
@@ -708,8 +794,31 @@ mod tests {
         assert_eq!((requests[0].slot6, requests[0].slot7, requests[0].result), (7, 3, 0x1234));
     }
 
+    /// The job tests share the one job queue.
+    static QUEUE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_started_job_that_does_not_finish_in_time_is_reported_unfinished() {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let script_thread = std::thread::spawn(|| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !PENDING.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline, "the job was never queued");
+                std::thread::yield_now();
+            }
+            drain();
+        });
+        let timeout = Duration::from_millis(500);
+        let result = run(move |_| release_rx.recv().is_ok(), timeout);
+        release_tx.send(()).unwrap();
+        script_thread.join().unwrap();
+        assert_eq!(result, Err(RunError::Unfinished { timeout }));
+    }
+
     #[test]
     fn a_job_that_timed_out_never_runs_later() {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let ran = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&ran);
         let result = run(move |_| flag.store(true, Ordering::SeqCst), Duration::from_millis(20));
