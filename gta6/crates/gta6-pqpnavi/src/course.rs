@@ -68,8 +68,10 @@ const SPAWN_NEAR_M: f32 = 5.0;
 const SPAWN_NEAR_Z_M: f32 = 3.0;
 /// The drive task's stop range, and when the course counts the car as arrived.
 const ARRIVE_M: f32 = 15.0;
-/// The drive counts as on the route when 90% of its samples are within this of the GPS route as it stood.
-const ON_ROUTE_P90_M: f32 = 8.0;
+/// The drive counts as on the route when 90% of its measured samples are within this of the GPS route as it stood,
+/// and at least `MEASURED_SHARE` of its readable samples were measured against a route.
+const ON_ROUTE_M: f32 = 8.0;
+const MEASURED_SHARE: f32 = 0.8;
 /// A route to the same destination counts as computed anew when it gains points or its remaining length grows
 /// by more than this (on the 03:02 drive it never grew by more than 5 m without a recalculation, evidence 7.6).
 const REROUTE_M: f32 = 5.0;
@@ -223,14 +225,17 @@ fn spread_text(v: &[f32]) -> String {
     })
 }
 
-/// Whether the car kept to the GPS route: samples exist and 90% of them are within `ON_ROUTE_P90_M`.
-fn on_route(off: &[f32]) -> bool {
-    spread(off).is_some_and(|[_, p90, _]| p90 <= ON_ROUTE_P90_M)
+/// Whether the car kept to the GPS route: at least 90% of the measured samples `off` are within `ON_ROUTE_M`, and
+/// they are at least `MEASURED_SHARE` of the readable samples (`no_route` had no route to measure against).
+fn on_route(off: &[f32], no_route: u32) -> bool {
+    let measured = off.len() as f32;
+    let within = off.iter().filter(|&&d| d <= ON_ROUTE_M).count() as f32;
+    measured > 0.0 && within >= 0.9 * measured && measured >= MEASURED_SHARE * (measured + no_route as f32)
 }
 
 /// A course passes only when the car both arrived and kept to the route.
-fn course_passes(arrived: bool, off: &[f32]) -> bool {
-    arrived && on_route(off)
+fn course_passes(arrived: bool, off: &[f32], no_route: u32) -> bool {
+    arrived && on_route(off, no_route)
 }
 
 fn pass(ok: bool) -> &'static str {
@@ -359,8 +364,9 @@ fn check_waypoint(img: &Image, clock: &Clock, w: V3) -> Option<Slot> {
     Some(s)
 }
 
-/// Logs whether the player got to `target` from `from`; true when it did.
-fn check_teleport(img: &Image, clock: &Clock, from: V3, target: V3) -> bool {
+/// Logs whether the player got to `target` from `from`; true when it did, or, with `there_is_enough`, when it was
+/// there already (a spawn spot only needs the player near it; a teleport under test must move it).
+fn check_teleport(img: &Image, clock: &Clock, from: V3, target: V3, there_is_enough: bool) -> bool {
     let start = dist3d(from, target);
     let near =
         clock.wait_for(TELEPORT_WITHIN, || world::player(img).map(|p| p.pos).filter(|p| dist3d(*p, target) <= NEAR_M));
@@ -375,6 +381,10 @@ fn check_teleport(img: &Image, clock: &Clock, from: V3, target: V3) -> bool {
                 v3(from),
                 after.as_millis()
             );
+            true
+        }
+        Some((p, _)) if there_is_enough => {
+            log!("COURSE {} player already at the spot: started {start:.1} m from it, now at {}", clock.at(), v3(p));
             true
         }
         Some((p, _)) => {
@@ -561,7 +571,7 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
     );
 
     if let Some((target, _)) = teleport {
-        ok &= check_teleport(img, clock, player.pos, target);
+        ok &= check_teleport(img, clock, player.pos, target, course.spawn_at.is_some());
     }
     if let Some(w) = waypoint_now {
         ok &= check_waypoint(img, clock, w).is_some();
@@ -813,17 +823,18 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, s
     };
     let arrived = arrival.is_ok();
     log!(
-        "COURSE {} verdict: arrival {} ({}); on-route {} ({}; pass at p90 <= {ON_ROUTE_P90_M} m; {no_route} samples without a route, {unread} unreadable)",
+        "COURSE {} verdict: arrival {} ({}); on-route {} ({}; pass with 90% within {ON_ROUTE_M} m and {:.0}% measured; {no_route} samples without a route, {unread} unreadable)",
         clock.at(),
         pass(arrived),
         match &arrival {
             Ok(left) => format!("{left:.1} m from the target after {} s", start.elapsed().as_secs()),
             Err(why) => why.clone(),
         },
-        pass(on_route(&off)),
-        spread_text(&off)
+        pass(on_route(&off, no_route)),
+        spread_text(&off),
+        MEASURED_SHARE * 100.0
     );
-    course_passes(arrived, &off)
+    course_passes(arrived, &off, no_route)
 }
 
 #[cfg(test)]
@@ -913,15 +924,20 @@ mod tests {
     fn a_course_passes_only_when_the_car_arrived_and_kept_to_the_route() {
         // The 04:17 spawn run as its course measured it: arrived, but a median 65.9 m off its first route.
         let far: Vec<f32> = (0..41).map(|i| if i < 4 { 5.0 } else { 65.9 }).collect();
-        assert!(!course_passes(true, &far));
-        // On the route: 10 samples, the 90th percentile 7.9 m.
+        assert!(!course_passes(true, &far, 0));
+        // On the route: 9 of 10 samples within 8 m.
         let near = [1.0, 1.5, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.9, 30.0];
-        assert!(course_passes(true, &near));
-        assert!(!course_passes(false, &near));
+        assert!(course_passes(true, &near, 0));
+        assert!(!course_passes(false, &near, 0));
         // No sample against a route is no evidence the car kept to it.
-        assert!(!course_passes(true, &[]));
+        assert!(!course_passes(true, &[], 0));
         let wide = [1.0, 1.5, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.1, 30.0];
-        assert!(!course_passes(true, &wide));
+        assert!(!course_passes(true, &wide, 0));
+        // 5 of 6 within is 83%, short of 90%.
+        assert!(!course_passes(true, &[1.0, 1.0, 1.0, 1.0, 1.0, 30.0], 0));
+        // A drive measured against a route for only a few of its samples is not shown to be on it.
+        assert!(!course_passes(true, &[1.0, 1.0], 10));
+        assert!(course_passes(true, &near, 2));
     }
 
     #[test]
