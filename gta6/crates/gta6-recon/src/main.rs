@@ -1422,21 +1422,24 @@ fn cmd_nodes_dump(dir: &Path, out_path: &str) {
     println!("{} nodes -> {out_path}", nodes.len());
 }
 
-/// The car road graph: nodes without the footpath flag (`0x1000`) or the blocked flag (`0x40`, evidence 2.1), and
-/// each link a car may take from its node (`+0x1B` lanes, link flag 4 clear), with its length.
+/// The car road graph: nodes without the footpath (`0x1000`), water (`0x8`) or blocked (`0x40`, evidence 2.1)
+/// flag, and each link a car may take from its node (`+0x1B` lanes, link flag 4 clear), with its length.
 struct RoadGraph {
     nodes: Vec<RoadNode>,
     next: Vec<Vec<(usize, f64)>>,
 }
 
 const FOOTPATH: u32 = 0x1000;
+/// Boat routes: 88.5% of the 23,984 nodes with this flag sit at z 0.30 (sea level), against 0.06% of the other
+/// car nodes; a course spawned on one put the car in the water, 188 m from the GPS route's start.
+const WATER: u32 = 0x8;
 const NODE_BLOCKED: u32 = 0x40;
 const LINK_BLOCKED: u32 = 4;
 /// Class of the 70/60/65 mph three-lane one-way carriageways (`nodes-dump`, speed `+0x24`).
 const FREEWAY_CLASS: u8 = 0;
 
 fn car_node(n: &RoadNode) -> bool {
-    n.flags & (FOOTPATH | NODE_BLOCKED) == 0
+    n.flags & (FOOTPATH | WATER | NODE_BLOCKED) == 0
 }
 
 fn dist2(a: [f32; 3], b: [f32; 3]) -> f64 {
@@ -1831,8 +1834,22 @@ fn cmd_course_judge(path: &str) {
             }
         }
     }
-    println!("\n== game turn-table entries (slot 0; geometry and car: heading change, + left)");
+    let cue_node = |line: &str| log_field(line, "node").and_then(log_v3);
+    let at_turn = |line: &str, pos: [f32; 3]| cue_node(line).is_some_and(|n| dist2(n, pos) < 15.0);
+    println!("\n== game turn-table entries (slot 0; geometry and car: heading change, + left; cues whose node is the entry)");
     for s in &seen {
+        let mut said: Vec<String> = Vec::new();
+        for (g, line) in cues.iter().filter(|(_, l)| at_turn(l, s.pos)) {
+            let what = format!(
+                "{}{}{} rem {} gt {g}{}",
+                if line.starts_with("DROP") { "dropped " } else { "" },
+                log_field(line, "event").unwrap_or("?"),
+                log_field(line, "at").map_or(String::new(), |a| format!("@{a}")),
+                log_field(line, "rem").unwrap_or("?"),
+                log_field(line, "spd").map_or(String::new(), |v| format!(" {v} m/s")),
+            );
+            said.push(what);
+        }
         let near = (0..track.len()).min_by(|&a, &b| dist2(tpos[a], s.pos).total_cmp(&dist2(tpos[b], s.pos)));
         let driven = near.map_or("no track".to_owned(), |k| {
             format!(
@@ -1847,6 +1864,17 @@ fn cmd_course_judge(path: &str) {
             "  ({}, {}) flag {:?} at {:.1},{:.1} listed gt {}..{}: route {:+.0}/{:+.0}; {driven}",
             s.maneuver, s.side, s.flags, s.pos[0], s.pos[1], s.first_gt, s.last_gt, s.geometry.0, s.geometry.1
         );
+        for w in &said {
+            println!("      {w}");
+        }
+    }
+    println!("\n== maneuver cues said at no turn-table entry with code 2 to 6");
+    for (g, line) in cues.iter().filter(|(_, l)| l.starts_with("CUE")) {
+        let event = log_field(line, "event").unwrap_or("?");
+        let turn = seen.iter().any(|s| (2..=6).contains(&s.maneuver) && at_turn(line, s.pos));
+        if MANEUVER_CUES.contains(&event) && !turn {
+            println!("  gt {g}: {line}");
+        }
     }
 
     let bends: Vec<f64> = (0..track.len()).map(|k| bend(&tpos, &tcum, k, 30.0)).collect();
