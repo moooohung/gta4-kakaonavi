@@ -29,6 +29,9 @@ const SAME_DEST_M: f32 = 5.0;
 const SAME_NODE_M: f32 = 1.0;
 /// A reroute changes the path near the car, so only the route's first points are compared.
 const REROUTE_WINDOW: usize = 8;
+/// A car farther than this from its route has left the road the route follows: two 3.5 m highway lanes, so a
+/// car in any lane of a three-lane road is nearer, wherever across it the game draws the route.
+const LEFT_ROUTE_M: f32 = 7.0;
 const WRONG_WAY_DEG: f32 = 120.0;
 const WRONG_WAY_MS: u32 = 2_000;
 const WRONG_WAY_MIN_SPEED: f32 = 2.0;
@@ -934,8 +937,11 @@ fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
     best
 }
 
-fn rerouted(old: &[V3], new: &[V3]) -> bool {
+/// The game rerouted the car at `pos`: it had left route `old`, and `new` takes another path near it. A game
+/// also moves a route's first points as the car drives along it, which is no reroute.
+fn rerouted(old: &[V3], new: &[V3], pos: V3) -> bool {
     !old.is_empty()
+        && progress(old, &cumulative(old), pos).off_m > LEFT_ROUTE_M
         && new.iter().skip(1).take(REROUTE_WINDOW).any(|p| !old.iter().any(|o| dist2d(*o, *p) < SAME_NODE_M))
 }
 
@@ -1208,14 +1214,14 @@ impl Guide {
         }
     }
 
-    fn track(&mut self, route: &Route, now: u32) {
+    fn track(&mut self, route: &Route, pos: V3, now: u32) {
         if self.dest.is_none_or(|d| dist2d(d, route.dest) > SAME_DEST_M) {
             self.forget_route();
             self.played.clear();
             self.dest = Some(route.dest);
             self.announce(Event::Start, now);
             self.continue_since = Some(now);
-        } else if !self.recalculating && !self.arrived && rerouted(&self.last_points, &route.points) {
+        } else if !self.recalculating && !self.arrived && rerouted(&self.last_points, &route.points, pos) {
             self.recompute(now);
         }
         self.recalculating = false;
@@ -1533,7 +1539,7 @@ impl Guide {
                     }
                 }
                 RouteState::Ready(route) => {
-                    self.track(route, now);
+                    self.track(route, s.pos, now);
                     candidates = self.route_candidates(route, s, &mut step);
                 }
             }
