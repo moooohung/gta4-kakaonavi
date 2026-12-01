@@ -371,6 +371,8 @@ struct Navi {
     motion: Motion,
     roads: [SlotRoads; SLOT_COUNT],
     logged: [String; SLOT_COUNT],
+    /// What last went wrong reading each slot (`GPSREAD` lines when it changes).
+    read_trouble: [Option<&'static str>; SLOT_COUNT],
     focused: bool,
     trace: bool,
     car_seen: Option<(u32, Option<bool>)>,
@@ -395,6 +397,7 @@ impl Navi {
             motion: Motion::default(),
             roads: Default::default(),
             logged: Default::default(),
+            read_trouble: Default::default(),
             focused: true,
             trace,
             car_seen: None,
@@ -439,7 +442,28 @@ impl Navi {
             }
         };
 
-        let mut slots: Vec<Slot> = (0..SLOT_COUNT).map(|i| gps::read_slot(img, i).unwrap_or_default()).collect();
+        let mut slots: Vec<Slot> = Vec::with_capacity(SLOT_COUNT);
+        let mut torn = false;
+        for (i, logged) in self.read_trouble.iter_mut().enumerate() {
+            let (slot, trouble) = match gps::read_slot(img, i) {
+                Some(s) if s.turns.is_none() => (s, Some("turn table unreadable; turns from the route's shape")),
+                Some(s) => (s, None),
+                // No GPS manager (a loading screen): no route.
+                None if gps::slot_base(img, i).is_none() => (Slot::default(), None),
+                None => {
+                    torn = true;
+                    (Slot::default(), Some("the slot changed under every read; tick skipped"))
+                }
+            };
+            if trouble != *logged {
+                log!("GPSREAD gt={now} slot={i} {}", trouble.unwrap_or("read whole"));
+                *logged = trouble;
+            }
+            slots.push(slot);
+        }
+        if torn {
+            return;
+        }
         for (i, s) in slots.iter_mut().enumerate() {
             let reversed = s.orient();
             let changed = self.roads[i].update(img, &s.nodes, now);

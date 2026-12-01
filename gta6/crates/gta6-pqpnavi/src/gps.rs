@@ -19,8 +19,8 @@ pub struct Slot {
     pub points: Vec<V3>,
     /// The `CNodeAddress` of each point.
     pub nodes: Vec<u32>,
-    /// The game's turn table, its indices into `points`.
-    pub turns: Vec<GameTurn>,
+    /// The game's turn table, its indices into `points`; None when it could not be read.
+    pub turns: Option<Vec<GameTurn>>,
 }
 
 /// One entry of a slot's turn table, as the game stores it.
@@ -70,7 +70,7 @@ impl Slot {
             let last = self.points.len() - 1;
             self.points.reverse();
             self.nodes.reverse();
-            for t in &mut self.turns {
+            for t in self.turns.iter_mut().flatten() {
                 t.index = (last as u32).wrapping_sub(t.index);
             }
         }
@@ -85,7 +85,7 @@ pub fn pick_slot(slots: &[Slot]) -> Option<usize> {
 
 /// The route of the oriented `slot` (with `roads` along its points) as the guide wants it, from the car on:
 /// points behind the car's nearest segment are passed, and so are the game's turns at them. A slot without a
-/// turn table leaves the guide to read turns from the route's shape.
+/// turn table, or whose table could not be read, leaves the guide to read turns from the route's shape.
 pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], pos: V3) -> RouteState {
     let Some(s) = slot.filter(|s| s.has_dest()) else { return RouteState::None };
     if !s.ready() {
@@ -102,7 +102,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], pos: V3) -> RouteSt
         dest: s.dest,
         points: points.split_off(nearest),
         roads: roads.split_off(nearest),
-        turns: (!s.turns.is_empty()).then(|| s.turns.iter().filter_map(|t| t.given(nearest)).collect()),
+        turns: s.turns.as_ref().filter(|t| !t.is_empty()).map(|t| t.iter().filter_map(|t| t.given(nearest)).collect()),
         ..Route::default()
     })
 }
@@ -123,18 +123,68 @@ pub fn slot_base(img: &Image, i: usize) -> Option<usize> {
     Some(mem::ptr(manager(img)? + o::SLOTS)? + i * o::SLOT_SIZE)
 }
 
-pub fn read_slot(img: &Image, i: usize) -> Option<Slot> {
-    let s = slot_base(img, i)?;
+/// What a slot read must find unchanged afterwards: the point count, the first and last point (as bits), and the
+/// turn table's count and pointer. The game trims points as the car passes them and rewrites the route and its
+/// table on a recalculation, so a read that straddles either pairs one route's points with another's table.
+#[derive(Debug, PartialEq)]
+struct Shape {
+    count: usize,
+    ends: Option<([u32; 4], [u32; 4])>,
+    table: (u32, usize),
+}
+
+fn shape(s: usize) -> Option<Shape> {
     let count = mem::read::<i32>(s + o::COUNT)?.clamp(0, o::MAX_POINTS as i32) as usize;
+    let ends = match count {
+        0 => None,
+        n => Some((mem::read::<[u32; 4]>(s + o::POINTS)?, mem::read::<[u32; 4]>(s + o::POINTS + (n - 1) * 16)?)),
+    };
+    Some(Shape { count, ends, table: (mem::read::<u32>(s + o::TURN_COUNT)?, mem::read::<usize>(s + o::TURNS)?) })
+}
+
+/// Reads of a slot that changed underneath before one is given up for this tick.
+const READ_TRIES: usize = 3;
+
+/// GPS slot `i`, read whole: None when it cannot be read, or changed under every one of `READ_TRIES` reads.
+pub fn read_slot(img: &Image, i: usize) -> Option<Slot> {
+    read_slot_at(slot_base(img, i)?)
+}
+
+fn read_slot_at(s: usize) -> Option<Slot> {
+    for _ in 0..READ_TRIES {
+        let before = shape(s)?;
+        let slot = read_once(s, &before)?;
+        if shape(s)? == before {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+/// The slot at `s` laid out as `shape` says. A turn table that cannot be read leaves `turns` None; the points do
+/// not depend on it.
+fn read_once(s: usize, shape: &Shape) -> Option<Slot> {
+    let count = shape.count;
     let mut raw = vec![[0f32; 4]; count];
     let mut nodes = vec![0u64; count];
-    let turn_count = (mem::read::<u32>(s + o::TURN_COUNT)? as usize).min(o::MAX_POINTS);
-    let mut turns = vec![[0u32; o::TURN_SIZE / 4]; turn_count];
-    let ok = (count == 0
+    let read_points = count == 0
         || (mem::read_bytes(s + o::POINTS, bytes_of_mut(&mut raw))
-            && mem::read_bytes(s + o::NODES, bytes_of_mut(&mut nodes))))
-        && (turn_count == 0 || mem::ptr(s + o::TURNS).is_some_and(|t| mem::read_bytes(t, bytes_of_mut(&mut turns))));
-    ok.then(|| Slot {
+            && mem::read_bytes(s + o::NODES, bytes_of_mut(&mut nodes)));
+    if !read_points {
+        return None;
+    }
+    let (turn_count, table) = (shape.table.0 as usize, shape.table.1);
+    let turns = match turn_count {
+        0 => Some(Vec::new()),
+        n if n > o::MAX_POINTS => None,
+        n => {
+            let mut entries = vec![[0u32; o::TURN_SIZE / 4]; n];
+            mem::read_bytes(table, bytes_of_mut(&mut entries)).then(|| {
+                entries.iter().map(|&[index, flag, maneuver, side]| GameTurn { index, flag, maneuver, side }).collect()
+            })
+        }
+    };
+    Some(Slot {
         state: mem::read(s + o::STATE).unwrap_or(0),
         active: mem::read(s + o::ACTIVE).unwrap_or(0),
         calc: mem::read(s + o::CALC_STATE).unwrap_or(0),
@@ -143,7 +193,7 @@ pub fn read_slot(img: &Image, i: usize) -> Option<Slot> {
         remaining_m: mem::read(s + o::REMAINING_M).unwrap_or(0.0),
         points: raw.iter().map(|p| [p[0], p[1], p[2]]).collect(),
         nodes: nodes.iter().map(|&n| n as u32).collect(),
-        turns: turns.iter().map(|&[index, flag, maneuver, side]| GameTurn { index, flag, maneuver, side }).collect(),
+        turns,
     })
 }
 
@@ -210,20 +260,20 @@ mod tests {
         let points: Vec<V3> = (0..6).map(|i| [0.0, i as f32 * 100.0, 0.0]).collect();
         let turn = |index, flag, maneuver, side| GameTurn { index, flag, maneuver, side };
         let s = Slot {
-            turns: vec![
+            turns: Some(vec![
                 turn(1, 2, 5, 2),
                 turn(2, 2, 0, 0),
                 turn(3, 2, 4, 1),
                 turn(3, 0, 2, 2),
                 turn(4, 2, 6, 3),
                 turn(5, 1, 7, 0),
-            ],
+            ]),
             ..slot(&points, [0.0, 510.0, 0.0])
         };
         let RouteState::Ready(r) = route_state(Some(&s), &[], [1.0, 250.0, 0.0]) else { panic!("not ready") };
         // The car is past point 2: the left turn at point 1 is behind it; the right turn at point 3 is next.
         assert_eq!(r.turns, Some(vec![GivenTurn { index: 1, kind: TurnKind::Turn, side: Side::Right }]));
-        let mut reversed = Slot { turns: vec![turn(1, 2, 5, 2)], ..s.clone() };
+        let mut reversed = Slot { turns: Some(vec![turn(1, 2, 5, 2)]), ..s.clone() };
         reversed.points.reverse();
         reversed.orient();
         let RouteState::Ready(r) = route_state(Some(&reversed), &[], [1.0, 50.0, 0.0]) else { panic!("not ready") };
@@ -233,6 +283,43 @@ mod tests {
             panic!("not ready")
         };
         assert_eq!(r.turns, None);
+    }
+
+    /// A slot laid out in this process's memory as the game lays it out: `points` and a turn table of `turns`
+    /// entries at `table` (the entries themselves are not needed here).
+    fn slot_in_memory(points: &[V3], turns: u32, table: usize) -> Vec<u8> {
+        let mut m = vec![0u8; o::SLOT_SIZE];
+        let mut put = |at: usize, bytes: &[u8]| m[at..at + bytes.len()].copy_from_slice(bytes);
+        put(o::COUNT, &(points.len() as i32).to_le_bytes());
+        for (i, p) in points.iter().enumerate() {
+            for (k, c) in p.iter().enumerate() {
+                put(o::POINTS + i * 16 + k * 4, &c.to_le_bytes());
+            }
+        }
+        put(o::STATE, &[4, 1]);
+        for (k, c) in points[points.len() - 1].iter().enumerate() {
+            put(o::DEST + k * 4, &c.to_le_bytes());
+        }
+        put(o::TURN_COUNT, &turns.to_le_bytes());
+        put(o::TURNS, &table.to_le_bytes());
+        m
+    }
+
+    #[test]
+    fn a_turn_table_that_cannot_be_read_keeps_the_route_and_leaves_turns_to_its_shape() {
+        let points = [[0.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 200.0, 0.0]];
+        let entries: [[u32; 4]; 1] = [[1, 2, 4, 2]];
+        let readable = slot_in_memory(&points, 1, entries.as_ptr() as usize);
+        let s = read_slot_at(readable.as_ptr() as usize).unwrap();
+        assert_eq!(s.turns, Some(vec![GameTurn { index: 1, flag: 2, maneuver: 4, side: 2 }]));
+        // A count with a pointer no table is behind: the game's in the middle of replacing it, or the field moved.
+        for table in [0, 0x10] {
+            let unreadable = slot_in_memory(&points, 3, table);
+            let s = read_slot_at(unreadable.as_ptr() as usize).unwrap();
+            assert_eq!((s.points.len(), s.turns.clone()), (3, None));
+            let RouteState::Ready(r) = route_state(Some(&s), &[], [0.0; 3]) else { panic!("the route was dropped") };
+            assert_eq!((r.points.len(), r.turns), (3, None));
+        }
     }
 
     #[test]
