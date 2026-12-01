@@ -1,0 +1,13 @@
+/target/
+/work/
+/dist/
+*.dlc
+*.mp3
+voices/
+*.rpf
+*.exe
+*.dll
+*.bin
+PqpNavi*.log
+PqpNavi.nodes.txt
+decisions.tsv
