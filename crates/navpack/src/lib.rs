@@ -76,6 +76,13 @@ events! {
     Fog = "fog",
     /// The car is above the speed limit for its road.
     Speeding = "speeding",
+    /// A signal-controlled junction ahead has a red-light camera.
+    RedLightCamera = "red_light_camera",
+    /// The route passes a toll booth ahead.
+    Toll = "toll",
+    /// The next maneuver is taken from the left or right lanes.
+    LaneLeft = "lane_left",
+    LaneRight = "lane_right",
 }
 
 impl Event {
@@ -123,6 +130,7 @@ pub mod phrase {
     pub const NEAR_DESTINATION: u16 = 314;
     pub const STRAIGHT: u16 = 338;
     pub const ENTER_TUNNEL: u16 = 340;
+    pub const TOLL: u16 = 400;
     pub const START: u16 = 900;
     pub const ARRIVE: u16 = 901;
     pub const RECOMPUTE: u16 = 902;
@@ -131,6 +139,9 @@ pub mod phrase {
     pub const FOG: u16 = 1003;
     /// Same line as `FOG`, recorded again.
     pub const FOG_AGAIN: u16 = 1031;
+    pub const RED_LIGHT_CAMERA: u16 = 1090;
+    pub const LEFT_LANES: u16 = 2101;
+    pub const RIGHT_LANES: u16 = 2102;
     /// Same line as `STRAIGHT`, recorded for lane guidance; every voice has it.
     pub const STRAIGHT_LANE: u16 = 2106;
     /// Other takes of phrase `id` are `id + TAKE_STEP`, `id + 2 * TAKE_STEP`, ...
@@ -164,6 +175,7 @@ pub mod phrase {
         NEAR_DESTINATION,
         STRAIGHT,
         ENTER_TUNNEL,
+        TOLL,
         START,
         ARRIVE,
         RECOMPUTE,
@@ -171,6 +183,9 @@ pub mod phrase {
         SHARP_CURVE,
         FOG,
         FOG_AGAIN,
+        RED_LIGHT_CAMERA,
+        LEFT_LANES,
+        RIGHT_LANES,
         STRAIGHT_LANE,
     ];
 }
@@ -274,6 +289,8 @@ fn maneuver(has: &impl Fn(u16) -> bool, event: Event) -> Option<(Option<u16>, u1
         Event::Overpass => (None, first(has, &[ENTER_OVERPASS])?),
         Event::Underpass => (None, first(has, &[ENTER_UNDERPASS])?),
         Event::Tunnel => (None, first(has, &[ENTER_TUNNEL])?),
+        Event::RedLightCamera => (None, first(has, &[RED_LIGHT_CAMERA])?),
+        Event::Toll => (None, first(has, &[TOLL])?),
         Event::Destination => (None, first(has, &[NEAR_DESTINATION])?),
         _ => return None,
     })
@@ -289,6 +306,8 @@ fn notice(has: &impl Fn(u16) -> bool, event: Event) -> Option<u16> {
         Event::Speeding => first(has, &[CHECK_SPEED_LIMIT]),
         Event::SharpCurve => first(has, &[SHARP_CURVE]),
         Event::Fog => first(has, &[FOG, FOG_AGAIN]),
+        Event::LaneLeft => first(has, &[LEFT_LANES]),
+        Event::LaneRight => first(has, &[RIGHT_LANES]),
         Event::ContinueStraight => first(has, &[STRAIGHT_TO_NEXT, STRAIGHT, STRAIGHT_LANE]),
         _ => None,
     }

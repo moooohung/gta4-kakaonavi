@@ -2,21 +2,23 @@
 //! speaks its cues in the voice of the car the player drives.
 
 use crate::cars::Cars;
-use crate::gps::{Slot, pick_slot, route_state};
-use crate::guide::{Crossing, Guide, Phrasebook, Say, Snapshot};
+use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
+use crate::guide::{Crossing, Guide, Landmark, Phrasebook, Say, Snapshot, V3, is_highway};
 use crate::natives as n;
 use crate::settings::Settings;
 use crate::voice::{self, Effects, Speaker, Voice};
 use crate::world::{self, Roads};
-use crate::{gps, log};
+use crate::{gps, log, text};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const GAP_MS: u32 = 250;
 pub const FOGGY: u32 = 6;
-/// Road data is re-read when route points are missing from it (areas stream in), at most this often.
+/// The path network is re-read when part of the route is missing from it (areas stream in), at most this often.
 const ROADS_REFRESH_MS: u32 = 5_000;
 const PRUNE_MS: u32 = 10_000;
+/// The street of the road node nearest the car is looked up at most this often.
+const STREET_REFRESH_MS: u32 = 1_000;
 
 type PointKey = (i32, i32, i32);
 
@@ -24,12 +26,105 @@ fn point_key(p: [f32; 3]) -> PointKey {
     ((p[0] * 8.0).round() as i32, (p[1] * 8.0).round() as i32, (p[2] * 64.0).round() as i32)
 }
 
-/// Road data along the current route, kept while the route's points stay the same.
+/// The game's English text by key.
+type Names = HashMap<u32, String>;
+
+/// The English name of the street with text key `key`; a name missing from the text is no name, so the street
+/// counts as city.
+fn street_name(english: &Names, key: u32) -> &str {
+    english.get(&key).map_or("", |s| s.trim())
+}
+
+/// Sets `street` to the name of the street with text key `key`, or leaves it when no named road node was in
+/// range, so a stretch of unnamed nodes keeps the last street's limit. Returns whether it changed.
+fn take_street(street: &mut String, english: &Names, key: Option<u32>) -> bool {
+    let Some(name) = key.map(|k| street_name(english, k)).filter(|n| !n.is_empty() && n != street) else {
+        return false;
+    };
+    *street = name.to_owned();
+    true
+}
+
+/// What the path network holds along one route segment.
+struct Segment {
+    /// The path between the segment's ends was found.
+    found: bool,
+    crossings: Vec<(f32, f32)>,
+    /// The last link into the segment's end (byte +5), and the ends of its links that reach traffic lights.
+    last_link: u8,
+    signals: Vec<V3>,
+    /// The toll booth sites its path runs through, by centre.
+    tolls: Vec<V3>,
+}
+
+/// Road data along the current route, from the path network as last read (with when). It is kept while the
+/// route's points stay the same, unless some of it was missing: areas stream in as the car drives, so then the
+/// network is read again at most every `ROADS_REFRESH_MS`.
 #[derive(Default)]
 struct RouteRoads {
+    network: Option<(u32, Roads)>,
+    segments: HashMap<(PointKey, PointKey), Segment>,
     sig: u64,
-    node_flags: Vec<[u8; 4]>,
-    crossings: Vec<Crossing>,
+    roads: SlotRoads,
+    complete: bool,
+}
+
+impl RouteRoads {
+    /// Brings the road data up to date with route `points` (signature `sig`); `read` reads the network, and
+    /// `english` names streets.
+    fn update(&mut self, points: &[V3], sig: u64, now: u32, read: impl FnOnce() -> Roads, english: &Names) {
+        let refresh_due = self.network.as_ref().is_none_or(|(t, _)| now.wrapping_sub(*t) >= ROADS_REFRESH_MS);
+        if sig == self.sig && (self.complete || !refresh_due) {
+            return;
+        }
+        self.sig = sig;
+        self.resolve(points, english);
+        if !self.complete && refresh_due {
+            self.network = Some((now, read()));
+            self.segments.clear();
+            self.resolve(points, english);
+        }
+    }
+
+    fn resolve(&mut self, points: &[V3], english: &Names) {
+        let Some((_, network)) = &self.network else {
+            (self.roads, self.complete) = (SlotRoads::default(), false);
+            return;
+        };
+        let nodes: Vec<Option<([u8; 4], u32)>> = points.iter().map(|p| network.node_at(*p)).collect();
+        let mut complete = nodes.iter().all(Option::is_some);
+        let mut roads = SlotRoads {
+            node_flags: nodes.iter().map(|n| n.map_or([0; 4], |n| n.0)).collect(),
+            streets: nodes.iter().map(|n| n.map_or("", |n| street_name(english, n.1)).to_owned()).collect(),
+            links: vec![0],
+            ..SlotRoads::default()
+        };
+        for (seg, w) in points.windows(2).enumerate() {
+            let found = self.segments.entry((point_key(w[0]), point_key(w[1]))).or_insert_with(|| {
+                let path = network.path(w[0], w[1]);
+                let links = path.as_deref().unwrap_or_default();
+                let mut tolls: Vec<V3> = links.iter().filter_map(|l| gps::toll_site(l.1)).collect();
+                tolls.dedup();
+                Segment {
+                    found: path.is_some(),
+                    crossings: network.crossings(w[0], w[1]),
+                    last_link: links.last().map_or(0, |l| l.0),
+                    signals: links.iter().filter(|l| gps::signalled(l.0)).map(|l| l.1).collect(),
+                    tolls,
+                }
+            });
+            complete &= found.found;
+            roads.crossings.extend(found.crossings.iter().map(|&(t, z)| Crossing { seg, t, z }));
+            roads.links.push(found.last_link);
+            roads.signals.extend(found.signals.iter().map(|&at| Landmark { seg, at }));
+            for &at in &found.tolls {
+                if !roads.tolls.iter().any(|t| t.at == at) {
+                    roads.tolls.push(Landmark { seg, at });
+                }
+            }
+        }
+        (self.roads, self.complete) = (roads, complete);
+    }
 }
 
 pub struct Navi {
@@ -46,14 +141,17 @@ pub struct Navi {
     speaker: Option<Speaker>,
     guide: Guide,
     key_was_down: bool,
-    roads: Option<(u32, Roads)>,
-    crossings: HashMap<(PointKey, PointKey), Vec<(f32, f32)>>,
     route: RouteRoads,
     route_sig: [u64; 2],
     last_prune: u32,
     /// Logs every route slot change, for checking test runs against the route.
     pub trace: bool,
     car_seen: Option<(u32, Option<bool>, bool, bool)>,
+    /// The name of the street of the named road node nearest the car, and when it was looked up.
+    street: String,
+    street_read: Option<u32>,
+    /// The game's English text by key, for the street names the speed limits are told by.
+    english: Names,
 }
 
 pub fn key_pressed(vk: i32) -> bool {
@@ -94,11 +192,15 @@ fn points_sig(s: &Slot) -> u64 {
 }
 
 impl Navi {
-    /// Lists the voices in `voices_dir` and opens the audio device.
-    pub fn start(ini: &Path, voices_dir: &Path) -> Navi {
+    /// Lists the voices in `voices_dir`, reads the English text of the GXT file `english`, and opens the audio
+    /// device.
+    pub fn start(ini: &Path, voices_dir: &Path, english: &Path) -> Navi {
         let speaker = Speaker::open().inspect_err(|e| log!("audio: no output device: {e}")).ok();
         let settings = Settings::load(ini);
         let installed = voice::list(voices_dir);
+        let english_text = text::read_from_disk(english).inspect_err(|e| log!("english text: {e}")).ok();
+        let english_text = english_text.and_then(|b| text::main_table(&b));
+        log!("english text: {} entries from {}", english_text.as_ref().map_or(0, Names::len), english.display());
         let navi = Navi {
             guide: Guide::new(Phrasebook::new(), settings.limits()),
             settings,
@@ -111,13 +213,14 @@ impl Navi {
             cars: Cars::default(),
             speaker,
             key_was_down: false,
-            roads: None,
-            crossings: HashMap::new(),
             route: RouteRoads::default(),
             route_sig: [0; 2],
             last_prune: 0,
             trace: false,
             car_seen: None,
+            street: String::new(),
+            street_read: None,
+            english: english_text.unwrap_or_default(),
         };
         log!("voices: {:?}, {} effects", navi.ids, navi.effects.loaded());
         gps::set_muted(navi.speaker.is_some() && !navi.ids.is_empty());
@@ -226,33 +329,6 @@ impl Navi {
         }
     }
 
-    /// Node flags and crossing roads for the points of `slot`.
-    fn route_roads(&mut self, slot: &Slot, now: u32) {
-        let sig = points_sig(slot);
-        if sig == self.route.sig {
-            return;
-        }
-        let stale = self.roads.as_ref().is_none_or(|(t, roads)| {
-            now.wrapping_sub(*t) >= ROADS_REFRESH_MS && slot.points.iter().any(|p| roads.flags_at(*p).is_none())
-        });
-        if stale {
-            let started = std::time::Instant::now();
-            let roads = Roads::read();
-            log!("ROADS gt={now} {} road nodes read in {} ms", roads.node_count(), started.elapsed().as_millis());
-            self.roads = Some((now, roads));
-            self.crossings.clear();
-        }
-        let Some((_, roads)) = &self.roads else { return };
-        let node_flags = slot.points.iter().map(|p| roads.flags_at(*p).unwrap_or_default()).collect();
-        let mut crossings = Vec::new();
-        for (seg, w) in slot.points.windows(2).enumerate() {
-            let found =
-                self.crossings.entry((point_key(w[0]), point_key(w[1]))).or_insert_with(|| roads.crossings(w[0], w[1]));
-            crossings.extend(found.iter().map(|&(t, z)| Crossing { seg, t, z }));
-        }
-        self.route = RouteRoads { sig, node_flags, crossings };
-    }
-
     fn log_routes(&mut self, slots: &[Slot], picked: Option<usize>) {
         for (i, s) in slots.iter().enumerate() {
             let sig = points_sig(s);
@@ -264,11 +340,26 @@ impl Navi {
             let flags: Vec<String> = s.flags.iter().map(|f| format!("{f:02X}")).collect();
             let mut extra = String::new();
             if picked == Some(i) && s.state == 3 {
+                let r = &self.route.roads;
                 let nf: Vec<String> =
-                    self.route.node_flags.iter().map(|f| f.iter().map(|b| format!("{b:02X}")).collect()).collect();
+                    r.node_flags.iter().map(|f| f.iter().map(|b| format!("{b:02X}")).collect()).collect();
                 let cross: Vec<String> =
-                    self.route.crossings.iter().map(|c| format!("{}:{:.3}:{:.2}", c.seg, c.t, c.z)).collect();
-                extra = format!(" nf=[{}] cross=[{}]", nf.join(" "), cross.join(";"));
+                    r.crossings.iter().map(|c| format!("{}:{:.3}:{:.2}", c.seg, c.t, c.z)).collect();
+                let ln: Vec<String> = r.links.iter().map(|l| format!("{l:02X}")).collect();
+                let landmarks = |ls: &[Landmark]| {
+                    let l: Vec<String> =
+                        ls.iter().map(|l| format!("{}:{:.3},{:.3},{:.3}", l.seg, l.at[0], l.at[1], l.at[2])).collect();
+                    l.join(";")
+                };
+                extra = format!(
+                    " nf=[{}] cross=[{}] ln=[{}] sig=[{}] toll=[{}] st=[{}]",
+                    nf.join(" "),
+                    cross.join(";"),
+                    ln.join(" "),
+                    landmarks(&r.signals),
+                    landmarks(&r.tolls),
+                    r.streets.join(";")
+                );
             }
             log!(
                 "ROUTE slot={i} state={} n={} dest={:.1},{:.1},{:.1} off={:.1} pts=[{}] flags=[{}]{extra}",
@@ -322,22 +413,45 @@ impl Navi {
         let driving = car != 0;
         let pos = n::char_coordinates(ped);
         let (heading_deg, speed) = if car != 0 { (n::car_heading(car), n::car_speed(car)) } else { (0.0, 0.0) };
+        if driving && self.street_read.is_none_or(|t| now.wrapping_sub(t) >= STREET_REFRESH_MS) {
+            self.street_read = Some(now);
+            let key = world::nearest_road_street(pos, |k| !street_name(&self.english, k).is_empty());
+            if take_street(&mut self.street, &self.english, key) {
+                log!("STREET gt={now} key={:08X} name={}", key.unwrap_or_default(), self.street);
+            }
+        }
 
         let slots = [gps::slot(0), gps::slot(1)];
         let picked = pick_slot(&slots);
         let picked_index = picked.map(|s| if std::ptr::eq(s, &slots[0]) { 0 } else { 1 });
         if let Some(s) = picked.filter(|s| s.state == 3) {
-            self.route_roads(s, now);
+            self.route.update(
+                &s.points,
+                points_sig(s),
+                now,
+                || {
+                    let started = std::time::Instant::now();
+                    let roads = Roads::read();
+                    log!(
+                        "ROADS gt={now} {} road nodes read in {} ms",
+                        roads.node_count(),
+                        started.elapsed().as_millis()
+                    );
+                    roads
+                },
+                &self.english,
+            );
         }
         if self.trace {
             self.log_routes(&slots, picked_index);
         }
         let route = match picked.filter(|s| s.state == 3) {
-            Some(_) => route_state(picked, &self.route.node_flags, self.route.crossings.clone()),
-            None => route_state(picked, &[], Vec::new()),
+            Some(_) => route_state(picked, &self.route.roads),
+            None => route_state(picked, &SlotRoads::default()),
         };
         let foggy = n::current_weather() == FOGGY;
-        let step = self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, foggy });
+        let highway = is_highway(&self.street);
+        let step = self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, foggy, highway });
         for d in &step.dropped {
             log!("DROP gt={now} {}", cue_text(d));
         }
@@ -348,5 +462,80 @@ impl Navi {
             speaker.play(v.clips(&say.utterance, &self.effects), gain);
         }
         log!("CUE gt={now} {} spd={speed:.1} voice={voice}", cue_text(&say));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guide::RouteState;
+    use crate::world::network;
+
+    const POINTS: [V3; 3] = [[0.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 200.0, 0.0]];
+
+    /// The route's roads with the area of its last point loaded or not; lights end the link into it. The nodes
+    /// are on streets with text keys 1, 2 and 3.
+    fn roads(loaded: bool) -> Roads {
+        let points = [[0.0, 0.0], [0.0, 100.0], [0.0, 200.0]];
+        let mut nodes = match loaded {
+            true => network(&points, &[(0, 1, 0x01, 0x01), (1, 2, 0x41, 0x01)]),
+            false => network(&points[..2], &[(0, 1, 0x01, 0x01)]),
+        };
+        nodes.iter_mut().enumerate().for_each(|(i, n)| n.street = i as u32 + 1);
+        Roads::from_nodes(&nodes)
+    }
+
+    fn english() -> Names {
+        Names::from([(1, "Union Drive East".into()), (2, " Bridge Lane North ".into())])
+    }
+
+    fn unread() -> Roads {
+        panic!("the network was read again")
+    }
+
+    #[test]
+    fn route_first_read_with_an_area_unloaded_gets_its_lights_once_the_area_loads() {
+        let mut route = RouteRoads::default();
+        route.update(&POINTS, 1, 1_000, || roads(false), &english());
+        assert!(route.roads.signals.is_empty());
+        route.update(&POINTS, 1, 1_000 + ROADS_REFRESH_MS - 1, unread, &english());
+        route.update(&POINTS, 1, 1_000 + ROADS_REFRESH_MS, || roads(true), &english());
+        assert_eq!(route.roads.signals, [Landmark { seg: 1, at: [0.0, 200.0, 0.0] }]);
+        assert_eq!(route.roads.links, [0, 0x01, 0x41]);
+    }
+
+    #[test]
+    fn complete_route_is_not_read_again() {
+        let mut route = RouteRoads::default();
+        route.update(&POINTS, 1, 1_000, || roads(true), &english());
+        route.update(&POINTS, 1, 60_000, unread, &english());
+        assert_eq!(route.roads.signals.len(), 1);
+    }
+
+    #[test]
+    fn each_route_point_is_named_by_its_own_node_and_unknown_names_are_empty() {
+        let mut route = RouteRoads::default();
+        route.update(&POINTS, 1, 1_000, || roads(true), &english());
+        assert_eq!(route.roads.streets, ["Union Drive East", "Bridge Lane North", ""]);
+        let RouteState::Ready(r) = route_state(Some(&slot()), &route.roads) else { panic!("no route") };
+        let highway: Vec<Option<bool>> = r.roads.iter().map(|p| p.highway).collect();
+        assert_eq!(highway, [Some(true), Some(false), None]);
+    }
+
+    #[test]
+    fn off_route_street_keeps_its_last_name_until_a_named_node_is_in_range() {
+        let mut street = String::new();
+        let names: Vec<(bool, String)> = [Some(1), None, Some(3), Some(2)]
+            .into_iter()
+            .map(|key| (take_street(&mut street, &english(), key), street.clone()))
+            .collect();
+        let expected = [(true, "Union Drive East"), (false, "Union Drive East"), (false, "Union Drive East")];
+        assert_eq!(names[..3], expected.map(|(c, s)| (c, s.to_owned())));
+        assert_eq!(names[3], (true, "Bridge Lane North".to_owned()));
+        assert!(is_highway(&names[2].1) && !is_highway(&names[3].1));
+    }
+
+    fn slot() -> Slot {
+        Slot { state: 3, points: POINTS.to_vec(), flags: vec![2; 3], ..Slot::default() }
     }
 }

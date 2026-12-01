@@ -48,8 +48,10 @@ fn main() {
         let h = |i: usize| u8::from_str_radix(w[i], 16).unwrap();
         let links = w.get(10).map_or(Vec::new(), |l| {
             l.split(',')
-                .filter_map(|p| p.split_once(':'))
-                .map(|(a, i)| (a.parse().unwrap(), i.parse().unwrap()))
+                .filter_map(|p| {
+                    let mut it = p.split(':');
+                    Some((it.next()?.parse().unwrap(), it.next()?.parse().unwrap()))
+                })
                 .collect()
         });
         nodes.insert(

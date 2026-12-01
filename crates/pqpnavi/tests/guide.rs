@@ -1,9 +1,12 @@
 //! Drives a car along made-up routes through the guide and checks what it says, phrase by phrase: compound
-//! turns, the straight-on cue, the distance stages, the road-context, fog and speeding cues, and how a voice
-//! that lacks phrases still speaks.
+//! turns, the straight-on cue, the distance stages, the road-context, fog, speeding, red-light camera, toll and
+//! lane cues, and how a voice that lacks phrases still speaks.
 
 use navpack::{Event, effect, phrase};
-use pqpnavi::guide::{Crossing, Guide, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Snapshot, V3};
+use pqpnavi::guide::{
+    Crossing, Guide, Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Snapshot, V3, has_camera,
+    highway_by_name, is_highway,
+};
 
 const STEP_M: f32 = 20.0;
 const TICK_MS: u32 = 100;
@@ -14,8 +17,9 @@ fn book_ms(ms: u32, missing: &[u16]) -> Phrasebook {
     (100..=110)
         .chain(200..=203)
         .chain(300..=340)
+        .chain([400])
         .chain(900..=907)
-        .chain([1001, 1003, 2106])
+        .chain([1001, 1003, 1090, 2101, 2102, 2106])
         .filter(|id| !missing.contains(id))
         .map(|id| (id, ms))
         .collect()
@@ -81,12 +85,23 @@ fn build(legs: &[Leg]) -> Route {
 struct Drive {
     speed: f32,
     foggy_after_m: Option<f32>,
+    /// The road node nearest the car is on a highway.
+    highway: bool,
 }
 
-const CITY: Drive = Drive { speed: 12.0, foggy_after_m: None };
+const CITY: Drive = at(12.0);
+
+const fn at(speed: f32) -> Drive {
+    Drive { speed, foggy_after_m: None, highway: false }
+}
 
 fn limits() -> Limits {
     Limits::from_kmh(80, 110)
+}
+
+/// The landmarks of the route that starts at point `k`.
+fn from_point(landmarks: &[Landmark], k: usize) -> Vec<Landmark> {
+    landmarks.iter().filter(|l| l.seg >= k).map(|l| Landmark { seg: l.seg - k, ..*l }).collect()
 }
 
 /// What the guide said while a car drove the whole route, with how far along the route the car was then.
@@ -116,6 +131,8 @@ fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
                 .filter(|c| c.seg >= k)
                 .map(|c| Crossing { seg: c.seg - k, ..*c })
                 .collect(),
+            signals: from_point(&route.signals, k),
+            tolls: from_point(&route.tolls, k),
         };
         let snap = Snapshot {
             time_ms: time,
@@ -125,6 +142,7 @@ fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
             speed: d.speed,
             route: if a < total { RouteState::Ready(trimmed) } else { RouteState::None },
             foggy: d.foggy_after_m.is_some_and(|m| a >= m),
+            highway: d.highway,
         };
         if let Some(s) = guide.step(&snap).say {
             said.push((a, s));
@@ -155,14 +173,14 @@ fn said_before(said: &[(f32, Say)], event: Event, along: f32) -> bool {
 #[test]
 fn city_turn_gets_each_city_stage_then_soon() {
     let route = build(&[leg(0.0, 1_400.0), turn(-90.0, 200.0)]);
-    let said = drive(&route, &book(&[]), Drive { speed: 20.0, foggy_after_m: None });
+    let said = drive(&route, &book(&[]), at(20.0));
     assert_eq!(phrases(&said, Event::TurnRight), [vec![104, 301], vec![102, 301], vec![101, 301]]);
 }
 
 #[test]
 fn turn_on_a_fast_road_gets_the_fast_stages() {
     let route = build(&[fast(leg(0.0, 1_600.0)), fast(turn(-90.0, 200.0))]);
-    let said = drive(&route, &book(&[]), Drive { speed: 25.0, foggy_after_m: None });
+    let said = drive(&route, &book(&[]), at(25.0));
     let turns: Vec<Option<u32>> =
         said.iter().filter(|(_, s)| s.event == Event::TurnRight).map(|(_, s)| s.at_m).collect();
     assert_eq!(turns, [Some(1_100), Some(550), Some(330), None]);
@@ -253,7 +271,7 @@ fn near_next_instruction_gets_no_straight_on_cue() {
 #[test]
 fn highway_entry_and_exit_are_announced() {
     let route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), turn(-40.0, 300.0)]);
-    let said = drive(&route, &book(&[]), Drive { speed: 25.0, foggy_after_m: None });
+    let said = drive(&route, &book(&[]), at(25.0));
     assert!(said_before(&said, Event::HighwayEnter, 400.0), "{:?}", events(&said));
     assert!(said.iter().any(|(a, s)| s.event == Event::ExitRight && *a > 400.0 && *a < 1_200.0), "{:?}", events(&said));
     assert!(phrases(&said, Event::ExitRight).iter().all(|p| p.ends_with(&[phrase::RIGHT_SIDE, phrase::HIGHWAY_EXIT])));
@@ -320,21 +338,244 @@ fn gentle_bend_is_no_sharp_curve() {
 #[test]
 fn fog_setting_in_is_announced_once() {
     let route = build(&[leg(0.0, 1_500.0)]);
-    let said = drive(&route, &book(&[]), Drive { speed: 12.0, foggy_after_m: Some(300.0) });
+    let said = drive(&route, &book(&[]), Drive { foggy_after_m: Some(300.0), ..at(12.0) });
     let fog: Vec<f32> = said.iter().filter(|(_, s)| s.event == Event::Fog).map(|(a, _)| *a).collect();
     assert_eq!(fog.len(), 1, "{fog:?}");
     assert!(fog[0] >= 300.0);
 }
 
+/// When (ms after the start) the guide warned of speeding while a car without a route drove for 10 s at
+/// `speed(ms)` with its nearest road node on `street`, with limits of 80 km/h in the city and 110 km/h on
+/// highways.
+fn speeding_warnings(street: &str, book: &Phrasebook, speed: impl Fn(u32) -> f32) -> Vec<u32> {
+    let mut guide = Guide::new(book.clone(), limits());
+    (0..10_000)
+        .step_by(TICK_MS as usize)
+        .filter_map(|t| {
+            let snap = Snapshot {
+                time_ms: 1_000 + t,
+                driving: true,
+                pos: [0.0; 3],
+                heading_deg: 0.0,
+                speed: speed(t),
+                route: RouteState::None,
+                foggy: false,
+                highway: is_highway(street),
+            };
+            guide.step(&snap).say.filter(|s| s.event == Event::Speeding).map(|s| {
+                assert_eq!(s.utterance.ids(), [phrase::CHECK_SPEED_LIMIT]);
+                t
+            })
+        })
+        .collect()
+}
+
 #[test]
-fn speeding_is_announced_above_the_road_limit_only() {
-    let speeding = |route: &Route, speed| {
-        drive(route, &book(&[]), Drive { speed, foggy_after_m: None }).iter().any(|(_, s)| s.event == Event::Speeding)
+fn speeding_is_warned_above_the_limit_of_the_street() {
+    let warned = |street: &str, kmh: f32| !speeding_warnings(street, &book(&[]), |_| kmh / 3.6).is_empty();
+    assert!(warned("Bismarck Ave", 81.0) && !warned("Bismarck Ave", 79.0));
+    assert!(warned("", 81.0) && !warned("", 79.0));
+    assert!(warned("Broker - Dukes Expressway", 111.0) && !warned("Broker - Dukes Expressway", 109.0));
+    assert!(warned("Union Drive East", 111.0) && !warned("Union Drive West", 109.0));
+    assert!(warned("Bridge Lane North", 81.0) && warned("Bridge Lane South", 81.0));
+}
+
+/// Whether the guide warned of speeding while a car drove at `kmh` along a straight 1.5 km route whose points
+/// are on a highway, a city street or an unnamed one (None), with the road node nearest the car on a highway or
+/// not.
+fn speeding_on_route(route_highway: Option<bool>, nearest_highway: bool, kmh: f32) -> bool {
+    let road = RoadPoint { highway: route_highway, ..RoadPoint::default() };
+    let route = build(&[Leg { road, ..leg(0.0, 1_500.0) }]);
+    let said = drive(&route, &book(&[]), Drive { highway: nearest_highway, ..at(kmh / 3.6) });
+    said.iter().any(|(_, s)| s.event == Event::Speeding)
+}
+
+#[test]
+fn speeding_on_a_route_is_told_by_the_route_points_street_not_the_nearest_node() {
+    assert!(!speeding_on_route(Some(true), false, 105.0));
+    assert!(speeding_on_route(Some(false), true, 90.0));
+    assert!(speeding_on_route(Some(true), true, 115.0));
+}
+
+#[test]
+fn unnamed_route_points_take_the_nearest_named_streets_limit() {
+    assert!(!speeding_on_route(None, true, 105.0));
+    assert!(speeding_on_route(None, false, 90.0));
+}
+
+#[test]
+fn speeding_is_warned_once_held_for_5_s() {
+    let held = speeding_warnings("Bismarck Ave", &book(&[]), |_| 25.0);
+    assert_eq!(held, [5_000]);
+    let brief = speeding_warnings("Bismarck Ave", &book(&[]), |t| if t < 4_900 { 25.0 } else { 20.0 });
+    assert!(brief.is_empty(), "{brief:?}");
+}
+
+#[test]
+fn voice_without_the_speed_limit_phrase_does_not_warn() {
+    assert!(speeding_warnings("Bismarck Ave", &book(&[phrase::CHECK_SPEED_LIMIT]), |_| 25.0).is_empty());
+}
+
+#[test]
+fn highway_streets_are_told_by_whole_words_of_their_names_unless_they_end_in_a_street_type() {
+    for name in ["Broker - Dukes Expressway", "Plumbers SKYWAY", "East Borough Bridge", "Booth Tunnel"] {
+        assert!(highway_by_name(name), "{name}");
+    }
+    for name in ["", "Bismarck Ave", "Bridgeview Ave", "Tunnel_Rd", "Expressways", "Union Drive East"] {
+        assert!(!highway_by_name(name), "{name}");
+    }
+    for name in ["Bridge Lane North", "Bridge Lane South", "Tunnel Street", "Parkway Road", "Bridge Way West"] {
+        assert!(!highway_by_name(name), "{name}");
+    }
+}
+
+#[test]
+fn freeways_get_the_highway_limit_even_without_a_highway_word() {
+    for name in ["Union Drive East", "Union Drive West", "Algonquin - Dukes Expressway", "Booth Tunnel"] {
+        assert!(is_highway(name), "{name}");
+    }
+    for name in ["Union Drive", "Bridge Lane North", "Bridge Lane South", "Bismarck Ave", ""] {
+        assert!(!is_highway(name), "{name}");
+    }
+}
+
+#[test]
+fn camera_cells_follow_crime_and_consequence() {
+    // The predicate's outputs listed in the Crime and Consequence extraction report.
+    for p in [[0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [120.0, 0.0, 0.0]] {
+        assert!(has_camera(p), "{p:?}");
+    }
+    for p in [[-120.0, -120.0, 0.0], [240.0, 360.0, 0.0]] {
+        assert!(!has_camera(p), "{p:?}");
+    }
+}
+
+fn shifted(mut route: Route, dx: f32, dy: f32) -> Route {
+    route.points.iter_mut().for_each(|p| *p = [p[0] + dx, p[1] + dy, p[2]]);
+    route.dest = *route.points.last().unwrap();
+    route
+}
+
+/// A 1200 m drive north along x = -60 from y = -700, with traffic lights at `signal_y` (the point there): at
+/// -60,60 in camera cell (-1, 0), or at -60,-60 in cell (-1, -1), which has none.
+fn signalled_route(signal_y: f32) -> Route {
+    let mut route = shifted(build(&[leg(0.0, 1_200.0)]), -60.0, -700.0);
+    let seg = route.points.iter().position(|p| p[1] >= signal_y).unwrap();
+    route.signals.push(Landmark { seg, at: route.points[seg] });
+    route
+}
+
+#[test]
+fn signal_in_a_camera_cell_is_warned_once_with_its_distance() {
+    let said = drive(&signalled_route(60.0), &book(&[]), CITY);
+    let warnings: Vec<&(f32, Say)> = said.iter().filter(|(_, s)| s.event == Event::RedLightCamera).collect();
+    assert_eq!(warnings.len(), 1, "{:?}", events(&said));
+    let (along, say) = warnings[0];
+    assert_eq!(say.utterance.ids(), [102, phrase::RED_LIGHT_CAMERA]);
+    assert!((760.0 - along - 330.0).abs() < 5.0, "warned {:.0} m before the lights", 760.0 - along);
+}
+
+#[test]
+fn signal_outside_camera_cells_or_voice_without_the_phrase_gets_no_camera_warning() {
+    let warned = |route: &Route, book: &Phrasebook| {
+        drive(route, book, CITY).iter().any(|(_, s)| s.event == Event::RedLightCamera)
     };
-    let city = build(&[leg(0.0, 1_500.0)]);
-    assert!(speeding(&city, 30.0));
-    assert!(!speeding(&city, 20.0));
-    assert!(!speeding(&build(&[fast(leg(0.0, 1_500.0))]), 28.0));
+    assert!(!warned(&signalled_route(-60.0), &book(&[])));
+    assert!(!warned(&signalled_route(60.0), &book(&[phrase::RED_LIGHT_CAMERA])));
+}
+
+#[test]
+fn standing_car_gets_no_camera_warning() {
+    let route = signalled_route(60.0);
+    let mut guide = Guide::new(book(&[]), limits());
+    let warned = (0..100).any(|i| {
+        let snap = Snapshot {
+            time_ms: 1_000 + i * TICK_MS,
+            driving: true,
+            pos: [-60.0, -250.0, 0.0],
+            heading_deg: 0.0,
+            speed: 0.0,
+            route: RouteState::Ready(route.clone()),
+            foggy: false,
+            highway: false,
+        };
+        guide.step(&snap).say.is_some_and(|s| s.event == Event::RedLightCamera)
+    });
+    assert!(!warned);
+}
+
+/// A 1400 m drive along x = 0, north from y = 0 or south from y = 1400, through a toll site centred 12 m off the
+/// GPS line at y = 700 (the line between two GPS points cuts across the bend through the toll lanes).
+fn toll_route(north: bool) -> Route {
+    let mut route = match north {
+        true => build(&[leg(0.0, 1_400.0)]),
+        false => shifted(build(&[leg(180.0, 1_400.0)]), 0.0, 1_400.0),
+    };
+    let seg = route.points.iter().position(|p| (p[1] - 700.0).abs() < 1.0).unwrap();
+    route.tolls.push(Landmark { seg, at: [-12.0, 700.0, 0.0] });
+    route
+}
+
+#[test]
+fn toll_booth_on_the_route_is_announced_once_either_way() {
+    for north in [true, false] {
+        let said = drive(&toll_route(north), &book(&[]), CITY);
+        let tolls: Vec<&(f32, Say)> = said.iter().filter(|(_, s)| s.event == Event::Toll).collect();
+        assert_eq!(tolls.len(), 1, "{:?}", events(&said));
+        let (along, say) = tolls[0];
+        assert_eq!(say.utterance.ids(), [102, phrase::TOLL]);
+        assert!((700.0 - along - 330.0).abs() < 5.0, "announced {:.0} m before the toll", 700.0 - along);
+    }
+}
+
+#[test]
+fn voice_without_the_toll_phrase_gets_no_toll_cue() {
+    assert!(!drive(&toll_route(true), &book(&[phrase::TOLL]), CITY).iter().any(|(_, s)| s.event == Event::Toll));
+}
+
+fn lanes(l: Leg, lanes: u8) -> Leg {
+    Leg { road: RoadPoint { lanes, ..l.road }, ..l }
+}
+
+#[test]
+fn turn_from_a_multi_lane_road_gets_its_lane_cue_after_the_last_stage() {
+    let right = build(&[lanes(leg(0.0, 1_400.0), 2), turn(-90.0, 200.0)]);
+    let said = drive(&right, &book(&[]), at(20.0));
+    let around: Vec<(Event, Option<u32>)> =
+        events(&said).into_iter().filter(|(e, _)| matches!(e, Event::TurnRight | Event::LaneRight)).collect();
+    assert_eq!(
+        around,
+        [
+            (Event::TurnRight, Some(550)),
+            (Event::TurnRight, Some(330)),
+            (Event::LaneRight, None),
+            (Event::TurnRight, None)
+        ]
+    );
+    assert_eq!(phrases(&said, Event::LaneRight), [vec![phrase::RIGHT_LANES]]);
+    let left = build(&[lanes(leg(0.0, 1_400.0), 3), turn(90.0, 200.0)]);
+    assert_eq!(phrases(&drive(&left, &book(&[]), at(20.0)), Event::LaneLeft), [vec![phrase::LEFT_LANES]]);
+}
+
+#[test]
+fn highway_exit_gets_its_lane_cue() {
+    let route = build(&[leg(0.0, 400.0), lanes(fast(leg(0.0, 800.0)), 3), turn(-40.0, 300.0)]);
+    let said = drive(&route, &book(&[]), at(25.0));
+    assert_eq!(phrases(&said, Event::LaneRight), [vec![phrase::RIGHT_LANES]], "{:?}", events(&said));
+}
+
+#[test]
+fn single_lane_road_or_voice_without_the_phrase_gets_no_lane_cue() {
+    let lane_cues = |route: &Route, book: &Phrasebook| {
+        drive(route, book, at(20.0))
+            .iter()
+            .filter(|(_, s)| matches!(s.event, Event::LaneLeft | Event::LaneRight))
+            .count()
+    };
+    assert_eq!(lane_cues(&build(&[lanes(leg(0.0, 1_400.0), 1), turn(-90.0, 200.0)]), &book(&[])), 0);
+    assert_eq!(lane_cues(&build(&[leg(0.0, 1_400.0), turn(-90.0, 200.0)]), &book(&[])), 0);
+    let two = build(&[lanes(leg(0.0, 1_400.0), 2), turn(-90.0, 200.0)]);
+    assert_eq!(lane_cues(&two, &book(&[phrase::RIGHT_LANES])), 0);
 }
 
 #[test]
@@ -366,6 +607,7 @@ fn greeting_drive(remaining_m: f32, greeting_ms: u32, speed: impl Fn(u32) -> f32
             speed: speed(t),
             route: RouteState::Ready(ahead),
             foggy: false,
+            highway: false,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
         along += speed(t) * TICK_MS as f32 / 1000.0;
@@ -410,7 +652,7 @@ fn a_greeting_never_costs_the_turn_its_last_cue() {
 fn destination_cue_waits_for_a_turn_cue_about_to_come_due() {
     // The 550 m destination stage comes due 60 m before the turn, too close to finish before its turn cue.
     let route = build(&[leg(0.0, 600.0), turn(90.0, 490.0)]);
-    let said = drive(&route, &book_ms(1_300, &[]), Drive { speed: 14.5, foggy_after_m: None });
+    let said = drive(&route, &book_ms(1_300, &[]), at(14.5));
     let around_turn: Vec<(Event, Option<u32>)> =
         said.iter().filter(|(a, _)| (500.0..620.0).contains(a)).map(|(_, s)| (s.event, s.at_m)).collect();
     assert_eq!(around_turn, [(Event::TurnLeft, None), (Event::Destination, Some(550))]);
@@ -437,6 +679,7 @@ fn start_cue_survives_a_wrong_way_warning_the_voice_cannot_say() {
             speed: 5.0,
             route: RouteState::Ready(route.clone()),
             foggy: false,
+            highway: false,
         };
         said.extend(guide.step(&snap).say.map(|s| s.event));
     }

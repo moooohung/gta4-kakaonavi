@@ -12,8 +12,18 @@ use std::path::Path;
 /// phrase the composition uses, so the sparse voice is 여성 without some of them.
 const VOICES: [&str; 3] = ["snd_default_woman_kor", "20150514-00033", SPARSE];
 const SPARSE: &str = "sparse";
-/// No "잠시 후", "전방에", "직진입니다", tunnel or speed-limit phrase.
-const SPARSE_MISSING: [u16; 5] = [phrase::SOON, 200, phrase::STRAIGHT, phrase::ENTER_TUNNEL, phrase::CHECK_SPEED_LIMIT];
+/// No "잠시 후", "전방에", "직진입니다", tunnel, speed-limit, red-light camera, toll or lane phrase.
+const SPARSE_MISSING: [u16; 9] = [
+    phrase::SOON,
+    200,
+    phrase::STRAIGHT,
+    phrase::ENTER_TUNNEL,
+    phrase::CHECK_SPEED_LIMIT,
+    phrase::RED_LIGHT_CAMERA,
+    phrase::TOLL,
+    phrase::LEFT_LANES,
+    phrase::RIGHT_LANES,
+];
 
 fn load(root: &Path, id: &str) -> Phrasebook {
     if id == SPARSE {
@@ -125,6 +135,42 @@ fn sparse_voice_says_bare_maneuvers_at_the_turn_and_skips_what_it_cannot_say() {
         "{at_turn:?}"
     );
     assert!(said.iter().filter(|s| s.say.at_m.is_some()).all(|s| s.say.utterance.distance_m().is_some()));
+}
+
+#[test]
+fn road_data_cues_are_said_by_voices_with_their_phrases_only() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The drive with road data was recorded with a 50 km/h city limit in PqpNavi.ini.
+    let limits = Limits::from_kmh(50, 110);
+    let cues = |id| {
+        let voice = load(root, id);
+        sessions(root)
+            .iter()
+            .flat_map(|s| s.replay_with(&voice, limits).0)
+            .filter(|s| {
+                matches!(
+                    s.say.event,
+                    Event::RedLightCamera | Event::Toll | Event::LaneLeft | Event::LaneRight | Event::Speeding
+                )
+            })
+            .map(|s| (s.say.event, *s.say.utterance.ids().last().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let korean = cues("snd_default_woman_kor");
+    let expected = [
+        (Event::RedLightCamera, phrase::RED_LIGHT_CAMERA),
+        (Event::Toll, phrase::TOLL),
+        (Event::Speeding, phrase::CHECK_SPEED_LIMIT),
+    ];
+    for cue in expected {
+        assert!(korean.contains(&cue), "{cue:?} not in {korean:?}");
+    }
+    assert!(
+        korean.contains(&(Event::LaneLeft, phrase::LEFT_LANES))
+            || korean.contains(&(Event::LaneRight, phrase::RIGHT_LANES)),
+        "{korean:?}"
+    );
+    assert_eq!(cues(SPARSE), []);
 }
 
 #[test]

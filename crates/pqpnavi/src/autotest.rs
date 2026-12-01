@@ -633,12 +633,13 @@ impl AutoTest {
         self.state = State::WaitModel { car_model, driver_model, since_ms: now };
     }
 
-    /// A road node about `distance` away from `pos`, in a direction that differs per run. Nodes whose road
-    /// distance is far longer than the straight line sit across water, behind bridges a fresh save keeps closed.
+    /// The configured target of the run, or a road node about `distance` away from `pos`, in a direction that
+    /// differs per run. Nodes whose road distance is far longer than the straight line sit across water, behind
+    /// bridges a fresh save keeps closed. Configured targets are not moved to the closest car node, which can be
+    /// hundreds of metres off for a target outside the streamed areas.
     fn pick_target(&self, run_no: u32, pos: V3) -> Option<V3> {
         if !self.cfg.targets.is_empty() {
-            let t = self.cfg.targets[(run_no as usize - 1) % self.cfg.targets.len()];
-            return n::closest_car_node(t);
+            return Some(self.cfg.targets[(run_no as usize - 1) % self.cfg.targets.len()]);
         }
         (0..16).find_map(|attempt| {
             let ang = ((run_no as f32) * 137.5 + attempt as f32 * 22.5).to_radians();
@@ -782,7 +783,16 @@ impl AutoTest {
         let nodes = world::nodes();
         let mut text = String::new();
         for nd in &nodes {
-            let links: Vec<String> = nd.links.iter().map(|(a, i)| format!("{a}:{i}")).collect();
+            let links: Vec<String> = nd
+                .links
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{}:{}:{:02X}{:02X}{:02X}{:02X}",
+                        l.to.0, l.to.1, l.data[0], l.data[1], l.data[2], l.data[3]
+                    )
+                })
+                .collect();
             let water = n::water_height(nd.pos[0], nd.pos[1], nd.pos[2]).map_or("-".to_owned(), |h| format!("{h:.2}"));
             let _ = writeln!(
                 text,
