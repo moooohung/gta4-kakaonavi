@@ -1038,6 +1038,7 @@ pub struct Guide {
     recalculating: bool,
     dest_remaining: Option<f32>,
     arrived: bool,
+    /// The cues said of the route; a new destination or a reroute is a new route, announced afresh.
     played: HashSet<Key>,
     announcement: Option<Announcement>,
     /// Weather and speeding warnings.
@@ -1221,8 +1222,11 @@ impl Guide {
             self.dest = Some(route.dest);
             self.announce(Event::Start, now);
             self.continue_since = Some(now);
-        } else if !self.recalculating && !self.arrived && rerouted(&self.last_points, &route.points, pos) {
+        } else if self.recalculating {
+            self.played.clear();
+        } else if !self.arrived && rerouted(&self.last_points, &route.points, pos) {
             self.recompute(now);
+            self.played.clear();
         }
         self.recalculating = false;
         self.last_points.clone_from(&route.points);
