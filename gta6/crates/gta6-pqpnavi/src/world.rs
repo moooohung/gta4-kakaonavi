@@ -266,11 +266,16 @@ fn read_node(img: &Image, at: usize) -> Option<Node> {
     let f = |o: usize| f32::from_bits(u32_at(o));
     let addr = u32_at(p::NODE_ADDRESS);
     let base = i16::from_le_bytes([raw[p::NODE_LINK_BASE], raw[p::NODE_LINK_BASE + 1]]);
+    let count = raw[p::NODE_LINK_COUNT];
     let links_at = region(img, addr & 0xFFFF).and_then(|reg| mem::ptr(reg + p::REGION_LINKS));
-    let links = (0..raw[p::NODE_LINK_COUNT] as i32)
-        .filter_map(|k| {
+    let addrs: Vec<usize> = match links_at {
+        None => Vec::new(),
+        Some(at) => (0..count).map(|k| link_at(at, base, k)).collect::<Option<_>>()?,
+    };
+    let links = addrs
+        .into_iter()
+        .filter_map(|at| {
             let mut l = [0u8; p::LINK_SIZE];
-            let at = links_at? + (base as i32 + k) as usize * p::LINK_SIZE;
             mem::read_bytes(at, &mut l).then(|| Link {
                 to: u32::from_le_bytes(l[p::LINK_TO..p::LINK_TO + 4].try_into().unwrap()),
                 flags: u32::from_le_bytes(l[p::LINK_FLAGS..p::LINK_FLAGS + 4].try_into().unwrap()),
@@ -288,6 +293,13 @@ fn read_node(img: &Image, at: usize) -> Option<Node> {
         link_count: raw[p::NODE_LINK_COUNT],
         links,
     })
+}
+
+/// The address of a node's `k`th link in a region whose links start at `links`: the node's link base plus `k`
+/// entries in. None for a negative index or an address past the end of memory, which no real node has.
+fn link_at(links: usize, base: i16, k: u8) -> Option<usize> {
+    let index = usize::try_from(i32::from(base) + i32::from(k)).ok()?;
+    links.checked_add(index.checked_mul(p::LINK_SIZE)?)
 }
 
 /// The node at `CNodeAddress` `addr`, when its region is streamed in.
@@ -365,6 +377,16 @@ mod tests {
         assert_eq!(read(&[torn, new]), None);
         assert_eq!(read(&[old, old]), Located::from_row(old).map(|l| l.world()));
         assert_eq!(Located::from_row(new).map(|l| l.cell), Some([-40, 13]));
+    }
+
+    #[test]
+    fn a_link_index_below_zero_or_past_the_address_space_gives_no_address() {
+        assert_eq!(link_at(0x1000, 2, 1), Some(0x1000 + 3 * p::LINK_SIZE));
+        assert_eq!(link_at(0x1000, -1, 1), Some(0x1000));
+        assert_eq!(link_at(0x1000, -2, 1), None);
+        assert_eq!(link_at(0x1000, i16::MIN, 255), None);
+        assert_eq!(link_at(usize::MAX - 8, 0, 1), None);
+        assert_eq!(link_at(usize::MAX - 8, i16::MAX, 255), None);
     }
 
     #[test]
