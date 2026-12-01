@@ -49,6 +49,15 @@ pub fn vehicle_of(img: &Image, guid: u32) -> Option<usize> {
         .flatten()
 }
 
+/// The car the ped is in, else the one it last drove, as `GET_PLAYERS_LAST_VEHICLE` (0x4AB1610) finds it.
+pub fn last_vehicle(img: &Image, guid: u32) -> Option<Vehicle> {
+    let ptr = match vehicle_of(img, guid) {
+        Some(v) => v,
+        None => mem::ptr(vehicle_component(img, guid)? + ped::LAST_VEHICLE)?,
+    };
+    vehicle(img, ptr)
+}
+
 pub fn entity_flags(img: &Image, guid: u32) -> Option<u8> {
     let index = guid & ped::GUID_INDEX_MASK;
     if index == ped::GUID_INDEX_MASK {
