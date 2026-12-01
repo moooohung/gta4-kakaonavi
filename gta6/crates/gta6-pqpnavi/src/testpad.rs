@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pad {
     pub buttons: u16,
     /// Left stick, right and forward positive.
@@ -25,9 +25,13 @@ impl Pad {
     }
 }
 
-const A: u16 = 0x1000;
-const START: u16 = 0x0010;
-const RELEASED: Pad = Pad { buttons: 0, lx: 0, ly: 0, rt: 0 };
+pub const A: u16 = 0x1000;
+pub const B: u16 = 0x2000;
+pub const Y: u16 = 0x8000;
+/// Menu on an Xbox pad.
+pub const START: u16 = 0x0010;
+pub const DPAD_DOWN: u16 = 0x0002;
+pub const RELEASED: Pad = Pad { buttons: 0, lx: 0, ly: 0, rt: 0 };
 const PRESS_A: Pad = Pad { buttons: A, ..RELEASED };
 const PRESS_START: Pad = Pad { buttons: START, ..RELEASED };
 const FORWARD: Pad = Pad { ly: i16::MAX, ..RELEASED };
