@@ -5,7 +5,7 @@ use crate::gps::Slot;
 use navpack::{Event, Utterance, When, compose, effect};
 use pqpnavi_core::cars::Cars;
 use pqpnavi_core::guide::{Guide, GuideConfig, Phrasebook, RoadPoint, RouteState, Say, Snapshot, V3};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Pause after a voice preview before the guide may speak.
 const GAP_MS: u32 = 250;
@@ -59,8 +59,9 @@ pub struct Brain {
     ids: Vec<String>,
     books: HashMap<String, Phrasebook>,
     car: Option<u32>,
-    /// The current car, when it got its first voice before its personal flag could be read.
-    unsettled: Option<u32>,
+    /// Cars that got their first voice before their personal flag could be read, until it reads or the switch key
+    /// chooses their voice.
+    unsettled: HashSet<u32>,
     voice: Option<String>,
     key_was_down: bool,
     random: fn(usize) -> usize,
@@ -78,7 +79,7 @@ impl Brain {
             ids,
             books: HashMap::new(),
             car: None,
-            unsettled: None,
+            unsettled: HashSet::new(),
             voice: None,
             key_was_down: false,
             random,
@@ -142,7 +143,7 @@ impl Brain {
                     (u, duration_ms)
                 });
             out.switched = Some(VoiceChange { car, voice: id, owned });
-            self.unsettled = None;
+            self.unsettled.remove(&car);
             return;
         }
     }
@@ -153,23 +154,22 @@ impl Brain {
             self.cars.note_owned(car.guid);
         }
         match f.car {
-            None => (self.car, self.unsettled) = (None, None),
-            Some(c) if self.car != Some(c.guid) => {
-                self.car = Some(c.guid);
-                let first = self.cars.voice(c.guid).is_none();
-                self.unsettled = (first && c.personal.is_none()).then_some(c.guid);
-                out.entered = self.enter(c.guid, load);
-            }
-            // The flag read at last: a car that turns out to be the player's own gets the owned voice, unless the
-            // switch key already chose one for it.
-            Some(c) if self.unsettled == Some(c.guid) && c.personal.is_some() => {
-                self.unsettled = None;
-                if c.personal == Some(true) {
+            None => self.car = None,
+            Some(c) => {
+                // The flag read at last: a car that turns out to be the player's own gets the owned voice, unless
+                // the switch key already chose one for it.
+                let settled_own = c.personal.is_some() && self.unsettled.remove(&c.guid) && c.personal == Some(true);
+                if settled_own {
                     self.cars.forget(c.guid);
+                }
+                if settled_own || self.car != Some(c.guid) {
+                    self.car = Some(c.guid);
+                    if self.cars.voice(c.guid).is_none() && c.personal.is_none() {
+                        self.unsettled.insert(c.guid);
+                    }
                     out.entered = self.enter(c.guid, load);
                 }
             }
-            Some(_) => {}
         }
         if f.key && !self.key_was_down {
             self.next_voice(f.time_ms, load, &mut out);

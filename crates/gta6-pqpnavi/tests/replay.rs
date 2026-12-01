@@ -319,6 +319,14 @@ fn a_car_entered_before_its_personal_flag_reads_gets_its_voice_once_the_flag_rea
         without_times(voices(&[(0xC, None, true), (0xC, Some(true), false)])),
         [(0xC, WOMAN.to_owned(), false), (0xC, PORORO.to_owned(), false)]
     );
+    // Got out before the flag read: the player's own car speaks 뽀로로 when next entered with the flag readable.
+    let mut d = Drive::new([0.0, 0.0, 0.0]);
+    d.get_in_reading(0xD, None);
+    d.get_out();
+    d.get_in_reading(0xD, Some(true));
+    let entered: Vec<(u32, String, bool)> =
+        d.replay().entered.iter().map(|(_, v)| (v.car, v.voice.clone(), v.owned)).collect();
+    assert_eq!(entered, [(0xD, WOMAN.to_owned(), false), (0xD, PORORO.to_owned(), true)]);
 }
 
 #[test]
