@@ -12,6 +12,9 @@ struct Node {
     links: Vec<(u16, u16)>,
 }
 
+/// A link between two car nodes: their positions, then their (area, id) keys.
+type CarLink = ([f32; 3], [f32; 3], (u16, u16), (u16, u16));
+
 fn cross(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<(f32, f32)> {
     let r = [b[0] - a[0], b[1] - a[1]];
     let s = [d[0] - c[0], d[1] - c[1]];
@@ -138,7 +141,7 @@ fn main() {
         println!("  bits set on >= 90% of the {name} nodes: {}", bits.join(" "));
     }
 
-    let mut segs: Vec<([f32; 3], [f32; 3], (u16, u16), (u16, u16))> = Vec::new();
+    let mut segs: Vec<CarLink> = Vec::new();
     for (k, n) in &nodes {
         if !car(n) {
             continue;
