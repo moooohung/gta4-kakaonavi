@@ -33,7 +33,7 @@ fn handler(hash: u32) -> Option<Handler> {
     }
     let addr = unsafe { (GET_NATIVE_ADDRESS.get()?)(hash) };
     if addr == 0 {
-        crate::log!("native {hash:08X} not found");
+        pqpnavi_core::log!("native {hash:08X} not found");
         return None;
     }
     let h: Handler = unsafe { core::mem::transmute(addr) };

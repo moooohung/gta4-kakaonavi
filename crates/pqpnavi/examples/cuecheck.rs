@@ -1,9 +1,9 @@
 //! Checks the cues an in-game test series spoke (CUE lines of PqpNavi.log) against the car's actual turns.
 //! Usage: cargo run --example cuecheck -- <PqpNavi.log> <voices dir> [unix time of the session's load line]
 
-use pqpnavi::guide::Phrasebook;
 use pqpnavi::replay::{Session, evaluate};
-use pqpnavi::voice::Voice;
+use pqpnavi_core::guide::Phrasebook;
+use pqpnavi_core::voice::Voice;
 use std::collections::HashMap;
 use std::path::Path;
 

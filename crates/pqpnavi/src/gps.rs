@@ -9,9 +9,9 @@
 //! - 0x8E57C0 queues a phrase (14 entries of token, delay, flag) on the GPS speech entity; tokens index the
 //!   name table at 0x1032FE8. It only copies the phrase into the entity, and both callers ignore its result.
 
-use crate::guide::{Crossing, Landmark, RoadPoint, Route, RouteState, V3};
-use crate::log;
 use crate::mem;
+use pqpnavi_core::guide::{Crossing, Landmark, RoadPoint, Route, RouteState, V3, dist2d, is_highway};
+use pqpnavi_core::log;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// One of the game's two GPS route slots, as read from memory or a log.
@@ -51,7 +51,7 @@ const TOLL_LANE_M: f32 = 8.0;
 
 /// The centre of the toll booth site whose lanes include the path node at `node`.
 pub fn toll_site(node: V3) -> Option<V3> {
-    let site = TOLL_SITES.iter().find(|site| site.iter().any(|&b| crate::guide::dist2d(b, node) < TOLL_LANE_M))?;
+    let site = TOLL_SITES.iter().find(|site| site.iter().any(|&b| dist2d(b, node) < TOLL_LANE_M))?;
     let n = site.len() as f32;
     Some(site.iter().fold([0.0; 3], |c, b| [c[0] + b[0] / n, c[1] + b[1] / n, c[2] + b[2] / n]))
 }
@@ -98,7 +98,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &SlotRoads) -> RouteState {
                         fast: (nf[2] >> 4) & 3 >= FAST_CLASS,
                         tunnel: nf[1] & TUNNEL_BIT != 0,
                         lanes: roads.links.get(i).map_or(0, |l| l & LINK_LANES),
-                        highway: roads.streets.get(i).filter(|s| !s.is_empty()).map(|s| crate::guide::is_highway(s)),
+                        highway: roads.streets.get(i).filter(|s| !s.is_empty()).map(|s| is_highway(s)),
                     }
                 })
                 .collect();

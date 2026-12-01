@@ -1,14 +1,15 @@
 //! The plugin at run time: reads the GPS route and the roads under it every frame, runs the guide, and
 //! speaks its cues in the voice of the car the player drives.
 
-use crate::cars::Cars;
 use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
-use crate::guide::{Crossing, Guide, Landmark, Phrasebook, Say, Snapshot, V3, is_highway};
 use crate::natives as n;
-use crate::settings::Settings;
-use crate::voice::{self, Effects, Speaker, Voice};
 use crate::world::{self, Roads};
-use crate::{gps, log, text};
+use crate::{gps, text};
+use pqpnavi_core::cars::Cars;
+use pqpnavi_core::guide::{Crossing, Guide, Landmark, Phrasebook, Say, Snapshot, V3, is_highway};
+use pqpnavi_core::log;
+use pqpnavi_core::settings::Settings;
+use pqpnavi_core::voice::{self, Effects, Speaker, Voice};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -468,8 +469,8 @@ impl Navi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guide::RouteState;
     use crate::world::network;
+    use pqpnavi_core::guide::RouteState;
 
     const POINTS: [V3; 3] = [[0.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 200.0, 0.0]];
 
