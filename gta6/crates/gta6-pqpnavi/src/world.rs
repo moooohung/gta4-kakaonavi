@@ -1,0 +1,332 @@
+//! The player, the car, the weather and the path network, read by pointer traversal only: the worker thread
+//! never calls into the game.
+
+use crate::mem::{self, Image};
+use crate::offsets::{path as p, ped, vehicle as veh, weather as w};
+use pqpnavi_core::guide::{RoadPoint, V3};
+
+#[derive(Clone, Debug)]
+pub struct Vehicle {
+    pub ptr: usize,
+    pub guid: u32,
+    pub pos: V3,
+    /// Right, forward and up rows of the entity matrix.
+    pub axes: [V3; 3],
+    /// The game's personal-vehicle bit for the car's guid; None when its flag byte is unreadable.
+    pub personal: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Player {
+    pub ped: usize,
+    pub guid: u32,
+    pub pos: V3,
+    pub vehicle: Option<Vehicle>,
+}
+
+/// The ped's vehicle component (0x4DD7540).
+pub fn vehicle_component(img: &Image, guid: u32) -> Option<usize> {
+    if guid & ped::GUID_TYPE_MASK != ped::GUID_TYPE_PED {
+        return None;
+    }
+    let stride = mem::read::<u32>(img.at(ped::COMPONENT_STRIDE))?;
+    let indices = mem::ptr(img.at(ped::COMPONENT_INDICES))?;
+    let slot = ((guid & ped::GUID_INDEX_MASK).wrapping_mul(stride)).wrapping_add(ped::VEHICLE_COMPONENT as u32);
+    let index = mem::read::<u16>(indices + slot as usize * 2)?;
+    if index == 0xFFFF {
+        return None;
+    }
+    let pool = mem::ptr(img.at(ped::COMPONENT_POOL))?;
+    let size = mem::read::<usize>(pool + ped::POOL_STRIDE)?;
+    Some(mem::ptr(pool + ped::POOL_BASE)? + index as usize * size)
+}
+
+/// The car the ped is in (0x4DD7510).
+pub fn vehicle_of(img: &Image, guid: u32) -> Option<usize> {
+    let comp = vehicle_component(img, guid)?;
+    (mem::read::<u8>(comp + ped::IN_VEHICLE)? & ped::IN_VEHICLE_BIT != 0)
+        .then(|| mem::ptr(comp + ped::VEHICLE))
+        .flatten()
+}
+
+pub fn entity_flags(img: &Image, guid: u32) -> Option<u8> {
+    let index = guid & ped::GUID_INDEX_MASK;
+    if index == ped::GUID_INDEX_MASK {
+        return None;
+    }
+    mem::read::<u8>(mem::ptr(img.at(veh::ENTITY_FLAGS))? + index as usize)
+}
+
+/// An entity's position row: x, y, z within its 32 m cell, then the cell's x and y index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Located {
+    pub local: V3,
+    pub cell: [i16; 2],
+}
+
+impl Located {
+    /// The row as the game stores it at `+0x70..+0x80`: three f32, then two i16 in the w lane.
+    fn from_row(row: [u32; 4]) -> Option<Located> {
+        let local = [row[0], row[1], row[2]].map(f32::from_bits);
+        local
+            .iter()
+            .all(|c| c.is_finite())
+            .then_some(Located { local, cell: [row[3] as u16 as i16, (row[3] >> 16) as u16 as i16] })
+    }
+
+    pub fn world(&self) -> V3 {
+        in_world(self.local, self.cell)
+    }
+}
+
+/// The world position of a cell-local position.
+pub fn in_world(local: V3, cell: [i16; 2]) -> V3 {
+    [local[0] + cell[0] as f32 * ped::CELL_M, local[1] + cell[1] as f32 * ped::CELL_M, local[2]]
+}
+
+/// Reads a row the game may be rewriting until two reads in a row agree. One read can pair a frame's x, y, z
+/// with another frame's cell, 32 m off; reads microseconds apart rarely straddle two writes, so after three
+/// reads that never agreed this sample is given up.
+fn settled<T: PartialEq>(mut read: impl FnMut() -> Option<T>) -> Option<T> {
+    let mut last = read()?;
+    for _ in 1..3 {
+        let next = read()?;
+        if next == last {
+            return Some(next);
+        }
+        last = next;
+    }
+    None
+}
+
+/// An entity's position row, read whole and only once it holds still.
+pub fn located(entity: usize) -> Option<Located> {
+    Located::from_row(settled(|| mem::read::<[u32; 4]>(entity + ped::POSITION))?)
+}
+
+/// The 32 m cell an entity's position is in.
+pub fn cell(entity: usize) -> Option<[i16; 2]> {
+    located(entity).map(|l| l.cell)
+}
+
+/// An entity's world position.
+pub fn position(entity: usize) -> Option<V3> {
+    located(entity).map(|l| l.world())
+}
+
+pub fn vehicle(img: &Image, ptr: usize) -> Option<Vehicle> {
+    let guid = mem::read::<u32>(ptr + ped::GUID)?;
+    let m = ptr + ped::MATRIX;
+    Some(Vehicle {
+        ptr,
+        guid,
+        pos: position(ptr)?,
+        axes: [mem::v3(m)?, mem::v3(m + 0x10)?, mem::v3(m + 0x20)?],
+        personal: entity_flags(img, guid).map(|f| f & veh::PERSONAL_BIT != 0),
+    })
+}
+
+/// The player, or None for this sample when it or its car cannot be read whole: a car read that fails is not
+/// the player getting out.
+pub fn player(img: &Image) -> Option<Player> {
+    let ped = mem::ptr(img.at(ped::PLAYER))?;
+    let guid = mem::read::<u32>(ped + ped::GUID)?;
+    let vehicle = match vehicle_of(img, guid) {
+        Some(v) => Some(vehicle(img, v)?),
+        None => None,
+    };
+    Some(Player { ped, guid, pos: position(ped)?, vehicle })
+}
+
+/// Heading in degrees, 0 facing +y and growing counter-clockwise, of a forward vector.
+pub fn heading_deg(forward: V3) -> f32 {
+    (-forward[0]).atan2(forward[1]).to_degrees()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Weather {
+    pub prev: u32,
+    pub next: u32,
+    pub lerp: f32,
+    pub fog: f32,
+    pub rain: f32,
+}
+
+impl Weather {
+    pub fn foggy(&self) -> bool {
+        self.fog > w::FOGGY
+    }
+}
+
+/// The weather blended the way 0x9E25B0 blends it.
+pub fn weather(img: &Image) -> Option<Weather> {
+    let table = mem::ptr(img.at(w::TABLE))?;
+    let (prev, next) = (mem::read::<u32>(img.at(w::PREV))?, mem::read::<u32>(img.at(w::NEXT))?);
+    let lerp = mem::read::<f32>(img.at(w::LERP))?;
+    let entry = |i: u32| table + i as usize * w::ENTRY_SIZE;
+    let param = |i: u32, off: usize| mem::read::<f32>(mem::ptr(entry(i) + w::PARAMS)? + off);
+    let blend = |off| Some(param(prev, off)? * (1.0 - lerp) + param(next, off)? * lerp);
+    Some(Weather {
+        prev: mem::read(entry(prev))?,
+        next: mem::read(entry(next))?,
+        lerp,
+        fog: blend(w::FOG)?,
+        rain: blend(w::RAIN)?,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Link {
+    pub to: u32,
+    pub flags: u32,
+    pub lanes_forward: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Node {
+    pub addr: u32,
+    pub pos: V3,
+    pub flags: u32,
+    pub street: u32,
+    pub class: u8,
+    pub area: u32,
+    pub link_count: u8,
+    pub links: Vec<Link>,
+}
+
+fn region(img: &Image, r: u32) -> Option<usize> {
+    if r >= p::REGION_COUNT {
+        return None;
+    }
+    mem::ptr(mem::ptr(img.at(p::FIND))? + p::REGIONS + r as usize * 8)
+}
+
+/// The region a world position lies in.
+pub fn region_at(pos: V3) -> Option<u32> {
+    let col = (pos[0] / p::REGION_M).floor() as i32 + p::GRID_COLS / 2;
+    let row = (pos[1] / p::REGION_M).floor() as i32 + p::GRID_ROWS / 2;
+    ((0..p::GRID_COLS).contains(&col) && (0..p::GRID_ROWS).contains(&row)).then(|| (row * p::GRID_COLS + col) as u32)
+}
+
+pub fn region_nodes(img: &Image, r: u32) -> Option<(usize, u16)> {
+    let reg = region(img, r)?;
+    Some((mem::ptr(reg + p::REGION_NODES)?, mem::read::<u16>(reg + p::REGION_NODE_COUNT)?))
+}
+
+fn read_node(img: &Image, at: usize) -> Option<Node> {
+    let mut raw = [0u8; p::NODE_SIZE];
+    if !mem::read_bytes(at, &mut raw) {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    let f = |o: usize| f32::from_bits(u32_at(o));
+    let addr = u32_at(p::NODE_ADDRESS);
+    let base = i16::from_le_bytes([raw[p::NODE_LINK_BASE], raw[p::NODE_LINK_BASE + 1]]);
+    let links_at = region(img, addr & 0xFFFF).and_then(|reg| mem::ptr(reg + p::REGION_LINKS));
+    let links = (0..raw[p::NODE_LINK_COUNT] as i32)
+        .filter_map(|k| {
+            let mut l = [0u8; p::LINK_SIZE];
+            let at = links_at? + (base as i32 + k) as usize * p::LINK_SIZE;
+            mem::read_bytes(at, &mut l).then(|| Link {
+                to: u32::from_le_bytes(l[p::LINK_TO..p::LINK_TO + 4].try_into().unwrap()),
+                flags: u32::from_le_bytes(l[p::LINK_FLAGS..p::LINK_FLAGS + 4].try_into().unwrap()),
+                lanes_forward: l[p::LINK_LANES_FORWARD],
+            })
+        })
+        .collect();
+    Some(Node {
+        addr,
+        pos: [f(0), f(4), f(8)],
+        flags: u32_at(p::NODE_FLAGS),
+        street: u32_at(p::NODE_STREET),
+        class: raw[p::NODE_CLASS],
+        area: u32_at(p::NODE_AREA),
+        link_count: raw[p::NODE_LINK_COUNT],
+        links,
+    })
+}
+
+/// The node at `CNodeAddress` `addr`, when its region is streamed in.
+pub fn node(img: &Image, addr: u32) -> Option<Node> {
+    let (nodes, count) = region_nodes(img, addr & 0xFFFF)?;
+    let index = addr >> 16;
+    (index < count as u32).then(|| read_node(img, nodes + index as usize * p::NODE_SIZE)).flatten()
+}
+
+/// The nodes of the region at `pos`.
+pub fn nodes_near(img: &Image, pos: V3) -> Vec<Node> {
+    let Some((nodes, count)) = region_at(pos).and_then(|r| region_nodes(img, r)) else { return Vec::new() };
+    (0..count as usize).filter_map(|i| read_node(img, nodes + i * p::NODE_SIZE)).collect()
+}
+
+/// The road at each route point, from the point's node: a junction where three or more links meet, and the
+/// lanes of the link from the point before towards it. The street a node's name hash names is not known yet
+/// (evidence 2.1), so no point is known to be on a highway or in a tunnel. Also whether every node was read.
+pub fn road_points(img: &Image, addrs: &[u32]) -> (Vec<RoadPoint>, bool) {
+    let nodes: Vec<Option<Node>> = addrs.iter().map(|&a| node(img, a)).collect();
+    let complete = nodes.iter().all(Option::is_some);
+    let roads = (0..nodes.len())
+        .map(|i| {
+            let Some(n) = &nodes[i] else { return RoadPoint::default() };
+            let lanes = i
+                .checked_sub(1)
+                .and_then(|j| nodes[j].as_ref())
+                .and_then(|prev| prev.links.iter().find(|l| l.to == n.addr))
+                .map_or(0, |l| l.lanes_forward);
+            RoadPoint { junction: n.link_count >= p::JUNCTION_MIN_LINKS, lanes, ..RoadPoint::default() }
+        })
+        .collect();
+    (roads, complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regions_follow_the_512_m_grid_of_the_node_files() {
+        // nodes1396.bin holds n[0] = (-6689.5, -8389.5).
+        assert_eq!(region_at([-6689.5, -8389.5, 0.3]), Some(1396));
+        assert_eq!(region_at([-20_000.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn world_position_adds_the_cell_times_32_m_to_x_and_y_only() {
+        // From the 23-minute run: y wrapped 31.98 -> 0.45 between two samples 0.1 s apart while x stayed at
+        // -20.1, so the cell's y index went up by one and the world position moved 0.47 m, not 31.5 m.
+        let before = in_world([-20.08, 31.98, 3.4], [-40, 12]);
+        let after = in_world([-20.16, 0.45, 3.4], [-40, 13]);
+        assert!((after[1] - before[1] - 0.47).abs() < 1e-3);
+        assert_eq!(before, [-20.08 - 1280.0, 31.98 + 384.0, 3.4]);
+    }
+
+    fn row(local: V3, cell: [i16; 2]) -> [u32; 4] {
+        let [x, y, z] = local.map(f32::to_bits);
+        [x, y, z, cell[0] as u16 as u32 | (cell[1] as u16 as u32) << 16]
+    }
+
+    #[test]
+    fn a_row_read_while_the_game_crosses_a_cell_is_not_used() {
+        let old = row([-20.08, 31.98, 3.4], [-40, 12]);
+        let new = row([-20.16, 0.45, 3.4], [-40, 13]);
+        // The new x, y, z with the old cell: 32 m short of where the player is.
+        let torn = row([-20.16, 0.45, 3.4], [-40, 12]);
+        let read = |rows: &[[u32; 4]]| {
+            let mut rows = rows.iter().copied();
+            settled(|| rows.next()).and_then(Located::from_row).map(|l| l.world())
+        };
+        let new_world = Located::from_row(new).unwrap().world();
+        assert_eq!(read(&[torn, new, new]), Some(new_world));
+        assert_eq!(read(&[old, torn, new, new]), None);
+        assert_eq!(read(&[torn, new]), None);
+        assert_eq!(read(&[old, old]), Located::from_row(old).map(|l| l.world()));
+        assert_eq!(Located::from_row(new).map(|l| l.cell), Some([-40, 13]));
+    }
+
+    #[test]
+    fn heading_is_zero_north_and_grows_counter_clockwise() {
+        assert!(heading_deg([0.0, 1.0, 0.0]).abs() < 1e-4);
+        assert!((heading_deg([-1.0, 0.0, 0.0]) - 90.0).abs() < 1e-4);
+        assert!((heading_deg([1.0, 0.0, 0.0]) + 90.0).abs() < 1e-4);
+    }
+}

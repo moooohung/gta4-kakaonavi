@@ -1,0 +1,9 @@
+[package]
+name = "gta6-recon"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = "1.1.11"
+iced-x86 = "1.22.0"
