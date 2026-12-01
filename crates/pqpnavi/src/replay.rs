@@ -6,8 +6,8 @@ use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
 use navpack::{Event, Utterance, When, compose};
 use pqpnavi_core::guide::{
     CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, JunctionGeometry,
-    Junctions, Landmark, Limits, Phrasebook, Route, RouteState, Say, Snapshot, V3, Weather, classify_junction, cumulative,
-    dist2d, exit_event, is_highway, junction_groups,
+    Junctions, Landmark, Limits, Phrasebook, Route, RouteState, Say, Snapshot, V3, Weather, classify_junction,
+    cumulative, dist2d, exit_event, is_highway, junction_groups,
 };
 
 pub struct Tick {
