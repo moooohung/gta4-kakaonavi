@@ -228,19 +228,22 @@ fn junctions_field(route: &Route) -> String {
     groups.join(";")
 }
 
-/// What the ROUTE lines last told of each GPS slot: its points signature and its junction roads, which a later
-/// read of the network can fill in for the same points.
+/// What the ROUTE lines last told of each GPS slot: its points signature, and its junction roads and rail
+/// crossings, which a later read of the network can fill in for the same points.
 #[derive(Default)]
-struct RouteLog([(u64, Junctions); 2]);
+struct RouteLog([(u64, Junctions, Vec<Landmark>); 2]);
 
 impl RouteLog {
-    /// The ROUTE lines of the slots whose points or junction roads changed since their last line; the ready slot
-    /// `picked` gets the road data `roads` along it.
+    /// The ROUTE lines of the slots whose points, junction roads or rail crossings changed since their last line;
+    /// the ready slot `picked` gets the road data `roads` along it.
     fn lines(&mut self, slots: &[Slot], picked: Option<usize>, roads: &SlotRoads) -> Vec<String> {
         let mut out = Vec::new();
         for (i, s) in slots.iter().enumerate() {
             let ready = picked == Some(i) && s.state == 3;
-            let told = (points_sig(s), if ready { roads.junctions.clone() } else { Junctions::default() });
+            let told = match ready {
+                true => (points_sig(s), roads.junctions.clone(), roads.rails.clone()),
+                false => (points_sig(s), Junctions::default(), Vec::new()),
+            };
             if told == self.0[i] {
                 continue;
             }
@@ -603,6 +606,18 @@ mod tests {
         };
         assert_eq!(crossings(track(0.5)), [Landmark { seg: 1, at: [0.0, 150.0, 0.0] }]);
         assert_eq!(crossings(track(6.0)), []);
+    }
+
+    #[test]
+    fn a_route_is_logged_again_when_a_later_read_finds_its_rail_crossing() {
+        let rails = Rails::from_tracks(&[vec![[-50.0, 150.0, 0.5], [50.0, 150.0, 0.5]]]);
+        let (mut route, mut log) = (RouteRoads { rails, ..RouteRoads::default() }, RouteLog::default());
+        route.update(&slot(), 1, 1_000, || roads(false), &english());
+        assert_eq!(log.lines(&[slot()], Some(0), &route.roads).len(), 1);
+        route.update(&slot(), 1, 1_000 + ROADS_REFRESH_MS, || roads(true), &english());
+        let lines = log.lines(&[slot()], Some(0), &route.roads);
+        let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
+        assert_eq!(logged.roads.rails, [Landmark { seg: 1, at: [0.0, 150.0, 0.0] }]);
     }
 
     #[test]
