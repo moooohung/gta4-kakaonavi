@@ -74,6 +74,8 @@ events! {
     Overpass = "overpass",
     /// The route dips under another road.
     Underpass = "underpass",
+    /// The route climbs or comes down steeply ahead.
+    SteepGrade = "steep_grade",
     /// Fog set in while driving.
     Fog = "fog",
     /// The car is above the speed limit for its road.
@@ -138,6 +140,8 @@ pub mod phrase {
     pub const RECOMPUTE: u16 = 902;
     pub const CHECK_SPEED_LIMIT: u16 = 907;
     pub const SHARP_CURVE: u16 = 1001;
+    /// "급경사 구간입니다. 안전 운행하세요".
+    pub const STEEP_GRADE: u16 = 1013;
     /// "안전운전을 시작합니다".
     pub const SAFE_DRIVING: u16 = 9001;
     pub const FOG: u16 = 1003;
@@ -187,6 +191,7 @@ pub mod phrase {
         RECOMPUTE,
         CHECK_SPEED_LIMIT,
         SHARP_CURVE,
+        STEEP_GRADE,
         FOG,
         FOG_AGAIN,
         RED_LIGHT_CAMERA,
@@ -315,6 +320,7 @@ fn maneuver(has: &impl Fn(u16) -> bool, event: Event) -> Option<(Option<u16>, u1
         Event::Overpass => (None, first(has, &[ENTER_OVERPASS])?),
         Event::Underpass => (None, first(has, &[ENTER_UNDERPASS])?),
         Event::Tunnel => (None, first(has, &[ENTER_TUNNEL])?),
+        Event::SteepGrade => (None, first(has, &[STEEP_GRADE])?),
         Event::RedLightCamera => (None, first(has, &[RED_LIGHT_CAMERA])?),
         Event::Toll => (None, first(has, &[TOLL])?),
         Event::Destination => (None, first(has, &[NEAR_DESTINATION])?),
