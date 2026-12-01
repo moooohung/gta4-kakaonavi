@@ -93,6 +93,113 @@ impl PeImage {
         out
     }
 
+    /// Decodes `.text` linearly and lists instructions whose register-based memory operand has displacement `disp`.
+    pub fn find_disp(&self, disp: u64) -> Vec<String> {
+        let text = &self.sections[0];
+        let code = &self.bytes[text.raw as usize..(text.raw + text.rsize) as usize];
+        let mut decoder = Decoder::with_ip(64, code, text.va as u64, DecoderOptions::NONE);
+        let mut fmt = IntelFormatter::new();
+        let mut out = Vec::new();
+        let mut line = String::new();
+        for instr in &mut decoder {
+            if instr.memory_displacement64() != disp
+                || instr.is_ip_rel_memory_operand()
+                || instr.memory_base() == iced_x86::Register::None
+            {
+                continue;
+            }
+            line.clear();
+            fmt.format(&instr, &mut line);
+            out.push(format!("{:08x}: {line}", instr.ip()));
+        }
+        out
+    }
+
+    /// Decodes `.text` linearly and lists instructions whose RIP-relative operand or near branch lands in `[from, to)`.
+    pub fn find_refs(&self, from: u64, to: u64) -> Vec<String> {
+        let text = &self.sections[0];
+        let code = &self.bytes[text.raw as usize..(text.raw + text.rsize) as usize];
+        let mut decoder = Decoder::with_ip(64, code, text.va as u64, DecoderOptions::NONE);
+        let mut fmt = IntelFormatter::new();
+        let mut out = Vec::new();
+        let mut line = String::new();
+        for instr in &mut decoder {
+            let target = if instr.is_ip_rel_memory_operand() {
+                instr.ip_rel_memory_address()
+            } else if instr.is_call_near() || instr.is_jmp_near() {
+                instr.near_branch_target()
+            } else {
+                continue;
+            };
+            if !(from..to).contains(&target) {
+                continue;
+            }
+            line.clear();
+            fmt.format(&instr, &mut line);
+            out.push(format!("{:08x}: {line}", instr.ip()));
+        }
+        out
+    }
+
+    /// For each vector load of `[reg+disp]`, the next `after` instructions, so recurring conversions of that field show up.
+    pub fn field_uses(&self, disp: u64, after: usize) -> Vec<(u64, Vec<String>)> {
+        use iced_x86::Mnemonic::*;
+        let text = &self.sections[0];
+        let code = &self.bytes[text.raw as usize..(text.raw + text.rsize) as usize];
+        let decoder = Decoder::with_ip(64, code, text.va as u64, DecoderOptions::NONE);
+        let instrs: Vec<_> = decoder.into_iter().collect();
+        let mut fmt = IntelFormatter::new();
+        let mut out = Vec::new();
+        for (i, instr) in instrs.iter().enumerate() {
+            if instr.memory_displacement64() != disp
+                || instr.is_ip_rel_memory_operand()
+                || instr.memory_base() == iced_x86::Register::None
+                || !matches!(instr.mnemonic(), Vmovaps | Vmovups | Movaps | Movups)
+                || instr.op0_kind() != iced_x86::OpKind::Register
+            {
+                continue;
+            }
+            let lines = instrs[i..(i + 1 + after).min(instrs.len())]
+                .iter()
+                .map(|x| {
+                    let mut s = String::new();
+                    fmt.format(x, &mut s);
+                    s
+                })
+                .collect();
+            out.push((instr.ip(), lines));
+        }
+        out
+    }
+
+    /// Counts, per target, packed float add/sub instructions whose RIP-relative operand lies in a writable section.
+    pub fn writable_vector_arith(&self) -> Vec<(u64, usize, u64)> {
+        use iced_x86::Mnemonic::*;
+        let writable: Vec<(u64, u64)> = self
+            .sections
+            .iter()
+            .filter(|s| s.name != ".text" && s.name != ".rdata" && !s.name.starts_with(".pdata"))
+            .map(|s| (s.va as u64, s.va as u64 + s.vsize as u64))
+            .collect();
+        let text = &self.sections[0];
+        let code = &self.bytes[text.raw as usize..(text.raw + text.rsize) as usize];
+        let mut decoder = Decoder::with_ip(64, code, text.va as u64, DecoderOptions::NONE);
+        let mut hits: std::collections::BTreeMap<u64, (usize, u64)> = Default::default();
+        for instr in &mut decoder {
+            if !instr.is_ip_rel_memory_operand() || !matches!(instr.mnemonic(), Vaddps | Vsubps | Addps | Subps) {
+                continue;
+            }
+            let target = instr.ip_rel_memory_address();
+            if writable.iter().any(|&(a, b)| (a..b).contains(&target)) {
+                let e = hits.entry(target).or_insert((0, instr.ip()));
+                e.0 += 1;
+            }
+        }
+        let mut out: Vec<_> = hits.into_iter().map(|(t, (n, first))| (t, n, first)).collect();
+        out.sort_by_key(|&(_, n, _)| std::cmp::Reverse(n));
+        out
+    }
+
     /// Scans `.text` for RIP-relative memory references (`disp32`) or `E8`/`E9` near branches to `target_rva`.
     pub fn find_xrefs(&self, target_rva: u64) -> Vec<(u64, &'static str)> {
         let text = &self.sections[0];

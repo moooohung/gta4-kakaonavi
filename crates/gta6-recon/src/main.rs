@@ -36,6 +36,33 @@ fn main() {
         "disasm" => cmd_disasm(&dir, &args[1..]),
         "xrefs" => cmd_xrefs(&dir, &args[1..]),
         "str-xrefs" => cmd_str_xrefs(&dir, &args[1..]),
+        "disp" => cmd_disp(&dir, &args[1..]),
+        "refs" => {
+            let hex = |s: &String| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex rva");
+            let from = hex(&args[1]);
+            let to = args.get(2).map_or(from + 1, hex);
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            for line in pe.find_refs(from, to) {
+                println!("{line}");
+            }
+        }
+        "field-uses" => {
+            let disp = u64::from_str_radix(args[1].trim_start_matches("0x"), 16).expect("hex displacement");
+            let after = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            for (ip, lines) in pe.field_uses(disp, after) {
+                println!("{ip:08x}: {}", lines.join(" | "));
+            }
+        }
+        "global-vec-arith" => {
+            let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+            for s in &pe.sections {
+                println!("SECTION {} va={:#x} vsize={:#x}", s.name, s.va, s.vsize);
+            }
+            for (target, n, first) in pe.writable_vector_arith().into_iter().take(40) {
+                println!("{target:#x} {n} first at {first:#x}");
+            }
+        }
         other => {
             eprintln!("unknown command {other}");
             std::process::exit(1);
@@ -334,6 +361,16 @@ fn cmd_xrefs(dir: &Path, args: &[String]) {
     let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
     for (at, kind) in pe.find_xrefs(rva) {
         println!("  {kind:4} at rva {at:#x}");
+    }
+}
+
+fn cmd_disp(dir: &Path, args: &[String]) {
+    let pe = PeImage::load(&dir.join("game_scarlett_master.exe")).expect("load pe");
+    for arg in args {
+        let disp = u64::from_str_radix(arg.trim_start_matches("0x"), 16).expect("hex displacement");
+        for line in pe.find_disp(disp) {
+            println!("{line}");
+        }
     }
 }
 
