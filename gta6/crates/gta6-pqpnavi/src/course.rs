@@ -248,6 +248,13 @@ fn aim(route: Option<&Slot>, car: V3, to: V3) -> V3 {
     route.and_then(|s| along(&s.points, car, AIM_AHEAD_M)).unwrap_or(to)
 }
 
+/// Whether the task aimed at `aimed` is aimed anew at `target`: once that point has moved `REAIM_M`, and always
+/// when it has become the destination. A task left aimed at the last point before the destination ends there,
+/// and the player then leaves the car (city course, first run: 29.9 m short of the switch, 32.9 m from the target).
+fn reaim(target: V3, aimed: V3, to: V3) -> bool {
+    target != aimed && (target == to || dist2d(target, aimed) >= REAIM_M)
+}
+
 /// The median, 90th percentile and largest of `v`; None without samples.
 fn spread(v: &[f32]) -> Option<[f32; 3]> {
     let mut s = v.to_vec();
@@ -822,7 +829,7 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
                     was = Some((s.points.len(), s.remaining_m));
                 }
                 let target = aim(route.as_ref(), pos, to);
-                if dist2d(target, aimed) >= REAIM_M {
+                if reaim(target, aimed, to) {
                     if let Err(e) = drive_to(target) {
                         break Err(format!("the drive task failed: {e}"));
                     }
@@ -984,6 +991,15 @@ mod tests {
         assert_eq!(aim(Some(&slot), [0.0, 0.0, 0.0], to), [0.0, 100.0, 10.0]);
         assert_eq!(aim(Some(&slot), [60.0, 100.0, 0.0], to), to);
         assert_eq!(aim(None, [0.0, 0.0, 0.0], to), to);
+    }
+
+    #[test]
+    fn the_drive_is_aimed_anew_after_30_m_and_at_once_at_the_destination() {
+        let (aimed, to) = ([0.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+        assert!(!reaim([29.0, 0.0, 0.0], aimed, to));
+        assert!(reaim([30.0, 0.0, 0.0], aimed, to));
+        assert!(reaim(to, aimed, to));
+        assert!(!reaim(to, to, to));
     }
 
     #[test]
