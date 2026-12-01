@@ -5,6 +5,7 @@
 mod autodrive;
 mod game;
 pub mod gps;
+mod input;
 mod mem;
 pub mod navi;
 mod offsets;

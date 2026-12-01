@@ -8,7 +8,7 @@ use crate::navi::{Brain, Car, Frame, cue_text, frame_line, route_line};
 use crate::offsets::gps::SLOT_COUNT;
 use crate::testpad;
 use crate::world::{self, Player};
-use crate::{probe, profile};
+use crate::{input, probe, profile};
 use pqpnavi_core::guide::{Phrasebook, RoadPoint, V3, dist2d};
 use pqpnavi_core::log;
 use pqpnavi_core::settings::Settings;
@@ -210,6 +210,7 @@ fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> Pa
             match (autodrive, probe_after_ms) {
                 (true, _) => {
                     testpad::set(None);
+                    input::watch();
                     log!(
                         "AUTODRIVE gt={now} watching: in a car with a route and {} s without input, the pad starts Auto Drive",
                         autodrive::IDLE_MS / 1000
@@ -234,6 +235,9 @@ fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> Pa
             testpad::set(step.pad);
             if let Some(note) = &step.note {
                 log!("AUTODRIVE gt={now} {note}");
+            }
+            if let (Some(why), Some(s)) = (step.waiting, seen) {
+                log!("AUTODRIVE gt={now} waiting for {why}; user input {} ms ago", s.idle_ms);
             }
             return phase;
         }
