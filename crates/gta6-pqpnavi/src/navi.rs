@@ -13,8 +13,8 @@ const GAP_MS: u32 = 250;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Car {
     pub guid: u32,
-    /// The game marks it as the player's personal vehicle.
-    pub personal: bool,
+    /// The game marks it as the player's personal vehicle; None while its flag cannot be read.
+    pub personal: Option<bool>,
 }
 
 /// Everything the game shows PqpNavi in one tick.
@@ -59,6 +59,8 @@ pub struct Brain {
     ids: Vec<String>,
     books: HashMap<String, Phrasebook>,
     car: Option<u32>,
+    /// The current car, when it got its first voice before its personal flag could be read.
+    unsettled: Option<u32>,
     voice: Option<String>,
     key_was_down: bool,
     random: fn(usize) -> usize,
@@ -76,6 +78,7 @@ impl Brain {
             ids,
             books: HashMap::new(),
             car: None,
+            unsettled: None,
             voice: None,
             key_was_down: false,
             random,
@@ -139,20 +142,32 @@ impl Brain {
                     (u, duration_ms)
                 });
             out.switched = Some(VoiceChange { car, voice: id, owned });
+            self.unsettled = None;
             return;
         }
     }
 
     pub fn tick(&mut self, f: &Frame, load: &mut Load) -> Out {
         let mut out = Out::default();
-        if let Some(car) = f.car.filter(|c| c.personal) {
+        if let Some(car) = f.car.filter(|c| c.personal == Some(true)) {
             self.cars.note_owned(car.guid);
         }
         match f.car {
-            None => self.car = None,
+            None => (self.car, self.unsettled) = (None, None),
             Some(c) if self.car != Some(c.guid) => {
                 self.car = Some(c.guid);
+                let first = self.cars.voice(c.guid).is_none();
+                self.unsettled = (first && c.personal.is_none()).then_some(c.guid);
                 out.entered = self.enter(c.guid, load);
+            }
+            // The flag read at last: a car that turns out to be the player's own gets the owned voice, unless the
+            // switch key already chose one for it.
+            Some(c) if self.unsettled == Some(c.guid) && c.personal.is_some() => {
+                self.unsettled = None;
+                if c.personal == Some(true) {
+                    self.cars.forget(c.guid);
+                    out.entered = self.enter(c.guid, load);
+                }
             }
             Some(_) => {}
         }
@@ -201,7 +216,12 @@ pub fn road_of(code: u16) -> RoadPoint {
 
 /// `T` line: one tick of the drive; its route comes from the `ROUTE` lines before it.
 pub fn frame_line(f: &Frame) -> String {
-    let car = f.car.map_or("0".to_owned(), |c| format!("{:08X} own={}", c.guid, c.personal as u8));
+    let own = |c: &Car| match c.personal {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "?",
+    };
+    let car = f.car.map_or("0".to_owned(), |c| format!("{:08X} own={}", c.guid, own(&c)));
     format!(
         "T gt={} car={car} pos={} hdg={:.1} spd={:.2} fog={} hw={} key={}",
         f.time_ms,

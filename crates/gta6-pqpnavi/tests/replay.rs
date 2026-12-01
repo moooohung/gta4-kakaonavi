@@ -87,6 +87,11 @@ impl Drive {
     }
 
     fn get_in(&mut self, guid: u32, personal: bool) {
+        self.get_in_reading(guid, Some(personal));
+    }
+
+    /// Gets in while the car's personal flag reads `personal` (None: unreadable).
+    fn get_in_reading(&mut self, guid: u32, personal: Option<bool>) {
         self.car = Some(Car { guid, personal });
         self.wait(500);
     }
@@ -278,6 +283,41 @@ fn owned_car_speaks_pororo_and_f10_switches_only_the_current_car() {
     assert_eq!(
         entered,
         [(0xA, PORORO, true), (0xB, WOMAN, false), (0xA, WOMAN, true), (0xC, PORORO, true), (0xB, PORORO, false)]
+    );
+}
+
+#[test]
+fn a_car_entered_before_its_personal_flag_reads_gets_its_voice_once_the_flag_reads() {
+    let voices = |steps: &[(u32, Option<bool>, bool)]| {
+        let mut d = Drive::new([0.0, 0.0, 0.0]);
+        for &(guid, personal, press) in steps {
+            d.get_in_reading(guid, personal);
+            if press {
+                d.press();
+            }
+        }
+        let r = d.replay();
+        r.entered.iter().chain(&r.switched).map(|(t, v)| (*t, v.car, v.voice.clone(), v.owned)).collect::<Vec<_>>()
+    };
+    let without_times = |v: Vec<(u32, u32, String, bool)>| {
+        let mut v = v;
+        v.sort_by_key(|e| e.0);
+        v.into_iter().map(|(_, car, voice, owned)| (car, voice, owned)).collect::<Vec<_>>()
+    };
+    // The player's own car: a stand-in voice while unreadable, 뽀로로 once the flag reads.
+    assert_eq!(
+        without_times(voices(&[(0xA, None, false), (0xA, Some(true), false)])),
+        [(0xA, WOMAN.to_owned(), false), (0xA, PORORO.to_owned(), true)]
+    );
+    // Another car keeps its voice when the flag reads false.
+    assert_eq!(
+        without_times(voices(&[(0xB, None, false), (0xB, Some(false), false)])),
+        [(0xB, WOMAN.to_owned(), false)]
+    );
+    // A voice the switch key chose meanwhile stays.
+    assert_eq!(
+        without_times(voices(&[(0xC, None, true), (0xC, Some(true), false)])),
+        [(0xC, WOMAN.to_owned(), false), (0xC, PORORO.to_owned(), false)]
     );
 }
 

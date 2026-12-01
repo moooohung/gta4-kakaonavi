@@ -57,7 +57,13 @@ pub fn parse(text: &str) -> Vec<Frame> {
                     let pos = v3(field(line, "pos")?)?;
                     let car = match field(line, "car")? {
                         "0" => None,
-                        g => Some(Car { guid: u32::from_str_radix(g, 16).ok()?, personal: field(line, "own")? == "1" }),
+                        g => Some(Car {
+                            guid: u32::from_str_radix(g, 16).ok()?,
+                            personal: match field(line, "own")? {
+                                "?" => None,
+                                own => Some(own == "1"),
+                            },
+                        }),
                     };
                     let plain: Vec<Slot> = slots.iter().map(|s| s.0.clone()).collect();
                     let picked = pick_slot(&plain);
