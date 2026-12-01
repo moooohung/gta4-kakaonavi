@@ -1304,6 +1304,23 @@ struct RoadNode {
     links: u8,
     /// Most lanes any of its links has in one direction.
     lanes: u8,
+    /// `+0x24` read as an f16, the speed limit in m/s in the Xbox build's layout (walkthestars/GTA6-Asset-Info,
+    /// formats/16-roads.md).
+    speed: f32,
+    /// Each link as (target address, lanes `+0x1A`, lanes `+0x1B`, flags `+0x14`).
+    out: Vec<(u32, u8, u8, u32)>,
+}
+
+/// An IEEE 754 half-precision value.
+fn f16_to_f32(h: u16) -> f32 {
+    let (sign, exp, frac) = (u32::from(h >> 15), u32::from((h >> 10) & 0x1F), u32::from(h & 0x3FF));
+    let mag = match exp {
+        0 => frac as f32 * 2f32.powi(-24),
+        0x1F if frac == 0 => f32::INFINITY,
+        0x1F => f32::NAN,
+        _ => f32::from_bits((exp + 112) << 23 | frac << 13),
+    };
+    if sign == 1 { -mag } else { mag }
 }
 
 /// Every node of every `nodes%d` region file (layout in docs/gta6-evidence.md 2.1).
@@ -1348,12 +1365,15 @@ fn read_road_nodes(dir: &Path) -> Vec<RoadNode> {
             let no = n_off + i * 0x34;
             let base = i16::from_le_bytes([raw[no + 0x26], raw[no + 0x27]]);
             let count = raw[no + 0x2c];
-            let lanes = (0..count as usize)
+            let links: Vec<(u32, u8, u8, u32)> = (0..count as usize)
                 .filter_map(|k| usize::try_from(base).ok().map(|b| b + k))
                 .filter(|&li| li < l_cnt)
-                .map(|li| raw[l_off + li * 0x20 + 0x1a].max(raw[l_off + li * 0x20 + 0x1b]))
-                .max()
-                .unwrap_or(0);
+                .map(|li| {
+                    let lo = l_off + li * 0x20;
+                    (le_u32(&raw, lo + 4), raw[lo + 0x1a], raw[lo + 0x1b], le_u32(&raw, lo + 0x14))
+                })
+                .collect();
+            let lanes = links.iter().map(|l| l.1.max(l.2)).max().unwrap_or(0);
             out.push(RoadNode {
                 addr: le_u32(&raw, no + 0x14),
                 pos: [le_f32(&raw, no), le_f32(&raw, no + 4), le_f32(&raw, no + 8)],
@@ -1362,6 +1382,8 @@ fn read_road_nodes(dir: &Path) -> Vec<RoadNode> {
                 street: le_u32(&raw, no + 0x20),
                 links: count,
                 lanes,
+                speed: f16_to_f32(u16::from_le_bytes([raw[no + 0x24], raw[no + 0x25]])),
+                out: links,
             });
         }
     }
@@ -1373,12 +1395,24 @@ fn cmd_nodes_dump(dir: &Path, out_path: &str) {
     use std::io::Write;
     let nodes = read_road_nodes(dir);
     let mut w = std::io::BufWriter::new(std::fs::File::create(out_path).expect("create"));
-    writeln!(w, "addr\tx\ty\tz\tflags\tclass\tstreet\tlinks\tlanes").unwrap();
+    writeln!(w, "addr\tx\ty\tz\tflags\tclass\tstreet\tlinks\tlanes\tspeed\tout").unwrap();
     for n in &nodes {
+        let out: Vec<String> =
+            n.out.iter().map(|(to, back, fwd, flags)| format!("{to:08x}/{back}/{fwd}/{flags:x}")).collect();
         writeln!(
             w,
-            "{:08x}\t{:.2}\t{:.2}\t{:.2}\t{:08x}\t{}\t{:08x}\t{}\t{}",
-            n.addr, n.pos[0], n.pos[1], n.pos[2], n.flags, n.class, n.street, n.links, n.lanes
+            "{:08x}\t{:.2}\t{:.2}\t{:.2}\t{:08x}\t{}\t{:08x}\t{}\t{}\t{:.2}\t{}",
+            n.addr,
+            n.pos[0],
+            n.pos[1],
+            n.pos[2],
+            n.flags,
+            n.class,
+            n.street,
+            n.links,
+            n.lanes,
+            n.speed,
+            out.join(" ")
         )
         .unwrap();
     }
