@@ -438,6 +438,7 @@ fn is_context(event: Event) -> bool {
             | Event::Tunnel
             | Event::Overpass
             | Event::Underpass
+            | Event::SteepGrade
             | Event::HighwayEnter
             | Event::RedLightCamera
             | Event::Toll
