@@ -58,7 +58,7 @@ impl GameTurn {
             2 => Side::Left,
             _ => return None,
         };
-        let junction = self.index.wrapping_add(self.step()) as usize;
+        let junction = self.index.checked_add(self.step())? as usize;
         Some(GivenTurn { index: junction.checked_sub(from)?, kind, side })
     }
 }
@@ -81,10 +81,14 @@ impl Slot {
             let last = self.points.len() - 1;
             self.points.reverse();
             // The junction is what flips, not the entry's own point; stepping back after lets `given` step onto
-            // it again. A junction flipped onto the first point leaves u32::MAX, which `given` wraps back to 0.
+            // it again. A junction flipped onto the first point has no point before it, so the entry becomes one
+            // at its junction; an entry past the route is invalid.
             for t in self.turns.iter_mut().flatten() {
-                let junction = (last as u32).wrapping_sub(t.index.wrapping_add(t.step()));
-                t.index = junction.wrapping_sub(t.step());
+                match t.index.checked_add(t.step()).and_then(|j| (last as u32).checked_sub(j)) {
+                    Some(junction) if junction >= t.step() => t.index = junction - t.step(),
+                    Some(junction) => (t.index, t.flag) = (junction, 1),
+                    None => t.flag = 0,
+                }
             }
         }
         reversed
@@ -317,6 +321,8 @@ mod tests {
         // Ahead, the entry names the point before the junction; at the junction the game names that point itself.
         assert_eq!(at(0, 2), Some(1));
         assert_eq!(at(0, 1), Some(0));
+        // A torn entry whose step would pass the end of u32 is no maneuver at the first point.
+        assert_eq!(at(u32::MAX, 2), None);
     }
 
     /// A slot laid out in this process's memory as the game lays it out: `points` and a turn table of `turns`
