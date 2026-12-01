@@ -145,8 +145,14 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
 - 상태: 입구에서 `*status = 0`. `0x4AB85F0` 실패면 1(대기열 준비 안 됨, `0x4ABE70E`), `0x4AB8720` 실패면 2(`0x4ABE716`), `0x4AB8800` 실패면 3(`0x4ABE71E`, 모델 키를 `0x4AB91F0` 으로 푼다), 제출(`0x7920B0`)이 -1 이면 4(`0x4ABE792`), 아니면 5(`0x4ABE6C5`). 5 는 받아들여졌다는 뜻이고, 차량은 3.4장의 작업이 나중에 만든다.
 - 요청에서 읽는 자리: `+0x20` 위치, `+0x39`, `+0x3A`, `+0x46`, `+0x48`, `+0x64` 개조 수, `+0x68` 개조 배열, `+0xA0` 회전, `+0xB0`, `+0xB4`, `+0xB8`. 그래서 요청은 `0xC0` 바이트, 16바이트 정렬이다. 나머지 칸의 뜻과 기본값(`+0x1C = -1`, `+0x3A`·`+0x45 = 1`, `+0x54 = 3.0`, `+0x60 = 9`, `+0xB4 = -1`)은 gta6master 의 것이다. 방향 `+0x30` 은 라디안이다(gta6master: `GET_ENTITY_HEADING` 구현 `0x2084FA0` 이 atan2 를 변환 없이 돌려준다).
 - 콜백 묶음은 `0x20` 바이트 셋이고, `+8` 함수가 있을 때만 설치된다(gta6master). 모두 0 으로 넘긴다.
-- 결과 찾기: 요청 id 로 차량을 받는 길은 없다. 제출 직전 차량 풀 `[0xABBE8C8]`(공장 `0xF3E640` 이 꺼내 쓰는 풀) 슬롯 상태를 저장하고, 뒤에 새로 잡힌 슬롯 중 모델 정보(`entity+0x20`)의 키(`+0x60`)가 같고 종류가 5 인 것을 찾는다. 풀 머리(`+0x8` 간격 `0x100`, `+0xC` 용량, `+0x28` 슬롯 배열, `+0x30` 마스크 `0x1FFFF`)는 gta6master 의 것이고, 다르면 생성을 멈춘다. 찾은 엔티티는 `0x2A6520(entity, &ref, 2)` 로 스크립트 참조로 바꾼다. 같은 순간 게임이 같은 모델 차를 또 만들면 둘 중 어느 것인지 모르므로 오류로 낸다.
-- `natives::spawn_vehicle(image, model, at, heading_rad, timeout)` 이 이 순서를 작업 여러 개로 나눠 실행한다: 모델 확인·요청 → 100 ms 마다 적재 확인 → 풀 저장과 요청 한 번(상태 1 이면 250 ms 뒤 다시) → 100 ms 마다 풀 확인. 모든 길에서 모델 요청을 푼다. 작업자 스레드만 막고 스크립트 스레드는 막지 않는다.
+- 요청의 수명 `[확인됨, 정적]`: `0x4ABE250` 은 요청 포인터를 동기 함수 `0x4AB8720`, `0x4AB8800`, `0x4AB8920` 에만 넘기고, 큐 제출 `0x7920B0` 에는 자기 스택 객체(`rsp+0x20`, `+0x40`, `+0x60`, `+0x80` 의 큰 생성 인자)만 넘긴다. 요청 안의 포인터도 값으로 옮긴다: 개조 배열 `+0x68` 은 원소를 스택(`rsp+0x168…`)에 복사하고(`0x4ABE38B`), 변형 데이터 `+0x10` 은 `0x4AB8D02` 이 원소를 생성 인자 `+0xE8…+0x118` 에 복사한다. 그래서 요청은 호출이 끝나면 버려도 된다. 다만 `0x4AB8920` 이 요청 `+0x30`(방향)을 고쳐 쓰므로(`0x4AB8A81`) 쓰기 가능한 메모리여야 한다. 원본 `disasm-0x4ab8920-request-to-params.txt`.
+- 결과 찾기: 요청 id 로 차량을 받는 길은 없다. 제출 직전 차량 풀 `[0xABBE8C8]`(공장 `0xF3E640` 이 꺼내 쓰는 풀) 슬롯 상태를 저장한다. 그 뒤 새로 잡힌 슬롯 가운데 다음을 모두 만족하는 차를 찾는다.
+  - 모델 정보(`entity+0x20`)의 키(`+0x60`)가 같고 종류(`+0x99 & 7`)가 5 다.
+  - 월드 위치(`entity+0x70` 행, `world::position`)가 요청 지점에서 수평 5 m 안이다. 요청의 배치 반경이 3 m(`+0x54`)라서다. 높이는 `0x4AB8920` 이 땅 높이(`0xFDBA70`)로 옮기므로 보지 않는다. 같은 모델의 지나가는 차는 이 조건으로 걸러지고, 계속 기다리다 시간이 다 되면 오류다.
+  - 하나뿐이면, 같은 작업 안에서 참조를 만들기 바로 전에 그 슬롯을 다시 읽어 상태(할당·세대)·모델 키·종류가 그대로인지 확인하고 `0x2A6520(entity, &ref, 2)` 로 스크립트 참조로 바꾼다. 반경 안에 둘 이상이면 어느 것이 우리 것인지 모르므로 오류다.
+  - 풀 머리(`+0x8` 간격 `0x100`, `+0xC` 용량, `+0x28` 슬롯 배열, `+0x30` 마스크 `0x1FFFF`)는 gta6master 의 것이고, 다르면 생성을 멈춘다.
+- `natives::spawn_vehicle(image, model, at, heading_rad, timeout)` 이 이 순서를 작업 여러 개로 나눠 실행한다: 모델 확인·요청 → 100 ms 마다 적재 확인 → 풀 저장과 요청 한 번(상태 1 이면 250 ms 뒤 다시) → 100 ms 마다 풀 확인. 작업자 스레드만 막고 스크립트 스레드는 막지 않는다.
+- 모델 요청은 풀지 않는다. `REQUEST_MODEL` 은 그 작업을 실행한 스크립트 스레드의 자원으로 요청을 올리고(`0x19477F0`), `SET_MODEL_AS_NO_LONGER_NEEDED` 는 부른 스크립트의 자원을 지운다(`0x4482280`). 작업마다 다른 스크립트에서 돌 수 있으므로, 나중 작업의 해제는 다른 스크립트의 요청을 지울 수 있다. 시험 실행에서 요청이 남아도 모델이 메모리에 머물 뿐이다. 그래서 정리할 것이 없고, 어느 오류 길도 정리 순서에 기대지 않는다. 시작했지만 끝나지 않은 작업(`RunError::Unfinished`)도 남기는 것이 없다.
 - 핸들러가 아닌 함수 `0x4ABE250`, `0x2A6520` 은 첫 바이트(`41 56 56 57 53 48 81 EC 68 08 00 00`, `41 56 56 57 53 48 83 EC 38`)로 빌드를 확인한다.
 
 `_CREATE_VEHICLE_ASYNC`(`D726B338CE1546BF`), `_CREATE_VEHICLE_FROM_SETUP_ASYNC`(`E964952958DEF7B3`)는 openrage 의 이름이다. 둘은 스크립트 future 를 돌려주고, 그 future 로 차량을 받는 명령은 아직 모른다. 그래서 생성은 `0x4ABE250` 을 쓴다.
@@ -205,7 +211,7 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
 - AI 주행 시험(한 작업 안에서, 순서대로): `ped = local_player_ped()`, `veh = players_last_vehicle()`(0 이면 실패로 기록), `set_ped_into_vehicle(ped, veh, SEAT_DRIVER)`, `set_waypoint(to)`. 탑승은 작업으로 일어나므로, 다음 작업에서 `PROBE vehicle` 이 차 안을 보인 뒤 `task_vehicle_drive_to_coord(ped, veh, to, 15.0, DEFAULT_DRIVING_STYLE, 10.0)` 을 부른다. 판정은 `T pos` 가 목표 쪽으로 움직이고 속력이 0 보다 큰 것이다. 움직이지 않으면 `task_vehicle_drive_wander(ped, veh, 15.0, DEFAULT_DRIVING_STYLE)` 로 주행 작업 경로 자체를 확인한다. `task_vehicle_drive_to_coord` 는 이제 도로를 따르는 `9A62…` 이고, 마지막 인자는 멈춤 거리로 넘어간다(3.1장). 길을 벗어나 곧장 가는 `C310…` 은 `task_vehicle_goto_navmesh` 다.
 - 차 생성 단계(시험 실행 전용, `course.rs` 는 gta6-connector 몫):
   - `PqpNavi.test.ini` 에 `spawn=<모델 이름>` 같은 키를 두고, 시험 실행에서만 `natives::spawn_vehicle(&image, natives::model_key(name), at, heading_rad, timeout)` 을 작업자 스레드에서 부른다. 첫 작업(플레이어 참조) 뒤, 탑승 전에 둔다. `at` 은 플레이어 앞 수 m, 땅에서 1 m 위(gta6master 는 5–30 m 앞)로 한다. 방향은 라디안이다. `timeout` 은 20 s 면 충분하다(gta6master 의 상한).
-  - 돌려받은 참조를 `players_last_vehicle()` 대신 `set_ped_into_vehicle(ped, veh, SEAT_DRIVER)` 과 주행 작업에 쓴다. 오류 문자열은 그대로 로그에 남긴다(상태 1–4, 모델 없음, 풀 모양 다름, 같은 모델 새 차 둘 이상, 시간 초과).
+  - 돌려받은 참조를 `players_last_vehicle()` 대신 `set_ped_into_vehicle(ped, veh, SEAT_DRIVER)` 과 주행 작업에 쓴다. 오류 문자열은 그대로 로그에 남긴다(상태 1–4, 모델 없음, 풀 모양 다름, 요청 지점 5 m 안에 같은 모델 새 차 둘 이상, 시간 초과).
   - 시험 중 방해를 줄이려면 같은 작업에서 `set_max_wanted_level(0)`, `set_player_wanted_level(ped, 0)`, `set_entity_invincible(ped, true)` 를 부른다. 효과는 실행으로 확인한다.
   - 판정: `spawn_vehicle` 이 `Ok` 이고, 다음 작업의 `PROBE vehicle` 이 그 차 안을 보인다.
   - 모델 후보: 단위 시험에서 `natives::model_key` 가 gta6master 의 게임 키와 맞은 이름 `yosemite`, `caracara4x4`, `digger`(우리 이미지에 문자열 `yosemite`, `digger` 가 있다). 생성 결과는 아직 실행으로 보지 않았다.
