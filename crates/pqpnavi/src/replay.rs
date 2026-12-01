@@ -2,10 +2,10 @@
 //! checks the cues against what the car then did: its heading change where it passed each announced junction,
 //! and how each run ended.
 
-use crate::gps::{Slot, pick_slot, route_state};
+use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
 use crate::guide::{
-    CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, Limits, Phrasebook, Route,
-    RouteState, Say, Snapshot, V3, cumulative, dist2d, junction_groups,
+    CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, Landmark, Limits,
+    Phrasebook, Route, RouteState, Say, Snapshot, V3, cumulative, dist2d, is_highway, junction_groups,
 };
 use navpack::{Event, Utterance, When, compose};
 
@@ -65,8 +65,7 @@ fn bracket<'a>(line: &'a str, key: &str) -> &'a str {
 #[derive(Clone, Default)]
 pub struct LoggedSlot {
     pub slot: Slot,
-    pub node_flags: Vec<[u8; 4]>,
-    pub crossings: Vec<Crossing>,
+    pub roads: SlotRoads,
 }
 
 pub fn parse_slot(line: &str) -> Option<(usize, LoggedSlot)> {
@@ -89,14 +88,30 @@ pub fn parse_slot(line: &str) -> Option<(usize, LoggedSlot)> {
             Some(Crossing { seg: it.next()?.parse().ok()?, t: it.next()?.parse().ok()?, z: it.next()?.parse().ok()? })
         })
         .collect();
-    Some((index, LoggedSlot { slot, node_flags, crossings }))
+    let links = bracket(line, "ln=[").split_whitespace().filter_map(|l| u8::from_str_radix(l, 16).ok()).collect();
+    let landmarks = |key| {
+        bracket(line, key)
+            .split(';')
+            .filter_map(|s| {
+                let (seg, at) = s.split_once(':')?;
+                Some(Landmark { seg: seg.parse().ok()?, at: v3(at)? })
+            })
+            .collect()
+    };
+    let streets = match bracket(line, " st=[") {
+        "" => Vec::new(),
+        names => names.split(';').map(str::to_owned).collect(),
+    };
+    let (signals, tolls) = (landmarks("sig=["), landmarks("toll=["));
+    let roads = SlotRoads { node_flags, streets, links, crossings, signals, tolls };
+    Some((index, LoggedSlot { slot, roads }))
 }
 
 fn logged_route(slots: &[LoggedSlot]) -> RouteState {
     let plain: Vec<Slot> = slots.iter().map(|s| s.slot.clone()).collect();
     let Some(picked) = pick_slot(&plain) else { return RouteState::None };
     let l = &slots[plain.iter().position(|s| std::ptr::eq(s, picked)).unwrap_or(0)];
-    route_state(Some(picked), &l.node_flags, l.crossings.clone())
+    route_state(Some(picked), &l.roads)
 }
 
 impl Session {
@@ -106,6 +121,7 @@ impl Session {
         let mut run = 0;
         let (mut last_time, mut run_base) = (0u32, 0u32);
         let mut last_snap: Option<Snapshot> = None;
+        let mut highway = false;
         for line in text.lines() {
             let kind = line.split_whitespace().next().unwrap_or("");
             match kind {
@@ -160,11 +176,20 @@ impl Session {
                     let route = logged_route(&slots);
                     let off_route = slots.iter().find(|l| l.slot.state == 3).map_or(-1.0, |l| l.slot.off_route);
                     let foggy = field(line, "fog") == Some("1");
-                    let snap =
-                        Snapshot { time_ms: time, driving: true, pos, heading_deg: hdg, speed: spd, route, foggy };
+                    let snap = Snapshot {
+                        time_ms: time,
+                        driving: true,
+                        pos,
+                        heading_deg: hdg,
+                        speed: spd,
+                        route,
+                        foggy,
+                        highway,
+                    };
                     last_snap = Some(snap.clone());
                     s.ticks.push(Tick { run, snap, off_route });
                 }
+                "STREET" => highway = is_highway(line.split_once(" name=").map_or("", |(_, n)| n)),
                 "PREVIEW" => s.previews.extend(field(line, "gt").and_then(|v| v.parse::<u32>().ok())),
                 "CUE" => {
                     let say = (|| {
@@ -359,7 +384,16 @@ fn is_maneuver(event: Event) -> bool {
 }
 
 fn is_context(event: Event) -> bool {
-    matches!(event, Event::SharpCurve | Event::Tunnel | Event::Overpass | Event::Underpass | Event::HighwayEnter)
+    matches!(
+        event,
+        Event::SharpCurve
+            | Event::Tunnel
+            | Event::Overpass
+            | Event::Underpass
+            | Event::HighwayEnter
+            | Event::RedLightCamera
+            | Event::Toll
+    )
 }
 
 /// A car turning back swings wide, so a U-turn is measured over this much more road.
