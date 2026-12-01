@@ -20,7 +20,7 @@ fn book_ms(ms: u32, missing: &[u16]) -> Phrasebook {
         .chain(300..=340)
         .chain([400])
         .chain(900..=907)
-        .chain([1001, 1003, 1090, 2101, 2102, 2106, 9001])
+        .chain([1001, 1003, 1013, 1090, 2101, 2102, 2106, 9001])
         .chain(2200..=2209)
         .filter(|id| !missing.contains(id))
         .map(|id| (id, ms))
@@ -523,6 +523,35 @@ fn overpass_and_underpass_follow_which_road_is_on_top() {
     );
     let level = drive(&grade_separated(0.0, 0.0), &book(&[]), CITY);
     assert!(level.iter().all(|(_, s)| !matches!(s.event, Event::Overpass | Event::Underpass)), "{:?}", events(&level));
+}
+
+/// 500 m on the level, then `rise` metres up (down when negative) over 200 m, then level again.
+fn hill(rise: f32) -> Route {
+    let mut legs = vec![leg(0.0, 500.0)];
+    legs.extend((1..=10).map(|i| Leg { z: rise * i as f32 / 10.0, ..leg(0.0, 20.0) }));
+    legs.push(Leg { z: rise, ..leg(0.0, 500.0) });
+    build(&legs)
+}
+
+#[test]
+fn a_grade_of_10_percent_or_more_is_warned_once_before_it_up_or_down() {
+    for rise in [24.0, -24.0] {
+        let said = drive(&hill(rise), &book(&[]), CITY);
+        let grades: Vec<&(f32, Say)> = said.iter().filter(|(_, s)| s.event == Event::SteepGrade).collect();
+        assert_eq!(grades.len(), 1, "{:?}", events(&said));
+        let (along, say) = grades[0];
+        assert_eq!(say.utterance.ids(), [102, phrase::STEEP_GRADE]);
+        assert!((500.0 - along - 330.0).abs() < 5.0, "warned {:.0} m before the grade", 500.0 - along);
+    }
+}
+
+#[test]
+fn a_gentler_grade_or_a_voice_without_the_phrase_gets_no_grade_cue() {
+    let grades = |route: &Route, book: &Phrasebook| {
+        drive(route, book, CITY).iter().filter(|(_, s)| s.event == Event::SteepGrade).count()
+    };
+    assert_eq!(grades(&hill(16.0), &book(&[])), 0);
+    assert_eq!(grades(&hill(24.0), &book(&[phrase::STEEP_GRADE])), 0);
 }
 
 #[test]

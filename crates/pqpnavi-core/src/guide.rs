@@ -60,6 +60,11 @@ const GRADE_SEPARATION_M: f32 = 4.0;
 /// The route climbs or dips this much around the crossing, so it is the route that goes over or under.
 const RAMP_RISE_M: f32 = 3.0;
 const RAMP_LOOK_M: f32 = 120.0;
+/// Korea's slope warning signs (도로교통법 시행규칙 별표 6, signs 116 and 117) mark grades from 3 % on roads
+/// designed for 100 km/h to 10 % on the slowest; a grade steep for any road is the last.
+const STEEP_GRADE: f32 = 0.10;
+/// A grade is measured over at least this much route, so a node's height rounding does not make one.
+const GRADE_SPAN_M: f32 = 50.0;
 /// Contexts of one kind closer than this are one.
 const CONTEXT_MERGE_M: f32 = 150.0;
 /// The speed (m/s, about 11 km/h) at which a car counts as moved off; getting in can nudge a car below it.
@@ -717,8 +722,8 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
     out
 }
 
-/// Road contexts on the route in route order: sharp curves, tunnels, overpasses, underpasses, red-light
-/// cameras and toll booths.
+/// Road contexts on the route in route order: sharp curves, tunnels, overpasses, underpasses, steep grades,
+/// red-light cameras and toll booths.
 pub fn contexts(route: &Route) -> Vec<Point> {
     contexts_with(route, CameraMode::SignalsByCell)
 }
@@ -758,6 +763,16 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
     for (s, _) in runs(route, &cum, TUNNEL_MIN_M, |i| route.tunnel(i)) {
         if s > 0 {
             out.push(point(s, Event::Tunnel));
+        }
+    }
+    // The grade from each point to the first point at least `GRADE_SPAN_M` on.
+    let steep = |k: usize| {
+        let j = cum.partition_point(|&c| c < cum[k] + GRADE_SPAN_M);
+        j < p.len() && (p[j][2] - p[k][2]).abs() >= STEEP_GRADE * (cum[j] - cum[k])
+    };
+    for (s, _) in runs(route, &cum, 0.0, steep) {
+        if s > 0 {
+            out.push(point(s, Event::SteepGrade));
         }
     }
     let z_at = |along: f32| -> Option<f32> {
@@ -1364,7 +1379,7 @@ impl Guide {
             }
             let stages = match c.event {
                 Event::SharpCurve => (self.stages.curve, false),
-                Event::RedLightCamera | Event::Toll => (self.stages.context, false),
+                Event::RedLightCamera | Event::Toll | Event::SteepGrade => (self.stages.context, false),
                 _ => (self.stages.context, true),
             };
             out.extend(self.due(
