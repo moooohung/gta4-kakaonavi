@@ -1250,6 +1250,34 @@ fn a_turn_announced_before_a_detour_is_announced_again_after_the_reroute() {
 }
 
 #[test]
+fn a_turn_cue_is_not_repeated_when_the_game_recalculates_the_same_route() {
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 300.0)]);
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..40_000).step_by(TICK_MS as usize) {
+        let shown = match (26_000..27_000).contains(&t) {
+            true => RouteState::Calculating { dest: route.dest },
+            false => RouteState::Ready(trimmed(&route, (along / STEP_M) as usize)),
+        };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, along, 0.0],
+            heading_deg: 0.0,
+            speed: 12.0,
+            route: shown,
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
+        along = (along + 12.0 * TICK_MS as f32 / 1000.0).min(390.0);
+    }
+    let turn_cues = said.iter().filter(|s| s.1 == Event::TurnLeft && s.2.is_none()).count();
+    assert_eq!(turn_cues, 1, "{said:?}");
+}
+
+#[test]
 fn a_turn_cue_cuts_a_long_recompute_cue() {
     // From a GTA 6 run: a 9.9 s recompute cue played to its end while three left-turn cues went late.
     let route = build(&[leg(0.0, 120.0), turn(90.0, 300.0)]);
