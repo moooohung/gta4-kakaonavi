@@ -1,16 +1,17 @@
 //! Test runs only: a course driven through the game's own script commands (natives.rs), as the GTA IV port's
-//! autotest drove its runs. The player gets a car: one spawned on the road nearest it, or the car it last drove,
-//! beside which it is put. It is seated at the wheel; once the player is seen driving that car, the map waypoint
-//! is set and the car gets the road-following drive task to it. A command that returns was only called: every
-//! step is checked by reading the game (the player's position, GPS slot 0, the car, its model and driver seat, the
-//! car's way along the route) and logged as a `COURSE` line. From the hook's install the test pad holds nothing
-//! ([`active`]); only a course whose two drive tasks both leave the car standing hands the player to the pad's
-//! Auto Drive (autodrive.rs). Any other end keeps the pad off for the run, since a job that did not finish in time
-//! may still act on the player later.
+//! autotest drove its runs. The player gets a car: one spawned at a given spot (the player is put beside it
+//! first) or on the road nearest it, or the car it last drove, beside which it is put. It is seated at the
+//! wheel; once the player is seen driving that car, the map waypoint is set and the car gets the road-following
+//! drive task to it. A command that returns was only called: every step is checked by reading the game (the
+//! player's position, GPS slot 0, the car, its model and driver seat, the car's way along the route) and logged as
+//! a `COURSE` line, and the course ends with one `COURSE … verdict:` line. From the hook's install the test pad
+//! holds nothing ([`active`]); only a course whose two drive tasks both leave the car standing hands the player to
+//! the pad's Auto Drive (autodrive.rs). Any other end keeps the pad off for the run, since a job that did not
+//! finish in time may still act on the player later.
 
 use crate::gps::{self, Slot};
 use crate::mem::Image;
-use crate::natives::{self, DEFAULT_DRIVING_STYLE, SEAT_DRIVER, ScriptRef};
+use crate::natives::{self, DEFAULT_DRIVING_STYLE, SEAT_DRIVER, ScriptRef, Spawned};
 use crate::offsets::path::ROAD_CLASSES;
 use crate::world::{self, Node, Player, Vehicle};
 use pqpnavi_core::guide::{V3, dist2d};
@@ -38,6 +39,8 @@ pub struct Course {
     pub speed: f32,
     /// The model name of the car to spawn for the drive, instead of the car the player last drove.
     pub spawn: Option<String>,
+    /// Where the car is spawned and its heading in degrees; else on the road nearest the player.
+    pub spawn_at: Option<(V3, f32)>,
 }
 
 const DEFAULT_SPEED: f32 = 15.0;
@@ -45,6 +48,8 @@ const DEFAULT_SPEED: f32 = 15.0;
 const START_AFTER: Duration = Duration::from_secs(10);
 const JOB_TIMEOUT: Duration = Duration::from_secs(15);
 const TELEPORT_WITHIN: Duration = Duration::from_secs(5);
+/// After a teleport, the world around the new spot streams in this long before a car is spawned there.
+const STREAM_AFTER_TELEPORT: Duration = Duration::from_secs(5);
 const ROUTE_WITHIN: Duration = Duration::from_secs(15);
 const SEATED_WITHIN: Duration = Duration::from_secs(20);
 /// gta6master's bound for a whole spawn (docs/gta6-natives.md 5).
@@ -53,13 +58,18 @@ const SPAWN_WITHIN: Duration = Duration::from_secs(20);
 const NEAR_M: f32 = 10.0;
 /// Beside the driver's door, to the car's left.
 const BESIDE_CAR_M: f32 = 2.5;
+/// Where the player waits for a car spawned at a given spot: this far to its left, clear of the placement.
+const BESIDE_SPAWN_M: f32 = 4.0;
 /// How far from the player a road node for the spawn may be.
 const ROAD_WITHIN_M: f32 = 150.0;
-/// The car the player drives is the spawned one only within this of the spawn point (the request lets the game
-/// place it within 3 m).
+/// The spawned car stands within this of the spawn point horizontally (the request lets the game place it within
+/// 3 m) and within `SPAWN_NEAR_Z_M` vertically (the game puts it on the ground).
 const SPAWN_NEAR_M: f32 = 5.0;
+const SPAWN_NEAR_Z_M: f32 = 3.0;
 /// The drive task's stop range, and when the course counts the car as arrived.
 const ARRIVE_M: f32 = 15.0;
+/// The drive counts as on the route when 90% of its samples are within this of the GPS route as it stood.
+const ON_ROUTE_P90_M: f32 = 8.0;
 /// A route to the same destination counts as computed anew when it gains points or its remaining length grows
 /// by more than this (on the 03:02 drive it never grew by more than 5 m without a recalculation, evidence 7.6).
 const REROUTE_M: f32 = 5.0;
@@ -89,8 +99,9 @@ fn numbers<const N: usize>(text: &str) -> Option<[f32; N]> {
 impl Course {
     /// The course in `PqpNavi.test.ini`, read through `get`: `teleport=car` or `teleport=x,y,z[,heading]`,
     /// `waypoint=x,y,z`, `drive=0|1` (1 needs a waypoint), `drive_speed=m/s`, `spawn=<model name>` (needs
-    /// `drive=1`; not with `teleport=car`). None when it has none of these; an error for any value that is not one
-    /// of these, numbers included that are not finite.
+    /// `drive=1`; not with `teleport=car`), `spawn_at=x,y,z,heading` (needs `spawn`; not with `teleport`). None
+    /// when it has none of these; an error for any value that is not one of these, numbers included that are not
+    /// finite.
     pub fn parse<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Result<Option<Course>, String> {
         let teleport = match get("teleport") {
             None => None,
@@ -130,14 +141,35 @@ impl Course {
         if spawn.is_some() && teleport == Some(Teleport::BesideLastCar) {
             return Err("teleport=car and spawn both choose the car".to_owned());
         }
+        let spawn_at = match get("spawn_at") {
+            None => None,
+            Some(v) => {
+                let [x, y, z, heading] =
+                    numbers::<4>(v).ok_or_else(|| format!("spawn_at={v}: not finite x,y,z,heading"))?;
+                Some(([x, y, z], heading))
+            }
+        };
+        if spawn_at.is_some() && spawn.is_none() {
+            return Err("spawn_at needs spawn=<model name>".to_owned());
+        }
+        if spawn_at.is_some() && teleport.is_some() {
+            return Err("spawn_at puts the player beside the spawn point; teleport would move it elsewhere".to_owned());
+        }
         Ok((teleport.is_some() || waypoint.is_some() || drive).then_some(Course {
             teleport,
             waypoint,
             drive,
             speed,
             spawn,
+            spawn_at,
         }))
     }
+}
+
+/// The right-hand vector of a heading (degrees, 0 facing +y, counter-clockwise).
+fn right_of(heading: f32) -> [f32; 2] {
+    let h = heading.to_radians();
+    [h.cos(), h.sin()]
 }
 
 /// Where `Teleport::BesideLastCar` puts the player: beside the driver's door, facing the car's way.
@@ -145,6 +177,12 @@ fn beside(car: &Vehicle) -> (V3, f32) {
     let right = car.axes[0];
     let pos = [car.pos[0] - right[0] * BESIDE_CAR_M, car.pos[1] - right[1] * BESIDE_CAR_M, car.pos[2] + 0.5];
     (pos, world::heading_deg(car.axes[1]))
+}
+
+/// Where the player waits for a car spawned at `at` facing `heading`: `BESIDE_SPAWN_M` to its left, 1 m up.
+fn beside_spawn(at: V3, heading: f32) -> (V3, f32) {
+    let r = right_of(heading);
+    ([at[0] - r[0] * BESIDE_SPAWN_M, at[1] - r[1] * BESIDE_SPAWN_M, at[2] + 1.0], heading)
 }
 
 /// Where a spawned car goes: the road node nearest `near` in its region (one of `ROAD_CLASSES`, within
@@ -170,22 +208,40 @@ fn off_route(points: &[V3], p: V3) -> Option<f32> {
     points.windows(2).map(|w| gps::segment_dist(w[0], w[1], p)).min_by(f32::total_cmp)
 }
 
-/// The median, 90th percentile and largest of `v`, for the log.
-fn spread(v: &[f32]) -> String {
+/// The median, 90th percentile and largest of `v`; None without samples.
+fn spread(v: &[f32]) -> Option<[f32; 3]> {
     let mut s = v.to_vec();
     s.sort_by(f32::total_cmp);
-    let Some(&max) = s.last() else { return "no samples".to_owned() };
+    let max = *s.last()?;
     let q = |f: f32| s[((s.len() - 1) as f32 * f).round() as usize];
-    format!("median {:.1} m, p90 {:.1} m, max {max:.1} m over {} samples", q(0.5), q(0.9), s.len())
+    Some([q(0.5), q(0.9), max])
 }
 
-/// Whether `player` drives a car, the one with guid `car` or any when None: that car, what the player does
-/// instead, or None when this sample's driver seat cannot be read.
-fn driving(img: &Image, player: &Player, car: Option<u32>) -> Option<Result<Vehicle, String>> {
+fn spread_text(v: &[f32]) -> String {
+    spread(v).map_or("no samples".to_owned(), |[median, p90, max]| {
+        format!("median {median:.1} m, p90 {p90:.1} m, max {max:.1} m over {} samples", v.len())
+    })
+}
+
+/// Whether the car kept to the GPS route: samples exist and 90% of them are within `ON_ROUTE_P90_M`.
+fn on_route(off: &[f32]) -> bool {
+    spread(off).is_some_and(|[_, p90, _]| p90 <= ON_ROUTE_P90_M)
+}
+
+/// A course passes only when the car both arrived and kept to the route.
+fn course_passes(arrived: bool, off: &[f32]) -> bool {
+    arrived && on_route(off)
+}
+
+fn pass(ok: bool) -> &'static str {
+    if ok { "PASS" } else { "FAIL" }
+}
+
+/// Whether `player` drives the car with guid `car`: that car, what the player does instead, or None when this
+/// sample's driver seat cannot be read.
+fn driving(img: &Image, player: &Player, car: u32) -> Option<Result<Vehicle, String>> {
     let Some(v) = &player.vehicle else { return Some(Err("on foot".to_owned())) };
-    if let Some(car) = car
-        && v.guid != car
-    {
+    if v.guid != car {
         return Some(Err(format!("in car {:08X}, not {car:08X}", v.guid)));
     }
     Some(match world::driver(img, v.guid)? {
@@ -258,12 +314,14 @@ pub fn install(img: &Image) -> bool {
     r.is_ok()
 }
 
-/// Runs `course` on a thread of its own, starting `START_AFTER` from now (the player has just appeared).
+/// Runs `course` on a thread of its own, starting `START_AFTER` from now (the player has just appeared), and logs
+/// its verdict.
 pub fn start(img: Image, course: Course, stop: &'static AtomicBool) {
     std::thread::spawn(move || {
         let clock = Clock { start: Instant::now(), stop };
         if clock.sleep(START_AFTER) {
-            run(&img, &course, &clock);
+            let ok = run(&img, &course, &clock);
+            log!("COURSE {} verdict: course {}", clock.at(), pass(ok));
         }
     });
 }
@@ -301,36 +359,114 @@ fn check_waypoint(img: &Image, clock: &Clock, w: V3) -> Option<Slot> {
     Some(s)
 }
 
-/// Spawns a car of model `name` on the road nearest the player: its reference, the spawn point and heading asked
-/// for, and the model key. None, logged, when no car was made.
-fn spawn(img: &Image, clock: &Clock, name: &str) -> Option<(ScriptRef, V3, f32, u64)> {
+/// Logs whether the player got to `target` from `from`; true when it did.
+fn check_teleport(img: &Image, clock: &Clock, from: V3, target: V3) -> bool {
+    let start = dist3d(from, target);
+    let near =
+        clock.wait_for(TELEPORT_WITHIN, || world::player(img).map(|p| p.pos).filter(|p| dist3d(*p, target) <= NEAR_M));
+    match near {
+        Some((p, after)) if start > NEAR_M => {
+            log!(
+                "COURSE {} teleport verified: player at {}, {:.1} m from the target, moved {:.1} m from {} after {} ms",
+                clock.at(),
+                v3(p),
+                dist3d(p, target),
+                dist3d(p, from),
+                v3(from),
+                after.as_millis()
+            );
+            true
+        }
+        Some((p, _)) => {
+            log!(
+                "COURSE {} teleport NOT shown: the player started {start:.1} m from the target; now at {}, moved {:.1} m",
+                clock.at(),
+                v3(p),
+                dist3d(p, from)
+            );
+            false
+        }
+        None => {
+            let now = world::player(img).map(|p| p.pos);
+            log!(
+                "COURSE {} teleport NOT verified after {} s: player at {}, {} m from the target, moved {} m",
+                clock.at(),
+                TELEPORT_WITHIN.as_secs(),
+                now.map_or("?".to_owned(), v3),
+                now.map_or("?".to_owned(), |p| format!("{:.1}", dist3d(p, target))),
+                now.map_or("?".to_owned(), |p| format!("{:.1}", dist3d(p, from)))
+            );
+            false
+        }
+    }
+}
+
+/// A car the course spawned: the spawn result, the car's guid, the spot and heading asked for, the model key.
+struct SpawnedCar {
+    spawned: Spawned,
+    guid: u32,
+    at: V3,
+    heading: f32,
+    key: u64,
+}
+
+/// Spawns a car of model `name` at `spot` (position and heading), else on the road nearest the player. None,
+/// logged, when no car was made or its entity cannot be read.
+fn spawn(img: &Image, clock: &Clock, name: &str, spot: Option<(V3, f32)>) -> Option<SpawnedCar> {
     let Some(near) = world::player(img).map(|p| p.pos) else {
-        log!("COURSE {} spawn: the player cannot be read; course ends", clock.at());
-        return None;
-    };
-    let Some((at, heading, node)) = road_spot(img, near) else {
-        log!(
-            "COURSE {} spawn: no road node (class {ROAD_CLASSES:?}) within {ROAD_WITHIN_M} m of the player at {}; course ends",
-            clock.at(),
-            v3(near)
-        );
+        log!("COURSE {} spawn: the player cannot be read", clock.at());
         return None;
     };
     let key = natives::model_key(name);
-    log!(
-        "COURSE {} spawn {name} (key {key:016X}) on road node {:08X} class {} flags {:08X}, {:.1} m from the player at {}: at {} heading {heading:.0}",
-        clock.at(),
-        node.addr,
-        node.class,
-        node.flags,
-        dist2d(node.pos, near),
-        v3(near),
-        v3(at)
-    );
+    let (at, heading) = match spot {
+        Some(spot) => {
+            log!(
+                "COURSE {} spawn {name} (key {key:016X}) at the given spot {} heading {:.0}, {:.1} m from the player at {}",
+                clock.at(),
+                v3(spot.0),
+                spot.1,
+                dist2d(spot.0, near),
+                v3(near)
+            );
+            spot
+        }
+        None => {
+            let Some((at, heading, node)) = road_spot(img, near) else {
+                log!(
+                    "COURSE {} spawn: no road node (class {ROAD_CLASSES:?}) within {ROAD_WITHIN_M} m of the player at {}",
+                    clock.at(),
+                    v3(near)
+                );
+                return None;
+            };
+            log!(
+                "COURSE {} spawn {name} (key {key:016X}) on road node {:08X} class {} flags {:08X}, {:.1} m from the player at {}: at {} heading {heading:.0}",
+                clock.at(),
+                node.addr,
+                node.class,
+                node.flags,
+                dist2d(node.pos, near),
+                v3(near),
+                v3(at)
+            );
+            (at, heading)
+        }
+    };
     match natives::spawn_vehicle(img, key, at, heading.to_radians(), SPAWN_WITHIN) {
-        Ok(car) => {
-            log!("COURSE {} called: spawn_vehicle returned {:X?}", clock.at(), car.0);
-            Some((car, at, heading, key))
+        Ok(spawned) => {
+            let Some(car) = world::vehicle(img, spawned.entity) else {
+                log!("COURSE {} spawn_vehicle returned entity {:X} that cannot be read", clock.at(), spawned.entity);
+                return None;
+            };
+            log!(
+                "COURSE {} called: spawn_vehicle returned {:X?}, entity {:X} guid {:08X} at {}",
+                clock.at(),
+                spawned.vehicle.0,
+                spawned.entity,
+                car.guid,
+                v3(car.pos)
+            );
+            Some(SpawnedCar { spawned, guid: car.guid, at, heading, key })
         }
         Err(e) => {
             let nearest =
@@ -345,14 +481,19 @@ fn spawn(img: &Image, clock: &Clock, name: &str) -> Option<(ScriptRef, V3, f32, 
                         shown.join("; ")
                     )
                 });
-            log!("COURSE {} spawn failed: {e}; {nearest}; course ends", clock.at());
+            log!("COURSE {} spawn failed: {e}; {nearest}", clock.at());
             None
         }
     }
 }
 
-fn run(img: &Image, course: &Course, clock: &Clock) {
-    let Some(player) = world::player(img) else { return log!("COURSE {} no player; course not run", clock.at()) };
+/// Runs the course; true when every step it asks for is verified, and for a drive, when the car arrived on the
+/// route.
+fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
+    let Some(player) = world::player(img) else {
+        log!("COURSE {} no player; course not run", clock.at());
+        return false;
+    };
     let last_car = world::last_vehicle(img, player.guid);
     log!(
         "COURSE {} start: {course:?}; player {:08X} at {}{}; last car (memory) {}",
@@ -362,13 +503,16 @@ fn run(img: &Image, course: &Course, clock: &Clock) {
         player.vehicle.as_ref().map_or(String::new(), |v| format!(" in car {:08X}", v.guid)),
         last_car.as_ref().map_or("none".to_owned(), |c| format!("{:08X} at {}", c.guid, v3(c.pos)))
     );
-    let teleport = match course.teleport {
-        None => None,
-        Some(Teleport::At { pos, heading }) => Some((pos, heading)),
-        Some(Teleport::BesideLastCar) => match &last_car {
+    let mut ok = true;
+    let teleport = match (course.teleport, course.spawn_at) {
+        (_, Some((at, heading))) => Some(beside_spawn(at, heading)),
+        (None, None) => None,
+        (Some(Teleport::At { pos, heading }), None) => Some((pos, heading)),
+        (Some(Teleport::BesideLastCar), None) => match &last_car {
             Some(car) => Some(beside(car)),
             None => {
                 log!("COURSE {} teleport=car: the player has no last car; not moved", clock.at());
+                ok = false;
                 None
             }
         },
@@ -401,7 +545,10 @@ fn run(img: &Image, course: &Course, clock: &Clock) {
     .and_then(|r| r);
     let (ped, last_ref) = match called {
         Ok(refs) => refs,
-        Err(e) => return log!("COURSE {} first job failed: {e}; course ends", clock.at()),
+        Err(e) => {
+            log!("COURSE {} first job failed: {e}; course ends", clock.at());
+            return false;
+        }
     };
     log!(
         "COURSE {} called: ped={:X?} last car={:X?}{}{}{}",
@@ -414,62 +561,44 @@ fn run(img: &Image, course: &Course, clock: &Clock) {
     );
 
     if let Some((target, _)) = teleport {
-        let from = dist3d(player.pos, target);
-        let near = clock
-            .wait_for(TELEPORT_WITHIN, || world::player(img).map(|p| p.pos).filter(|p| dist3d(*p, target) <= NEAR_M));
-        match near {
-            Some((p, after)) if from > NEAR_M => log!(
-                "COURSE {} teleport verified: player at {}, {:.1} m from the target, moved {:.1} m from {} after {} ms",
-                clock.at(),
-                v3(p),
-                dist3d(p, target),
-                dist3d(p, player.pos),
-                v3(player.pos),
-                after.as_millis()
-            ),
-            Some((p, _)) => log!(
-                "COURSE {} teleport NOT shown: the player started {from:.1} m from the target; now at {}, moved {:.1} m",
-                clock.at(),
-                v3(p),
-                dist3d(p, player.pos)
-            ),
-            None => {
-                let now = world::player(img).map(|p| p.pos);
-                log!(
-                    "COURSE {} teleport NOT verified after {} s: player at {}, {} m from the target, moved {} m",
-                    clock.at(),
-                    TELEPORT_WITHIN.as_secs(),
-                    now.map_or("?".to_owned(), v3),
-                    now.map_or("?".to_owned(), |p| format!("{:.1}", dist3d(p, target))),
-                    now.map_or("?".to_owned(), |p| format!("{:.1}", dist3d(p, player.pos)))
-                )
-            }
-        }
+        ok &= check_teleport(img, clock, player.pos, target);
     }
-
     if let Some(w) = waypoint_now {
-        check_waypoint(img, clock, w);
+        ok &= check_waypoint(img, clock, w).is_some();
     }
     let (true, Some(to)) = (course.drive, course.waypoint) else {
-        return log!("COURSE {} done (no drive)", clock.at());
+        log!("COURSE {} done (no drive)", clock.at());
+        return ok;
     };
+    if !ok {
+        log!("COURSE {} course ends before the drive: a step was not verified", clock.at());
+        return false;
+    }
 
-    let (car, want, spawned) = match &course.spawn {
-        Some(name) => match spawn(img, clock, name) {
-            Some((car, at, heading, key)) => (car, None, Some((at, heading, key))),
-            None => return,
-        },
+    let (car, guid, spawned) = match &course.spawn {
+        Some(name) => {
+            if course.spawn_at.is_some() && !clock.sleep(STREAM_AFTER_TELEPORT) {
+                return false;
+            }
+            let Some(s) = spawn(img, clock, name, course.spawn_at) else {
+                log!("COURSE {} course ends: no car", clock.at());
+                return false;
+            };
+            (s.spawned.vehicle, s.guid, Some(s))
+        }
         None => match &last_car {
-            Some(c) if last_ref != ScriptRef::default() => (last_ref, Some(c.guid), None),
+            Some(c) if last_ref != ScriptRef::default() => (last_ref, c.guid, None),
             Some(c) => {
-                return log!(
+                log!(
                     "COURSE {} GET_PLAYERS_LAST_VEHICLE returned none though memory holds car {:08X}; no seat, no drive",
                     clock.at(),
                     c.guid
                 );
+                return false;
             }
             None => {
-                return log!("COURSE {} drive=1: the player has no last car in memory; no seat, no drive", clock.at());
+                log!("COURSE {} drive=1: the player has no last car in memory; no seat, no drive", clock.at());
+                return false;
             }
         },
     };
@@ -488,13 +617,16 @@ fn run(img: &Image, course: &Course, clock: &Clock) {
             clock.at(),
             if protect { ", SET_ENTITY_INVINCIBLE car" } else { "" }
         ),
-        Err(e) => return log!("COURSE {} seat job failed: {e}; course ends", clock.at()),
+        Err(e) => {
+            log!("COURSE {} seat job failed: {e}; course ends", clock.at());
+            return false;
+        }
     }
 
     let mut last = "not read".to_owned();
     let seated = clock.wait_for(SEATED_WITHIN, || {
         let p = world::player(img)?;
-        match driving(img, &p, want) {
+        match driving(img, &p, guid) {
             Some(Ok(v)) => Some(v),
             Some(Err(why)) => {
                 last = why;
@@ -509,57 +641,62 @@ fn run(img: &Image, course: &Course, clock: &Clock) {
         }
     });
     let Some((in_car, after)) = seated else {
-        return log!(
-            "COURSE {} seat NOT verified: the player drives no {} after {} s ({last})",
+        log!(
+            "COURSE {} seat NOT verified: the player does not drive car {guid:08X} after {} s ({last})",
             clock.at(),
-            want.map_or("car".to_owned(), |g| format!("car {g:08X}")),
             SEATED_WITHIN.as_secs()
         );
+        return false;
     };
     log!(
-        "COURSE {} seat verified: the player drives car {:08X} at {} heading {:.0} after {} ms; slot0 {}",
+        "COURSE {} seat verified: the player drives car {guid:08X} at {} heading {:.0} after {} ms; slot0 {}",
         clock.at(),
-        in_car.guid,
         v3(in_car.pos),
         world::heading_deg(in_car.axes[1]),
         after.as_millis(),
         slot0(img)
     );
-    if let Some((at, heading, key)) = spawned {
-        let off = dist2d(in_car.pos, at);
+    if let Some(s) = spawned {
+        let off = dist2d(in_car.pos, s.at);
+        let up = (in_car.pos[2] - s.at[2]).abs();
         let model = world::model_key(in_car.ptr);
-        let was_last = last_car.as_ref().is_some_and(|c| c.guid == in_car.guid);
-        let ok = off <= SPAWN_NEAR_M && model == Some(key) && !was_last;
+        let placed = off <= SPAWN_NEAR_M && up <= SPAWN_NEAR_Z_M && model == Some(s.key);
         log!(
-            "COURSE {} spawn {}: car {:08X} is {off:.1} m from the spawn point (z {:.1} for {:.1}), model key {} (asked {key:016X}){}, heading {:.0} (asked {heading:.0})",
+            "COURSE {} spawn {}: car {guid:08X} (the spawned entity) is {off:.1} m from the spawn point and {up:.1} m off its height (z {:.1} for {:.1}), model key {} (asked {:016X}), heading {:.0} (asked {:.0})",
             clock.at(),
-            if ok { "verified" } else { "NOT confirmed" },
-            in_car.guid,
+            if placed { "verified" } else { "NOT confirmed" },
             in_car.pos[2],
-            at[2],
+            s.at[2],
             model.map_or("unreadable".to_owned(), |m| format!("{m:016X}")),
-            if was_last { ", the player's last car before the spawn" } else { "" },
-            world::heading_deg(in_car.axes[1])
+            s.key,
+            world::heading_deg(in_car.axes[1]),
+            s.heading
         );
-        if !ok {
-            return log!("COURSE {} course ends: the car driven is not shown to be the spawned one", clock.at());
+        if !placed {
+            log!("COURSE {} course ends: the spawned car is not where or what was asked", clock.at());
+            return false;
         }
     }
 
     match natives::run(move |t| t.set_waypoint(to), JOB_TIMEOUT) {
         Ok(()) => log!("COURSE {} called: SET_WAYPOINT {}", clock.at(), v3(to)),
-        Err(e) => return log!("COURSE {} waypoint job failed: {e}; course ends", clock.at()),
+        Err(e) => {
+            log!("COURSE {} waypoint job failed: {e}; course ends", clock.at());
+            return false;
+        }
     }
-    if let Some(s) = check_waypoint(img, clock, to) {
-        let car_now = world::player(img).and_then(|p| p.vehicle).map_or(in_car.pos, |v| v.pos);
-        log!(
-            "COURSE {} route start: first point {:.1} m from the car, the car {} m off the route",
-            clock.at(),
-            dist2d(s.points[0], car_now),
-            off_route(&s.points, car_now).map_or("?".to_owned(), |d| format!("{d:.1}"))
-        );
-    }
-    drive(img, clock, (ped, car, in_car.guid), to, course.speed);
+    let Some(route) = check_waypoint(img, clock, to) else {
+        log!("COURSE {} course ends: no route to drive", clock.at());
+        return false;
+    };
+    let car_now = world::player(img).and_then(|p| p.vehicle).map_or(in_car.pos, |v| v.pos);
+    log!(
+        "COURSE {} route start: first point {:.1} m from the car, the car {} m off the route",
+        clock.at(),
+        dist2d(route.points[0], car_now),
+        off_route(&route.points, car_now).map_or("?".to_owned(), |d| format!("{d:.1}"))
+    );
+    drive(img, clock, (ped, car, guid), to, course.speed)
 }
 
 /// GPS slot 0's route to `to` as it stands, in driving order.
@@ -571,122 +708,122 @@ fn route_to(img: &Image, to: V3) -> Option<Slot> {
 
 /// Gives the road-following drive task, then watches the car until it arrives, stalls twice, the player stops
 /// driving it or `DRIVE_LIMIT` passes, measuring each second how far it keeps from GPS slot 0's route to `to` as
-/// it stands then, and logging when the game computes that route anew. `who` is the ped and car references and
-/// the car's guid.
-fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, speed: f32) {
+/// it stands then, and logging when the game computes that route anew. Logs the arrival and on-route verdicts;
+/// true when both pass. `who` is the ped and car references and the car's guid.
+fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, speed: f32) -> bool {
     let (ped, car, guid) = who;
     let task = move |t: &natives::OnScriptThread| {
         t.task_vehicle_drive_to_coord(ped, car, to, speed, DEFAULT_DRIVING_STYLE, ARRIVE_M);
     };
-    match natives::run(task, JOB_TIMEOUT) {
-        Ok(()) => log!("COURSE {} called: TASK_VEHICLE_DRIVE_TO_COORD to {} at {speed} m/s", clock.at(), v3(to)),
-        Err(e) => return log!("COURSE {} drive task failed: {e}; course ends", clock.at()),
-    }
-    let start = Instant::now();
-    let mut wandered = false;
-    let mut unread = 0u32;
-    let mut samples: Vec<(Instant, V3)> = Vec::new();
     let mut off: Vec<f32> = Vec::new();
-    let mut no_route = 0u32;
-    let mut was: Option<(usize, f32)> = route_to(img, to).map(|s| (s.points.len(), s.remaining_m));
-    let mut reported = Instant::now();
-    let summary = |off: &[f32], unread: u32, no_route: u32| {
-        format!("off the route: {}; {no_route} samples without a route; {unread} unreadable samples", spread(off))
+    let (mut unread, mut no_route) = (0u32, 0u32);
+    let start = Instant::now();
+    let arrival: Result<f32, String> = match natives::run(task, JOB_TIMEOUT) {
+        Err(e) => Err(format!("the drive task failed: {e}")),
+        Ok(()) => {
+            log!("COURSE {} called: TASK_VEHICLE_DRIVE_TO_COORD to {} at {speed} m/s", clock.at(), v3(to));
+            let mut wandered = false;
+            let mut samples: Vec<(Instant, V3)> = Vec::new();
+            let mut was: Option<(usize, f32)> = route_to(img, to).map(|s| (s.points.len(), s.remaining_m));
+            let mut reported = Instant::now();
+            loop {
+                if start.elapsed() >= DRIVE_LIMIT {
+                    break Err(format!("not there after {} s", start.elapsed().as_secs()));
+                }
+                if !clock.sleep(Duration::from_secs(1)) {
+                    break Err("the game is stopping".to_owned());
+                }
+                // A sample that cannot be read whole is not the player leaving the car.
+                let Some(p) = world::player(img) else {
+                    unread += 1;
+                    continue;
+                };
+                let pos = match driving(img, &p, guid) {
+                    None => {
+                        unread += 1;
+                        continue;
+                    }
+                    Some(Err(why)) => break Err(format!("the player stopped driving car {guid:08X} ({why})")),
+                    Some(Ok(v)) => v.pos,
+                };
+                let now = Instant::now();
+                samples.push((now, pos));
+                let route = route_to(img, to);
+                if let (Some(s), Some((n, rem))) = (&route, was)
+                    && (s.points.len() > n || s.remaining_m > rem + REROUTE_M)
+                {
+                    log!(
+                        "COURSE {} GPS rerouted: points {n} -> {}, remaining {rem:.0} -> {:.0} m, first {}",
+                        clock.at(),
+                        s.points.len(),
+                        s.remaining_m,
+                        v3(s.points[0])
+                    );
+                }
+                if let Some(s) = &route {
+                    was = Some((s.points.len(), s.remaining_m));
+                }
+                let away = route.and_then(|s| off_route(&s.points, pos));
+                match away {
+                    Some(d) => off.push(d),
+                    None => no_route += 1,
+                }
+                let left = dist2d(pos, to);
+                if left <= ARRIVE_M {
+                    break Ok(left);
+                }
+                let speed_now = samples
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .map_or(0.0, |(t, p)| dist2d(pos, *p) / now.duration_since(*t).as_secs_f32());
+                if reported.elapsed() >= REPORT_EVERY {
+                    reported = now;
+                    log!(
+                        "COURSE {} driving: car at {} speed {speed_now:.1} m/s, {left:.0} m to target, {} m off the route",
+                        clock.at(),
+                        v3(pos),
+                        away.map_or("?".to_owned(), |d| format!("{d:.1}"))
+                    );
+                }
+                let Some(&(_, then)) = samples.iter().find(|(t, _)| now.duration_since(*t) <= STALL) else { continue };
+                if now.duration_since(samples[0].0) < STALL || dist2d(pos, then) >= STALL_M {
+                    continue;
+                }
+                if wandered {
+                    ACTIVE.store(false, Ordering::Release);
+                    break Err("the car stood still under both drive tasks; the test pad's Auto Drive may take over"
+                        .to_owned());
+                }
+                wandered = true;
+                samples.clear();
+                let wander = move |t: &natives::OnScriptThread| {
+                    t.task_vehicle_drive_wander(ped, car, speed, DEFAULT_DRIVING_STYLE);
+                };
+                match natives::run(wander, JOB_TIMEOUT) {
+                    Ok(()) => log!(
+                        "COURSE {} the car moved under {STALL_M} m in {} s; called TASK_VEHICLE_DRIVE_WANDER",
+                        clock.at(),
+                        STALL.as_secs()
+                    ),
+                    Err(e) => break Err(format!("the wander task failed: {e}")),
+                }
+            }
+        }
     };
-    while start.elapsed() < DRIVE_LIMIT && clock.sleep(Duration::from_secs(1)) {
-        // A sample that cannot be read whole is not the player leaving the car.
-        let Some(p) = world::player(img) else {
-            unread += 1;
-            continue;
-        };
-        let pos = match driving(img, &p, Some(guid)) {
-            None => {
-                unread += 1;
-                continue;
-            }
-            Some(Err(why)) => {
-                return log!(
-                    "COURSE {} the player stopped driving car {guid:08X} ({why}); course ends; {}",
-                    clock.at(),
-                    summary(&off, unread, no_route)
-                );
-            }
-            Some(Ok(v)) => v.pos,
-        };
-        let now = Instant::now();
-        samples.push((now, pos));
-        let route = route_to(img, to);
-        if let (Some(s), Some((n, rem))) = (&route, was)
-            && (s.points.len() > n || s.remaining_m > rem + REROUTE_M)
-        {
-            log!(
-                "COURSE {} GPS rerouted: points {n} -> {}, remaining {rem:.0} -> {:.0} m, first {}",
-                clock.at(),
-                s.points.len(),
-                s.remaining_m,
-                v3(s.points[0])
-            );
-        }
-        if let Some(s) = &route {
-            was = Some((s.points.len(), s.remaining_m));
-        }
-        let away = route.and_then(|s| off_route(&s.points, pos));
-        match away {
-            Some(d) => off.push(d),
-            None => no_route += 1,
-        }
-        let left = dist2d(pos, to);
-        if left <= ARRIVE_M {
-            return log!(
-                "COURSE {} drive verified: arrived {left:.1} m from the target after {} s; {}",
-                clock.at(),
-                start.elapsed().as_secs(),
-                summary(&off, unread, no_route)
-            );
-        }
-        let speed_now =
-            samples.iter().rev().nth(1).map_or(0.0, |(t, p)| dist2d(pos, *p) / now.duration_since(*t).as_secs_f32());
-        if reported.elapsed() >= REPORT_EVERY {
-            reported = now;
-            log!(
-                "COURSE {} driving: car at {} speed {speed_now:.1} m/s, {left:.0} m to target, {} m off the route",
-                clock.at(),
-                v3(pos),
-                away.map_or("?".to_owned(), |d| format!("{d:.1}"))
-            );
-        }
-        let Some(&(_, then)) = samples.iter().find(|(t, _)| now.duration_since(*t) <= STALL) else { continue };
-        if now.duration_since(samples[0].0) < STALL || dist2d(pos, then) >= STALL_M {
-            continue;
-        }
-        if wandered {
-            ACTIVE.store(false, Ordering::Release);
-            return log!(
-                "COURSE {} drive NOT verified: the car stood still under both drive tasks; course ends, the test pad's Auto Drive may take over; {}",
-                clock.at(),
-                summary(&off, unread, no_route)
-            );
-        }
-        wandered = true;
-        samples.clear();
-        let wander = move |t: &natives::OnScriptThread| {
-            t.task_vehicle_drive_wander(ped, car, speed, DEFAULT_DRIVING_STYLE);
-        };
-        match natives::run(wander, JOB_TIMEOUT) {
-            Ok(()) => log!(
-                "COURSE {} the car moved under {STALL_M} m in {} s; called TASK_VEHICLE_DRIVE_WANDER",
-                clock.at(),
-                STALL.as_secs()
-            ),
-            Err(e) => return log!("COURSE {} wander task failed: {e}; course ends", clock.at()),
-        }
-    }
+    let arrived = arrival.is_ok();
     log!(
-        "COURSE {} drive ended without arriving after {} s; {}",
+        "COURSE {} verdict: arrival {} ({}); on-route {} ({}; pass at p90 <= {ON_ROUTE_P90_M} m; {no_route} samples without a route, {unread} unreadable)",
         clock.at(),
-        start.elapsed().as_secs(),
-        summary(&off, unread, no_route)
+        pass(arrived),
+        match &arrival {
+            Ok(left) => format!("{left:.1} m from the target after {} s", start.elapsed().as_secs()),
+            Err(why) => why.clone(),
+        },
+        pass(on_route(&off)),
+        spread_text(&off)
     );
+    course_passes(arrived, &off)
 }
 
 #[cfg(test)]
@@ -710,11 +847,16 @@ mod tests {
                 drive: true,
                 speed: 12.0,
                 spawn: None,
+                spawn_at: None,
             }))
         );
         assert_eq!(
             parse("spawn=yosemite\nwaypoint=1,2,3\ndrive=1").map(|c| c.and_then(|c| c.spawn)),
             Ok(Some("yosemite".to_owned()))
+        );
+        assert_eq!(
+            parse("spawn=yosemite\nspawn_at=4,5,6,90\nwaypoint=1,2,3\ndrive=1").map(|c| c.and_then(|c| c.spawn_at)),
+            Ok(Some(([4.0, 5.0, 6.0], 90.0)))
         );
         assert_eq!(
             parse("teleport=1,2,3,90").map(|c| c.and_then(|c| c.teleport)),
@@ -749,6 +891,10 @@ mod tests {
             "waypoint=1,2,3\ndrive=1\nspawn=../x",
             "waypoint=1,2,3\nspawn=yosemite",
             "teleport=car\nwaypoint=1,2,3\ndrive=1\nspawn=yosemite",
+            "waypoint=1,2,3\ndrive=1\nspawn_at=4,5,6,90",
+            "waypoint=1,2,3\ndrive=1\nspawn=yosemite\nspawn_at=4,5,6",
+            "waypoint=1,2,3\ndrive=1\nspawn=yosemite\nspawn_at=4,5,6,inf",
+            "waypoint=1,2,3\ndrive=1\nspawn=yosemite\nspawn_at=4,5,6,90\nteleport=7,8,9",
         ] {
             assert!(parse(ini).is_err(), "accepted: {ini:?}");
         }
@@ -761,6 +907,30 @@ mod tests {
         assert_eq!(off_route(&route, [12.0, 5.0, 0.0]), Some(2.0));
         assert_eq!(off_route(&route, [-4.0, 3.0, 0.0]), Some(5.0));
         assert_eq!(off_route(&route[..1], [0.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn a_course_passes_only_when_the_car_arrived_and_kept_to_the_route() {
+        // The 04:17 spawn run as its course measured it: arrived, but a median 65.9 m off its first route.
+        let far: Vec<f32> = (0..41).map(|i| if i < 4 { 5.0 } else { 65.9 }).collect();
+        assert!(!course_passes(true, &far));
+        // On the route: 10 samples, the 90th percentile 7.9 m.
+        let near = [1.0, 1.5, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.9, 30.0];
+        assert!(course_passes(true, &near));
+        assert!(!course_passes(false, &near));
+        // No sample against a route is no evidence the car kept to it.
+        assert!(!course_passes(true, &[]));
+        let wide = [1.0, 1.5, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.1, 30.0];
+        assert!(!course_passes(true, &wide));
+    }
+
+    #[test]
+    fn the_player_waits_left_of_a_car_spawned_at_a_spot() {
+        // Facing +y the car's left is -x; facing west (90) its left is -y.
+        let (p, h) = beside_spawn([10.0, 20.0, 3.0], 0.0);
+        assert_eq!((p, h), ([10.0 - BESIDE_SPAWN_M, 20.0, 4.0], 0.0));
+        let (p, _) = beside_spawn([10.0, 20.0, 3.0], 90.0);
+        assert!(dist2d(p, [10.0, 20.0 - BESIDE_SPAWN_M, 0.0]) < 1e-4, "{p:?}");
     }
 
     #[test]

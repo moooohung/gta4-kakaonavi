@@ -898,8 +898,16 @@ const SPAWN_MATCH_M: f32 = 5.0;
 const SPAWN_POLL: Duration = Duration::from_millis(100);
 const SPAWN_QUEUE_BUSY: Duration = Duration::from_millis(250);
 
+/// A vehicle `spawn_vehicle` made: its script reference, and its entity in the vehicle pool, so a caller can tell
+/// it from any other car by the entity's guid.
+#[derive(Clone, Copy, Debug)]
+pub struct Spawned {
+    pub vehicle: ScriptRef,
+    pub entity: usize,
+}
+
 /// Test runs: spawns a vehicle of `model` (a `model_key`) at `at`, facing `heading_rad` (radians, as gta6master
-/// found for the title's headings), through the title's own request path, and returns its script reference.
+/// found for the title's headings), through the title's own request path, and returns it.
 /// Requests the model, waits until it is loaded, submits one creation request (0x4ABE250), then waits for a new
 /// vehicle of that model within `SPAWN_MATCH_M` of `at` in the vehicle pool. Blocks the calling thread, never the
 /// script thread; `timeout` bounds the whole spawn. Two such vehicles at once make the result ambiguous, which is
@@ -914,7 +922,7 @@ pub fn spawn_vehicle(
     at: [f32; 3],
     heading_rad: f32,
     timeout: Duration,
-) -> Result<ScriptRef, String> {
+) -> Result<Spawned, String> {
     install(image)?;
     verify_code(image, CREATE_VEHICLE_REQUEST)?;
     verify_code(image, MAKE_SCRIPT_REF)?;
@@ -969,10 +977,11 @@ pub fn spawn_vehicle(
                     pool.new_vehicles_near(&before, model, at).ok_or("the vehicle pool slots could not be read")?;
                 match new[..] {
                     [(slot, state)] if pool.holds(slot, state, model) => {
-                        let vehicle = t.script_ref(pool.entity(slot));
+                        let entity = pool.entity(slot);
+                        let vehicle = t.script_ref(entity);
                         let seen = t.entity_coords(vehicle);
                         if dist2d(seen, at) <= SPAWN_MATCH_M {
-                            Ok(Some(vehicle))
+                            Ok(Some(Spawned { vehicle, entity }))
                         } else {
                             Err(format!("the reference made for the new vehicle reads position {seen:?}"))
                         }
@@ -987,8 +996,8 @@ pub fn spawn_vehicle(
             left(),
         )
         .map_err(|e| format!("pool check: {e}"))??;
-        if let Some(vehicle) = found {
-            return Ok(vehicle);
+        if let Some(spawned) = found {
+            return Ok(spawned);
         }
         if left() < SPAWN_POLL {
             return Err(format!("{}; request {id} was accepted", past()));
