@@ -8,8 +8,8 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-navpack = { path = "../navpack" }
-pqpnavi-core = { path = "../pqpnavi-core" }
+navpack = { git = "https://github.com/moooohung/pqpnavi-core.git", rev = "e007991ee54223e8ca74e90db2410e238ad53fe4" }
+pqpnavi-core = { git = "https://github.com/moooohung/pqpnavi-core.git", rev = "e007991ee54223e8ca74e90db2410e238ad53fe4" }
 windows-sys = { version = "0.101.0", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
