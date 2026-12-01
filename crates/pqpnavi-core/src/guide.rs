@@ -703,9 +703,15 @@ fn group_turn(route: &Route, group: &[usize]) -> f32 {
     }
 }
 
-/// The route's maneuvers in route order: the game's own turns where it lists them, else turns at junctions;
-/// and joining or leaving a highway.
+/// The route's maneuvers in route order, for a voice that can say every fork cue: see `maneuvers_for`.
 pub fn maneuvers(route: &Route) -> Vec<Point> {
+    maneuvers_for(route, |_| true)
+}
+
+/// The route's maneuvers in route order: the game's own turns where it lists them, else turns at junctions;
+/// joining or leaving a highway; and the forks before tunnels, overpasses and underpasses `says` can be said
+/// of, in place of the maneuver at their place.
+pub fn maneuvers_for(route: &Route, says: impl Fn(&GivenFork) -> bool) -> Vec<Point> {
     let p = &route.points;
     let cum = cumulative(p);
     let groups = junction_groups(route);
@@ -772,7 +778,7 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
             out.push(at(j, event, turn, route.road(j).lanes));
         }
     }
-    for f in route.forks.iter().filter(|f| f.index < p.len()) {
+    for f in route.forks.iter().filter(|f| f.index < p.len() && says(f)) {
         out.retain(|m| !same_place(&groups, m.index, f.index));
         let turn = turn_at(route, f.index, DIRECTION_SPAN_M);
         out.push(Point { detail: Detail::Fork(f.fork), ..at(f.index, f.structure.event(), turn, route.road(f.index).lanes) });
@@ -1384,7 +1390,14 @@ impl Guide {
         if self.arrived {
             return out;
         }
-        let mans = maneuvers(route);
+        // A fork cue the voice cannot say leaves the maneuver at the fork, and the structure's own cue, as they were.
+        let forks: Vec<GivenFork> = route
+            .forks
+            .iter()
+            .filter(|f| self.utter_with(f.structure.event(), When::Now, Detail::Fork(f.fork)).is_some())
+            .copied()
+            .collect();
+        let mans = maneuvers_for(route, |f| forks.contains(f));
         let ahead: Vec<&Point> = mans.iter().filter(|m| m.index > at.seg).collect();
         let next_key = ahead.first().map(|m| Key::new(m.node, m.event, None));
         if self.next_maneuver.is_some() && self.next_maneuver != next_key {
@@ -1457,7 +1470,7 @@ impl Guide {
                 }
             }
         }
-        for f in route.forks.iter().filter(|f| f.index < p.len() && matches!(f.fork, Fork::Into(_))) {
+        for f in forks.iter().filter(|f| f.index < p.len() && matches!(f.fork, Fork::Into(_))) {
             let fork = (p[f.index], f.structure.event());
             if !self.forks_into.contains(&fork) {
                 self.forks_into.push(fork);
