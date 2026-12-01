@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, FlushInstructionCache, GetThreadContext,
@@ -209,6 +210,10 @@ fn hold_other_threads(held: &mut Vec<Held>) -> Result<(), HoldError> {
                 added = true;
             }
             more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        // A listing cut short by an error, not by its end, may have missed live threads.
+        if result.is_ok() && !more && unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
+            result = Err(HoldError::Snapshot);
         }
         unsafe { CloseHandle(snapshot) };
         if result.is_err() || !added {

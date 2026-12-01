@@ -3,8 +3,9 @@
 //! wheel, and the map waypoint is set; once the player is seen driving that car, it gets a drive-to-coordinate task
 //! to the waypoint. A command that returns was only called: every step is checked by reading the game (the
 //! player's position, GPS slot 0, the car and its driver seat, the car moving) and logged as a `COURSE` line. From
-//! the hook's install until the course ends the test pad holds nothing ([`active`]); a course whose drive tasks do
-//! not move the car ends, and the pad's Auto Drive (autodrive.rs) may then take over. Further steps, such as
+//! the hook's install the test pad holds nothing ([`active`]); only a course whose two drive tasks both leave the
+//! car standing hands the player to the pad's Auto Drive (autodrive.rs). Any other end keeps the pad off for the
+//! run, since a job that did not finish in time may still act on the player later. Further steps, such as
 //! spawning a car once its command is found, belong in [`Course`] and [`run`].
 
 use crate::gps;
@@ -58,18 +59,10 @@ const REPORT_EVERY: Duration = Duration::from_secs(5);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether a course owns the player: from its hook's install, before the test pad's first phase, until it ends.
+/// Whether a course owns the player: from its hook's install, before the test pad's first phase, until it hands
+/// the player to the pad after both drive tasks stalled.
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
-}
-
-/// Ends the course's hold on the player however its thread ends.
-struct Ends;
-
-impl Drop for Ends {
-    fn drop(&mut self) {
-        ACTIVE.store(false, Ordering::Release);
-    }
 }
 
 fn finite(text: &str) -> Option<f32> {
@@ -195,7 +188,7 @@ fn slot0(img: &Image) -> String {
 }
 
 /// Installs the script command hook the course needs, now: before scripts run and before the test pad's first
-/// phase. From then the course owns the player until it ends.
+/// phase. From then the course owns the player until it hands it over ([`active`]).
 pub fn install(img: &Image) -> bool {
     let r = natives::install(img);
     log!("COURSE natives install: {}", r.as_ref().map_or_else(|e| format!("error: {e}"), |()| "ok".to_owned()));
@@ -206,7 +199,6 @@ pub fn install(img: &Image) -> bool {
 /// Runs `course` on a thread of its own, starting `START_AFTER` from now (the player has just appeared).
 pub fn start(img: Image, course: Course, stop: &'static AtomicBool) {
     std::thread::spawn(move || {
-        let _ends = Ends;
         let clock = Clock { start: Instant::now(), stop };
         if clock.sleep(START_AFTER) {
             run(&img, &course, &clock);
@@ -452,6 +444,7 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, s
             continue;
         }
         if wandered {
+            ACTIVE.store(false, Ordering::Release);
             return log!(
                 "COURSE {} drive NOT verified: the car stood still under both drive tasks; course ends, the test pad's Auto Drive may take over",
                 clock.at()
