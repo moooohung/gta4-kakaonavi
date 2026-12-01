@@ -60,6 +60,9 @@ const ROAD_WITHIN_M: f32 = 150.0;
 const SPAWN_NEAR_M: f32 = 5.0;
 /// The drive task's stop range, and when the course counts the car as arrived.
 const ARRIVE_M: f32 = 15.0;
+/// A route to the same destination counts as computed anew when it gains points or its remaining length grows
+/// by more than this (on the 03:02 drive it never grew by more than 5 m without a recalculation, evidence 7.6).
+const REROUTE_M: f32 = 5.0;
 /// A driving car that moves less than this over `STALL` is stalled.
 const STALL_M: f32 = 5.0;
 const STALL: Duration = Duration::from_secs(20);
@@ -547,23 +550,30 @@ fn run(img: &Image, course: &Course, clock: &Clock) {
         Ok(()) => log!("COURSE {} called: SET_WAYPOINT {}", clock.at(), v3(to)),
         Err(e) => return log!("COURSE {} waypoint job failed: {e}; course ends", clock.at()),
     }
-    let route = check_waypoint(img, clock, to).map(|s| s.points);
-    if let Some(points) = &route {
+    if let Some(s) = check_waypoint(img, clock, to) {
         let car_now = world::player(img).and_then(|p| p.vehicle).map_or(in_car.pos, |v| v.pos);
         log!(
             "COURSE {} route start: first point {:.1} m from the car, the car {} m off the route",
             clock.at(),
-            dist2d(points[0], car_now),
-            off_route(points, car_now).map_or("?".to_owned(), |d| format!("{d:.1}"))
+            dist2d(s.points[0], car_now),
+            off_route(&s.points, car_now).map_or("?".to_owned(), |d| format!("{d:.1}"))
         );
     }
-    drive(img, clock, (ped, car, in_car.guid), to, course.speed, route.as_deref());
+    drive(img, clock, (ped, car, in_car.guid), to, course.speed);
+}
+
+/// GPS slot 0's route to `to` as it stands, in driving order.
+fn route_to(img: &Image, to: V3) -> Option<Slot> {
+    let mut s = gps::read_slot(img, 0).filter(|s| s.ready() && dist2d(s.dest, to) <= NEAR_M)?;
+    s.orient();
+    Some(s)
 }
 
 /// Gives the road-following drive task, then watches the car until it arrives, stalls twice, the player stops
-/// driving it or `DRIVE_LIMIT` passes, measuring how far it keeps from `route` (the GPS route computed once the
-/// player was seated). `who` is the ped and car references and the car's guid.
-fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, speed: f32, route: Option<&[V3]>) {
+/// driving it or `DRIVE_LIMIT` passes, measuring each second how far it keeps from GPS slot 0's route to `to` as
+/// it stands then, and logging when the game computes that route anew. `who` is the ped and car references and
+/// the car's guid.
+fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, speed: f32) {
     let (ped, car, guid) = who;
     let task = move |t: &natives::OnScriptThread| {
         t.task_vehicle_drive_to_coord(ped, car, to, speed, DEFAULT_DRIVING_STYLE, ARRIVE_M);
@@ -577,12 +587,11 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, s
     let mut unread = 0u32;
     let mut samples: Vec<(Instant, V3)> = Vec::new();
     let mut off: Vec<f32> = Vec::new();
+    let mut no_route = 0u32;
+    let mut was: Option<(usize, f32)> = route_to(img, to).map(|s| (s.points.len(), s.remaining_m));
     let mut reported = Instant::now();
-    let summary = |off: &[f32], unread: u32| {
-        format!(
-            "off the route: {}; {unread} unreadable samples",
-            if route.is_some() { spread(off) } else { "no route to measure against".to_owned() }
-        )
+    let summary = |off: &[f32], unread: u32, no_route: u32| {
+        format!("off the route: {}; {no_route} samples without a route; {unread} unreadable samples", spread(off))
     };
     while start.elapsed() < DRIVE_LIMIT && clock.sleep(Duration::from_secs(1)) {
         // A sample that cannot be read whole is not the player leaving the car.
@@ -599,22 +608,40 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, s
                 return log!(
                     "COURSE {} the player stopped driving car {guid:08X} ({why}); course ends; {}",
                     clock.at(),
-                    summary(&off, unread)
+                    summary(&off, unread, no_route)
                 );
             }
             Some(Ok(v)) => v.pos,
         };
         let now = Instant::now();
         samples.push((now, pos));
-        let away = route.and_then(|r| off_route(r, pos));
-        off.extend(away);
+        let route = route_to(img, to);
+        if let (Some(s), Some((n, rem))) = (&route, was)
+            && (s.points.len() > n || s.remaining_m > rem + REROUTE_M)
+        {
+            log!(
+                "COURSE {} GPS rerouted: points {n} -> {}, remaining {rem:.0} -> {:.0} m, first {}",
+                clock.at(),
+                s.points.len(),
+                s.remaining_m,
+                v3(s.points[0])
+            );
+        }
+        if let Some(s) = &route {
+            was = Some((s.points.len(), s.remaining_m));
+        }
+        let away = route.and_then(|s| off_route(&s.points, pos));
+        match away {
+            Some(d) => off.push(d),
+            None => no_route += 1,
+        }
         let left = dist2d(pos, to);
         if left <= ARRIVE_M {
             return log!(
                 "COURSE {} drive verified: arrived {left:.1} m from the target after {} s; {}",
                 clock.at(),
                 start.elapsed().as_secs(),
-                summary(&off, unread)
+                summary(&off, unread, no_route)
             );
         }
         let speed_now =
@@ -637,7 +664,7 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, s
             return log!(
                 "COURSE {} drive NOT verified: the car stood still under both drive tasks; course ends, the test pad's Auto Drive may take over; {}",
                 clock.at(),
-                summary(&off, unread)
+                summary(&off, unread, no_route)
             );
         }
         wandered = true;
@@ -658,7 +685,7 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), to: V3, s
         "COURSE {} drive ended without arriving after {} s; {}",
         clock.at(),
         start.elapsed().as_secs(),
-        summary(&off, unread)
+        summary(&off, unread, no_route)
     );
 }
 
