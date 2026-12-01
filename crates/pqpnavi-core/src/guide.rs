@@ -937,12 +937,16 @@ fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
     best
 }
 
+/// Route `new` takes another path near the car than `old`.
+fn changed(old: &[V3], new: &[V3]) -> bool {
+    !old.is_empty()
+        && new.iter().skip(1).take(REROUTE_WINDOW).any(|p| !old.iter().any(|o| dist2d(*o, *p) < SAME_NODE_M))
+}
+
 /// The game rerouted the car at `pos`: it had left route `old`, and `new` takes another path near it. A game
 /// also moves a route's first points as the car drives along it, which is no reroute.
 fn rerouted(old: &[V3], new: &[V3], pos: V3) -> bool {
-    !old.is_empty()
-        && progress(old, &cumulative(old), pos).off_m > LEFT_ROUTE_M
-        && new.iter().skip(1).take(REROUTE_WINDOW).any(|p| !old.iter().any(|o| dist2d(*o, *p) < SAME_NODE_M))
+    changed(old, new) && progress(old, &cumulative(old), pos).off_m > LEFT_ROUTE_M
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1038,7 +1042,6 @@ pub struct Guide {
     recalculating: bool,
     dest_remaining: Option<f32>,
     arrived: bool,
-    /// The cues said of the route; a new destination or a reroute is a new route, announced afresh.
     played: HashSet<Key>,
     announcement: Option<Announcement>,
     /// Weather and speeding warnings.
@@ -1215,6 +1218,12 @@ impl Guide {
         }
     }
 
+    /// A new route leads the car to its maneuvers anew, so they are announced again; the destination's and the
+    /// road's cues stand.
+    fn forget_maneuver_cues(&mut self) {
+        self.played.retain(|k| k.event.and_then().is_none());
+    }
+
     fn track(&mut self, route: &Route, pos: V3, now: u32) {
         if self.dest.is_none_or(|d| dist2d(d, route.dest) > SAME_DEST_M) {
             self.forget_route();
@@ -1223,10 +1232,12 @@ impl Guide {
             self.announce(Event::Start, now);
             self.continue_since = Some(now);
         } else if self.recalculating {
-            self.played.clear();
+            if changed(&self.last_points, &route.points) {
+                self.forget_maneuver_cues();
+            }
         } else if !self.arrived && rerouted(&self.last_points, &route.points, pos) {
             self.recompute(now);
-            self.played.clear();
+            self.forget_maneuver_cues();
         }
         self.recalculating = false;
         self.last_points.clone_from(&route.points);
