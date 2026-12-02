@@ -566,8 +566,10 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
         }
 
         for s in &run_said {
+            // A context's last stage cue said with "잠시 후" stays due below its window.
+            let open_below = is_context(s.say.event) && s.say.utterance.ids().contains(&navpack::phrase::SOON);
             if let (Some(m), Some(rem)) = (s.say.at_m, s.say.remaining_m)
-                && (rem > m as f32 + 1.0 || rem < m as f32 * 0.7 - 1.0)
+                && (rem > m as f32 + 1.0 || (rem < m as f32 * 0.7 - 1.0 && !open_below))
             {
                 r.fail(format!("{}: distance cue outside its window", fmt_say(s)));
             }

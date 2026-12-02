@@ -1330,10 +1330,16 @@ impl Guide {
             cue.duration_ms -= self.book[&fx];
             cue.utterance = words;
         }
+        // A place's last cue said with "잠시 후" stays due like a cue at the place, unless a later cue takes over:
+        // the one at the place, or the arrival at the destination. A curve warning names neither, and its node
+        // can lie inside the bend.
+        let taken_over = due + 1 < cues.len() || event == Event::Destination;
         let late_below_m = match cue.at_m {
-            Some(m) => (m as f32 * DISTANCE_CUE_FLOOR).max(next_trigger),
+            Some(m) if taken_over || !cue.utterance.ids().contains(&navpack::phrase::SOON) => {
+                (m as f32 * DISTANCE_CUE_FLOOR).max(next_trigger)
+            }
             // Too late once the utterance would still play when the car reaches the place.
-            None => speed * cue.duration_ms as f32 / 1000.0,
+            _ => speed * cue.duration_ms as f32 / 1000.0,
         };
         // A stage cue is also late once it would name no more than the next stage, which comes due soon.
         let late = remaining < late_below_m
