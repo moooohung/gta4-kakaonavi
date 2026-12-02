@@ -21,26 +21,27 @@ use std::path::Path;
 /// The app's 뽀로로 voice, the default voice of the player's own cars.
 const PORORO: &str = "20150514-00033";
 const WOMAN: &str = "snd_default_woman_kor";
+/// The voice of the Mandy run c3-speed-pause-k4, its start greeting 9.4 s long.
+const K4_VOICE: &str = "20140723-00018";
 const TICK_MS: u32 = 100;
 
-fn books() -> HashMap<String, Phrasebook> {
+fn book(id: &str) -> Phrasebook {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/phrasebooks");
-    [PORORO, WOMAN]
-        .into_iter()
-        .map(|id| {
-            let mut book: Phrasebook = std::fs::read_to_string(dir.join(format!("{id}.tsv")))
-                .unwrap()
-                .lines()
-                .filter_map(|l| {
-                    let (p, ms) = l.split_once('\t')?;
-                    Some((p.parse().ok()?, ms.parse().ok()?))
-                })
-                .collect();
-            // The shared effects (the app's snd_0, snd_3 and snd_5).
-            book.extend([(effect::ARRIVE, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
-            (id.to_owned(), book)
+    let mut book: Phrasebook = std::fs::read_to_string(dir.join(format!("{id}.tsv")))
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            let (p, ms) = l.split_once('\t')?;
+            Some((p.parse().ok()?, ms.parse().ok()?))
         })
-        .collect()
+        .collect();
+    // The shared effects (the app's snd_0, snd_3 and snd_5).
+    book.extend([(effect::ARRIVE, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
+    book
+}
+
+fn books() -> HashMap<String, Phrasebook> {
+    [PORORO, WOMAN].into_iter().map(|id| (id.to_owned(), book(id))).collect()
 }
 
 fn kmh(v: f32) -> f32 {
@@ -521,6 +522,27 @@ fn informational_cues_leave_the_tunnel_stages_and_the_speeding_warning_their_tur
     let dropped: Vec<Event> = r.dropped.iter().map(|(_, s)| s.event).collect();
     assert!(!dropped.contains(&Event::Tunnel) && !dropped.contains(&Event::Speeding), "{dropped:?}");
     assert!(events(&r.said).contains(&Event::Speeding), "{:?}", events(&r.said));
+}
+
+#[test]
+fn a_turn_cue_waiting_behind_the_greeting_still_ends_a_second_ahead_as_the_car_speeds_up() {
+    // From the Mandy run c3-speed-pause-k4 in its voice: the 10.9 s greeting began at gt 74188, and the cue at the
+    // second right turn waited for its end while the car sped up from 12.4 to 14.5 m/s, so it began 45 m (3.1 s)
+    // ahead, too close for its lead effect.
+    let log = fixture("gta6-c3-pause-k4.log");
+    let frames = parse(&log).unwrap();
+    let limits = Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH);
+    let books = HashMap::from([(K4_VOICE.to_owned(), book(K4_VOICE))]);
+    let r = replay(&frames, profile::config(limits), K4_VOICE, &books, |_| 0);
+    let (t, cue) = r
+        .said
+        .iter()
+        .find(|(_, s)| s.at_m.is_none() && s.node.is_some_and(|n| dist2d(n, [-439.4, 817.3, 0.0]) <= 1.0))
+        .unwrap();
+    let speed = frames.iter().find(|f| f.time_ms == *t).unwrap().speed;
+    let ahead_s = cue.remaining_m.unwrap() / speed;
+    assert!(cue.utterance.phrases().any(|id| id == effect::LAST_STAGE), "{t}: {cue:?}");
+    assert!(ahead_s >= cue.duration_ms as f32 / 1000.0 + 1.0, "{t}: {ahead_s} s ahead, {cue:?}");
 }
 
 #[test]

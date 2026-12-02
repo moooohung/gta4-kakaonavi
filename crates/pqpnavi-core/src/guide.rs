@@ -1209,13 +1209,14 @@ struct Candidate {
     rank: Rank,
     say: Say,
     key: Option<Key>,
-    /// The cue is late once the car is closer than this to its place (0 for cues not about a place).
-    late_below_m: f32,
+    /// The cue stops waiting for the speaker once the car is closer than this to its place (0 for cues not about a
+    /// place): where it is late, or for a cue at the place where it would no longer end `AT_TURN_MARGIN_S` before it.
+    wait_below_m: f32,
 }
 
 impl Candidate {
     fn new(rank: Rank, say: Say, key: Option<Key>) -> Candidate {
-        Candidate { rank, say, key, late_below_m: 0.0 }
+        Candidate { rank, say, key, wait_below_m: 0.0 }
     }
 
     /// A cue about a maneuver: at a junction, its distance stages, or the wrong-way U-turn.
@@ -1233,9 +1234,9 @@ impl Candidate {
         }
     }
 
-    /// Waiting `wait_ms` at `speed` would bring the car past the point where this cue is late.
+    /// Waiting `wait_ms` at `speed` would bring the car past the point where this cue can still wait.
     fn late_after(&self, wait_ms: u32, speed: f32) -> bool {
-        self.say.remaining_m.is_some_and(|r| r - speed * wait_ms as f32 / 1000.0 < self.late_below_m)
+        self.say.remaining_m.is_some_and(|r| r - speed * wait_ms as f32 / 1000.0 < self.wait_below_m)
     }
 }
 
@@ -1581,7 +1582,7 @@ impl Guide {
             cue.duration_ms -= self.book[&fx];
             cue.utterance = words;
         }
-        let late_below_m = match cue.at_m {
+        let (late_below_m, wait_below_m) = match cue.at_m {
             // A stage cue is also late once it would name no more than the next cue, which comes due soon: below the
             // shortest distance the voice says beyond that cue's trigger.
             Some(m) if due + 1 < cues.len() => {
@@ -1590,17 +1591,22 @@ impl Guide {
                     .filter(|&&(d, id)| d as f32 > next_trigger && self.book.contains_key(&id))
                     .map(|&(d, _)| d as f32)
                     .fold(f32::INFINITY, f32::min);
-                (m as f32 * DISTANCE_CUE_FLOOR).max(named)
+                let late = (m as f32 * DISTANCE_CUE_FLOOR).max(named);
+                (late, late)
             }
             // A place's last cue said with "잠시 후" stays due like a cue at the place, unless the arrival at the
             // destination takes over. A curve warning names no distance, and its node can lie inside the bend.
             Some(m)
                 if event == Event::Destination || !cue.utterance.phrases().any(|id| id == navpack::phrase::SOON) =>
             {
-                m as f32 * DISTANCE_CUE_FLOOR
+                let late = m as f32 * DISTANCE_CUE_FLOOR;
+                (late, late)
             }
-            // Too late once the utterance would still play when the car reaches the place.
-            _ => speed * cue.duration_ms as f32 / 1000.0,
+            // Too late once the utterance would still play when the car reaches the place; it waits only while it
+            // would still end the margin before the place, judged again each step at the car's speed then.
+            _ => {
+                (speed * cue.duration_ms as f32 / 1000.0, speed * (cue.duration_ms as f32 / 1000.0 + AT_TURN_MARGIN_S))
+            }
         };
         if remaining < late_below_m {
             self.played.insert(key);
@@ -1608,7 +1614,7 @@ impl Guide {
             return None;
         }
         let rank = if cue.at_m.is_none() { ranks.0 } else { ranks.1 };
-        Some(Candidate { rank, say: cue, key: Some(key), late_below_m })
+        Some(Candidate { rank, say: cue, key: Some(key), wait_below_m })
     }
 
     /// The lane cue of maneuver `m` on `route`, `remaining` metres ahead: "왼쪽/오른쪽 차로로 주행하세요" when its
