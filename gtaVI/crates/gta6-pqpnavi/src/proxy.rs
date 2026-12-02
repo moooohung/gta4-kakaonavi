@@ -4,6 +4,7 @@
 
 use crate::{game, testpad};
 use core::ffi::c_void;
+use pqpnavi_core::log;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_SUCCESS, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetProcAddress, LoadLibraryW};
@@ -141,7 +142,11 @@ pub unsafe extern "system" fn XInputEnable(enable: i32) {
 }
 
 unsafe extern "system" fn worker(module: *mut c_void) -> u32 {
-    game::run(module as usize);
+    let module = module as usize;
+    // A panic unwinding out of a thread the game's process started would end that process.
+    if std::panic::catch_unwind(|| game::run(module)).is_err() {
+        log!("PqpNavi stopped: it panicked outside the guidance loop");
+    }
     0
 }
 

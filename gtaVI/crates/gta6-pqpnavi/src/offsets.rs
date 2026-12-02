@@ -185,6 +185,10 @@ pub mod path {
     /// The class of the freeways: 60 to 70 mph three-lane one-way carriageways, and their connectors (evidence
     /// 7.7).
     pub const FREEWAY_CLASS: u8 = 0;
+    /// The highest class whose posted limit the speeding warning uses: classes 0 to 4 post 25 to 70 mph on most
+    /// car nodes, while 5 to 8, 10 and 12 (alleys, lots and other service roads) post 8 to 15 mph on most of
+    /// theirs (`nodes.tsv`), which a car on them is driven well above.
+    pub const POSTED_CLASS_MAX: u8 = 4;
     /// The node classes (`+0x2B`) nearest the car while it drove the GPS route of the 03:02 run (evidence 7.6);
     /// the footpath nodes seen have class 7, 10 or 12 and flag 0x1000.
     pub const ROAD_CLASSES: [u8; 2] = [1, 3];

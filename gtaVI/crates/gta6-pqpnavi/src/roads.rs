@@ -66,7 +66,7 @@ pub fn road_points(nodes: &[Option<Node>]) -> Vec<RoadPoint> {
             fast: n.class == p::FREEWAY_CLASS,
             tunnel: n.flags & p::NODE_TUNNEL != 0,
             lanes,
-            limit: Some(SpeedLimit::Posted(n.speed_limit)),
+            limit: Some(limit_of(n)),
             ..RoadPoint::default()
         });
     }
@@ -148,10 +148,20 @@ pub fn match_route(g: &mut impl Graph, points: &[V3]) -> Vec<Option<Node>> {
     nodes
 }
 
-/// The posted speed limit of the car node nearest `pos`; the city setting where no car node is near.
+/// The speed limit of node `n`'s street: its posted limit on a public road class, else the city setting, as
+/// also where the posted limit does not read as a speed.
+pub fn limit_of(n: &Node) -> SpeedLimit {
+    let ms = n.speed_limit;
+    match n.class <= p::POSTED_CLASS_MAX && ms.is_finite() && ms > 0.0 {
+        true => SpeedLimit::Posted(ms),
+        false => SpeedLimit::City,
+    }
+}
+
+/// The speed limit of the car node nearest `pos`; the city setting where no car node is near.
 pub fn limit_at(img: &Image, pos: V3) -> SpeedLimit {
     let near = Live::new(|r| world::region_whole(img, r)).near(pos, MATCH_M);
-    next_node(&near, pos, None).map_or(SpeedLimit::City, |n| SpeedLimit::Posted(n.speed_limit))
+    next_node(&near, pos, None).map_or(SpeedLimit::City, limit_of)
 }
 
 #[cfg(test)]
@@ -204,6 +214,15 @@ mod tests {
         assert_eq!(roads.iter().map(|r| r.fast).collect::<Vec<_>>(), [false, false, true, true, false, false]);
         // Lanes of the link from the node before; none at the start, after a gap or without a link.
         assert_eq!(roads.iter().map(|r| r.lanes).collect::<Vec<_>>(), [0, 1, 3, 3, 0, 0]);
+    }
+
+    #[test]
+    fn an_alley_posted_10_mph_and_an_unreadable_limit_get_the_city_setting() {
+        let limit = |class, ms| limit_of(&Node { speed_limit: ms, ..node(1, [0.0; 3], class, 2, &[]) });
+        assert_eq!(limit(2, 17.875), SpeedLimit::Posted(17.875));
+        assert_eq!(limit(7, 4.47), SpeedLimit::City);
+        assert_eq!(limit(2, 0.0), SpeedLimit::City);
+        assert_eq!(limit(2, f32::NAN), SpeedLimit::City);
     }
 
     #[test]
