@@ -7,10 +7,11 @@ use gta6_pqpnavi::gps::Slot;
 use gta6_pqpnavi::navi::{Car, Frame, frame_line, route_line};
 use gta6_pqpnavi::profile;
 use gta6_pqpnavi::replay::{Replayed, parse, replay};
+use gta6_pqpnavi::roads::{self, Link, Node};
 use navpack::{Event, effect};
 use pqpnavi_core::guide::{
-    DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Limits, Phrasebook, RoadPoint, RouteState, V3, Weather,
-    dist2d,
+    DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Limits, Phrasebook, RoadPoint, RouteState, SpeedLimit,
+    V3, Weather, dist2d,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -51,13 +52,21 @@ struct Drive {
     car: Option<Car>,
     pos: V3,
     heading: f32,
-    highway: bool,
+    limit: SpeedLimit,
     weather: Weather,
 }
 
 impl Drive {
     fn new(pos: V3) -> Drive {
-        Drive { log: String::new(), t: 1_000, car: None, pos, heading: 0.0, highway: false, weather: Weather::Clear }
+        Drive {
+            log: String::new(),
+            t: 1_000,
+            car: None,
+            pos,
+            heading: 0.0,
+            limit: SpeedLimit::City,
+            weather: Weather::Clear,
+        }
     }
 
     fn line(&mut self, key: bool, speed: f32) {
@@ -69,7 +78,7 @@ impl Drive {
             speed,
             route: RouteState::None,
             weather: self.weather,
-            highway: self.highway,
+            limit: self.limit,
             key,
         };
         self.log += &frame_line(&f);
@@ -156,7 +165,7 @@ fn lerp(a: V3, b: V3, t: f32) -> V3 {
 }
 
 fn road(fast: bool, junction: bool, lanes: u8) -> RoadPoint {
-    RoadPoint { junction, fast, tunnel: false, lanes, highway: Some(fast) }
+    RoadPoint { junction, fast, tunnel: false, lanes, limit: Some(SpeedLimit::setting(fast)) }
 }
 
 /// Interstate 3 km north, an exit to the right onto a street, and 400 m east to the destination.
@@ -225,11 +234,11 @@ fn spoken_distance_is_never_more_than_the_distance_left() {
     }
 }
 
-/// Drives a straight 6 km street at `speed` with no route, on a street the game marks as a highway or not;
+/// Drives a straight 6 km street at `speed` with no route, the road node nearest the car limited to `limit`;
 /// returns what was said, timed from moving off.
-fn free_drive(speed: f32, highway: bool) -> Vec<(u32, Event)> {
+fn free_drive(speed: f32, limit: SpeedLimit) -> Vec<(u32, Event)> {
     let mut d = Drive::new([0.0, 0.0, 0.0]);
-    d.highway = highway;
+    d.limit = limit;
     d.get_in(0x0202, false);
     let start = d.t;
     d.go(&[[0.0, 0.0, 0.0], [0.0, 6_000.0, 0.0]], speed);
@@ -242,7 +251,7 @@ fn speeding(said: &[(u32, Event)]) -> Vec<u32> {
 
 #[test]
 fn moving_off_without_a_destination_says_safe_driving_once() {
-    let said = free_drive(kmh(50.0), false);
+    let said = free_drive(kmh(50.0), SpeedLimit::City);
     assert_eq!(said, [(0, Event::SafeStart)]);
 }
 
@@ -259,10 +268,10 @@ fn rain_the_game_reports_in_the_log_is_warned_on_the_drive() {
 
 #[test]
 fn speeding_is_warned_after_5_s_over_80_or_110_and_at_most_once_a_minute() {
-    assert_eq!(speeding(&free_drive(kmh(78.0), false)), []);
-    assert_eq!(speeding(&free_drive(kmh(108.0), true)), []);
-    for (speed, highway) in [(kmh(90.0), false), (kmh(120.0), true)] {
-        let warnings = speeding(&free_drive(speed, highway));
+    assert_eq!(speeding(&free_drive(kmh(78.0), SpeedLimit::City)), []);
+    assert_eq!(speeding(&free_drive(kmh(108.0), SpeedLimit::Highway)), []);
+    for (speed, limit) in [(kmh(90.0), SpeedLimit::City), (kmh(120.0), SpeedLimit::Highway)] {
+        let warnings = speeding(&free_drive(speed, limit));
         assert!(warnings.len() >= 2, "{warnings:?}");
         assert!((5_000..5_000 + 2 * TICK_MS).contains(&warnings[0]), "{warnings:?}");
         assert!(warnings.windows(2).all(|w| w[1] - w[0] >= 60_000), "{warnings:?}");
@@ -404,6 +413,101 @@ fn the_left_turns_the_game_listed_on_the_0302_drive_are_announced_from_its_turn_
             log.lines().map(|l| l.find(" turns=[").map_or(l, |i| &l[..i])).collect::<Vec<_>>().join("\n");
         assert_eq!(cues_at(&replay_log(&without), turn), [], "{file}");
     }
+}
+
+/// The rows of `nodes.tsv` (a dump of the game's `nodes*.bin`) along the street 7ab93050 the way its traffic goes,
+/// from (825.5, -971.0) to (273.4, 273.2): 60 mph, 40 mph from the junction at (816.1, -944.6) to the one at
+/// (734.7, -733.8), 60 mph again, and the tunnel from (493.5, -635.9) along x = 339 to (286.7, 247.8).
+fn tunnel_street() -> Vec<Node> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/nodes-x339-tunnel.tsv");
+    let hex = |s: &str| u32::from_str_radix(s, 16).unwrap();
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|row| {
+            let c: Vec<&str> = row.split('\t').collect();
+            let f = |i: usize| c[i].parse::<f32>().unwrap();
+            let links = c[10]
+                .split(' ')
+                .map(|l| {
+                    let [to, _, forward, flags] = l.split('/').collect::<Vec<_>>()[..] else { panic!("{l}") };
+                    Link { to: hex(to), flags: hex(flags), lanes_forward: forward.parse().unwrap() }
+                })
+                .collect();
+            Node {
+                addr: hex(c[0]),
+                pos: [f(1), f(2), f(3)],
+                flags: hex(c[4]),
+                class: c[5].parse().unwrap(),
+                street: hex(c[6]),
+                link_count: c[7].parse().unwrap(),
+                speed_limit: f(9),
+                links,
+                ..Node::default()
+            }
+        })
+        .collect()
+}
+
+fn index_of(nodes: &[Node], addr: u32) -> usize {
+    nodes.iter().position(|n| n.addr == addr).unwrap()
+}
+
+/// Drives `nodes` at `speed` with the game's route along them to the last, its roads read from the nodes, moving
+/// off once 뽀로로's 15.75 s greeting has played.
+fn street_drive(nodes: &[Node], speed: f32) -> (Drive, Replayed) {
+    let points: Vec<V3> = nodes.iter().map(|n| n.pos).collect();
+    let matched: Vec<Option<Node>> = nodes.iter().cloned().map(Some).collect();
+    let mut d = Drive::new(points[0]);
+    d.get_in(0x0404, true);
+    d.route(&points, &roads::road_points(&matched), *points.last().unwrap(), false);
+    d.wait(17_000);
+    d.go(&points, speed);
+    d.wait(3_000);
+    let r = d.replay();
+    (d, r)
+}
+
+#[test]
+fn the_x_339_tunnel_is_announced_before_its_entrance_and_a_route_short_of_it_has_no_tunnel_cue() {
+    let nodes = tunnel_street();
+    let entrance = nodes[index_of(&nodes, 0x0190_0906)].pos;
+    // 15 m/s keeps under every limit of the street.
+    let (_, r) = street_drive(&nodes, 15.0);
+    let tunnel: Vec<_> = r.said.iter().map(|(_, s)| s).filter(|s| s.event == Event::Tunnel).collect();
+    // The 330 m stage, then the cue as the car nears it, both for the entrance and before the car reaches it.
+    assert_eq!(tunnel.iter().map(|s| s.at_m).collect::<Vec<_>>(), [Some(330), None], "{tunnel:?}");
+    assert!(tunnel.iter().all(|s| s.node == Some(entrance) && s.remaining_m.is_some_and(|m| m > 0.0)), "{tunnel:?}");
+    // The same street up to the node before the tunnel.
+    let (_, r) = street_drive(&nodes[..index_of(&nodes, 0x0190_0906)], 15.0);
+    assert!(!events(&r.said).contains(&Event::Tunnel), "{:?}", events(&r.said));
+}
+
+#[test]
+fn speeding_on_the_route_is_told_by_the_posted_limit_of_each_street() {
+    let nodes = tunnel_street();
+    let stretch = [nodes[index_of(&nodes, 0x0022_0907)].pos, nodes[index_of(&nodes, 0x0118_0907)].pos];
+    // 22 m/s (49 mph) is under the 80 km/h city setting and the 60 mph limits, over the 40 mph one.
+    let (d, r) = street_drive(&nodes, 22.0);
+    let frames = parse(&d.log).unwrap();
+    let at = |t: u32| frames.iter().find(|f| f.time_ms == t).unwrap().pos;
+    let warned: Vec<V3> = r.said.iter().filter(|(_, s)| s.event == Event::Speeding).map(|(t, _)| at(*t)).collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    // Between the two junctions of the 40 mph stretch, in plan view.
+    let along = (warned[0][1] - stretch[0][1]) / (stretch[1][1] - stretch[0][1]);
+    assert!((0.0..=1.0).contains(&along), "{warned:?}");
+    // 17 m/s (38 mph) is under every limit of the street.
+    let (_, r) = street_drive(&nodes, 17.0);
+    assert!(!events(&r.said).contains(&Event::Speeding), "{:?}", events(&r.said));
+}
+
+#[test]
+fn off_the_route_the_posted_limit_of_the_nearest_node_holds() {
+    // 40 mph posted: 50 km/h is under it, 70 km/h over it, though the city setting is 80 km/h.
+    let forty = SpeedLimit::Posted(17.875);
+    assert_eq!(speeding(&free_drive(kmh(50.0), forty)), []);
+    assert!(!speeding(&free_drive(kmh(70.0), forty)).is_empty());
 }
 
 #[test]

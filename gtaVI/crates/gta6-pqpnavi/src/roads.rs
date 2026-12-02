@@ -7,7 +7,7 @@ use crate::mem::Image;
 use crate::offsets::path as p;
 use crate::world;
 pub use crate::world::{Link, Node};
-use pqpnavi_core::guide::{RoadPoint, V3, dist2d};
+use pqpnavi_core::guide::{RoadPoint, SpeedLimit, V3, dist2d};
 use std::collections::HashMap;
 
 /// The farthest a route point lies from its node in plan view: up to 13 m on the widest roads, and up to 16 m
@@ -46,8 +46,8 @@ pub fn next_node<'a>(nodes: impl IntoIterator<Item = &'a Node>, at: V3, prev: Op
 }
 
 /// The road at each route point from the node it matched, read with its links: a junction where three or more
-/// links meet, fast and a highway street on a freeway node, and the lanes of the link from the node before; an
-/// unmatched point is unknown road. Two points on one node share the lanes.
+/// links meet, fast on a freeway node, the node's tunnel flag and posted speed limit, and the lanes of the link
+/// from the node before; an unmatched point is unknown road. Two points on one node share the lanes.
 pub fn road_points(nodes: &[Option<Node>]) -> Vec<RoadPoint> {
     let mut out: Vec<RoadPoint> = Vec::with_capacity(nodes.len());
     for (i, n) in nodes.iter().enumerate() {
@@ -60,13 +60,12 @@ pub fn road_points(nodes: &[Option<Node>]) -> Vec<RoadPoint> {
             Some(prev) => prev.links.iter().find(|l| l.to == n.addr).map_or(0, |l| l.lanes_forward),
             None => 0,
         };
-        let freeway = n.class == p::FREEWAY_CLASS;
         out.push(RoadPoint {
             junction: n.link_count >= p::JUNCTION_MIN_LINKS,
-            fast: freeway,
-            tunnel: false,
+            fast: n.class == p::FREEWAY_CLASS,
+            tunnel: n.flags & p::NODE_TUNNEL != 0,
             lanes,
-            highway: freeway.then_some(true),
+            limit: Some(SpeedLimit::Posted(n.speed_limit)),
         });
     }
     out
@@ -136,9 +135,9 @@ pub fn match_route(img: &Image, points: &[V3]) -> (Vec<Option<Node>>, bool) {
     (nodes, regions.complete() && linked)
 }
 
-/// Whether the car node nearest `pos` is a freeway's.
-pub fn on_freeway(img: &Image, pos: V3) -> bool {
-    Regions::read(img, &[pos]).next_node(pos, None).is_some_and(|n| n.class == p::FREEWAY_CLASS)
+/// The posted speed limit of the car node nearest `pos`; the city setting where no car node is near.
+pub fn limit_at(img: &Image, pos: V3) -> SpeedLimit {
+    Regions::read(img, &[pos]).next_node(pos, None).map_or(SpeedLimit::City, |n| SpeedLimit::Posted(n.speed_limit))
 }
 
 #[cfg(test)]
@@ -189,10 +188,6 @@ mod tests {
         let roads = road_points(&nodes);
         assert_eq!(roads.iter().map(|r| r.junction).collect::<Vec<_>>(), [false, true, false, false, false, false]);
         assert_eq!(roads.iter().map(|r| r.fast).collect::<Vec<_>>(), [false, false, true, true, false, false]);
-        assert_eq!(
-            roads.iter().map(|r| r.highway).collect::<Vec<_>>(),
-            [None, None, Some(true), Some(true), None, None]
-        );
         // Lanes of the link from the node before; none at the start, after a gap or without a link.
         assert_eq!(roads.iter().map(|r| r.lanes).collect::<Vec<_>>(), [0, 1, 3, 3, 0, 0]);
     }

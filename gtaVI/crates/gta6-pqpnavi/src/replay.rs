@@ -2,8 +2,8 @@
 //! so a drive logged in game, or one written by a test, replays exactly.
 
 use crate::gps::{GameTurn, Slot, pick_slot, route_state};
-use crate::navi::{Brain, Car, Frame, VoiceChange, road_of};
-use pqpnavi_core::guide::{GuideConfig, Phrasebook, RoadPoint, Say, V3, Weather};
+use crate::navi::{Brain, Car, Frame, VoiceChange, limit_of, road_of};
+use pqpnavi_core::guide::{GuideConfig, Phrasebook, RoadPoint, Say, SpeedLimit, V3, Weather};
 use std::collections::HashMap;
 
 fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -66,7 +66,7 @@ pub fn parse_route(line: &str) -> Result<(usize, Slot, Vec<RoadPoint>), String> 
         points: bracket(line, "pts=[").split(';').filter_map(v3).collect(),
         turns: parse_turns(line)?,
     };
-    let roads = hex_words(bracket(line, "road=["), |w| u16::from_str_radix(w, 16).ok().map(road_of));
+    let roads = hex_words(bracket(line, "road=["), road_of);
     let i = field(line, "slot").and_then(|v| v.parse().ok()).ok_or_else(|| missing("slot"))?;
     Ok((i, slot, roads))
 }
@@ -112,7 +112,8 @@ pub fn parse(text: &str) -> Result<Vec<Frame>, String> {
                             (false, true) => Weather::Rain,
                             (false, false) => Weather::Clear,
                         },
-                        highway: flag("hw"),
+                        // Logs before posted limits have `hw=`, the nearest node on a freeway.
+                        limit: field(line, "lim").map_or(Some(SpeedLimit::setting(flag("hw"))), limit_of)?,
                         key: flag("key"),
                     })
                 };
@@ -174,6 +175,28 @@ mod tests {
         assert_eq!(turns("turns=[]"), Ok(Some(Vec::new())));
         assert_eq!(turns("turns=?"), Ok(None));
         assert_eq!(parse_route(ROUTE).map(|r| r.1.turns), Ok(None));
+    }
+
+    #[test]
+    fn limits_read_back_from_logs_before_and_after_posted_limits() {
+        use pqpnavi_core::guide::RouteState;
+        let limits = |log: &str| {
+            let f = &parse(log).unwrap()[0];
+            let RouteState::Ready(r) = &f.route else { panic!("no route") };
+            (f.limit, r.roads.iter().map(|r| r.limit).collect::<Vec<_>>())
+        };
+        let route = |roads: &str| ROUTE.replace("state=4", "state=1").replace("road=[0 0]", &format!("road=[{roads}]"));
+        let tick = "T gt=1 car=0 pos=0.00,0.00,0.00 hdg=0.0 spd=0.00 fog=0 rain=0";
+        // Before: the nearest node on a freeway (hw=1) and route points on one (code bits 3 and 4).
+        assert_eq!(
+            limits(&format!("{}\n{tick} hw=1 key=0\n", route("18 8"))),
+            (SpeedLimit::Highway, vec![Some(SpeedLimit::Highway), Some(SpeedLimit::City)])
+        );
+        // After: the limits the game posts, as frame_line and route_line write them.
+        assert_eq!(
+            limits(&format!("{}\n{tick} lim=17.875 key=0\n", route("C/26.8125 0"))),
+            (SpeedLimit::Posted(17.875), vec![Some(SpeedLimit::Posted(26.8125)), None])
+        );
     }
 
     #[test]

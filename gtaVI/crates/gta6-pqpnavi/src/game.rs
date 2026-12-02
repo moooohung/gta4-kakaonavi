@@ -511,7 +511,7 @@ impl Navi {
             speed,
             route,
             weather: world::weather(img).map_or(Weather::Clear, |w| w.kind()),
-            highway: roads::on_freeway(img, pos),
+            limit: roads::limit_at(img, pos),
             key: focused && key_down(self.settings.switch_key),
         };
         if self.trace {

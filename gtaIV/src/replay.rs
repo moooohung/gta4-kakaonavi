@@ -6,8 +6,8 @@ use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
 use navpack::{Event, Utterance, When, compose};
 use pqpnavi_core::guide::{
     CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, JunctionGeometry,
-    Junctions, Landmark, Limits, Phrasebook, Route, RouteState, Say, Snapshot, V3, Weather, classify_junction,
-    cumulative, dist2d, exit_event, is_highway, junction_groups,
+    Junctions, Landmark, Limits, Phrasebook, Route, RouteState, Say, Snapshot, SpeedLimit, V3, Weather,
+    classify_junction, cumulative, dist2d, exit_event, is_highway, junction_groups,
 };
 
 pub struct Tick {
@@ -147,7 +147,7 @@ impl Session {
         let mut run = 0;
         let (mut last_time, mut run_base) = (0u32, 0u32);
         let mut last_snap: Option<Snapshot> = None;
-        let mut highway = false;
+        let mut limit = SpeedLimit::City;
         for line in text.lines() {
             let kind = line.split_whitespace().next().unwrap_or("");
             match kind {
@@ -214,12 +214,12 @@ impl Session {
                         speed: spd,
                         route,
                         weather,
-                        highway,
+                        limit,
                     };
                     last_snap = Some(snap.clone());
                     s.ticks.push(Tick { run, snap, off_route });
                 }
-                "STREET" => highway = is_highway(line.split_once(" name=").map_or("", |(_, n)| n)),
+                "STREET" => limit = SpeedLimit::setting(is_highway(line.split_once(" name=").map_or("", |(_, n)| n))),
                 "PREVIEW" => s.previews.extend(field(line, "gt").and_then(|v| v.parse::<u32>().ok())),
                 "CUE" => {
                     let say = (|| {

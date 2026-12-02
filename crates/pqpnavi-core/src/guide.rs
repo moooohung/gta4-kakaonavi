@@ -138,8 +138,8 @@ pub struct RoadPoint {
     pub tunnel: bool,
     /// Lanes in the route's direction on the road from the point before to this one; 0 when unknown.
     pub lanes: u8,
-    /// The point's own street is a highway, for its speed limit; None when its node is unread or unnamed.
-    pub highway: Option<bool>,
+    /// The speed limit of the point's own street; None when its node is unread or unnamed.
+    pub limit: Option<SpeedLimit>,
 }
 
 /// Something the route segment from point `seg` to `seg + 1` passes, at `at` (the segment is the straight line
@@ -381,8 +381,8 @@ pub struct Snapshot {
     pub speed: f32,
     pub route: RouteState,
     pub weather: Weather,
-    /// The street of the road node nearest the car is a highway; the speed limit off the route.
-    pub highway: bool,
+    /// The speed limit of the street of the road node nearest the car; the limit off the route.
+    pub limit: SpeedLimit,
 }
 
 /// The weather, as far as driving in it goes.
@@ -405,7 +405,24 @@ impl Weather {
     }
 }
 
-/// Speed limits in m/s, by whether the street is a highway. The game posts none, so they are settings.
+/// A street's speed limit: the one the game posts, or where it posts none, the setting for a highway or for
+/// any other street.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpeedLimit {
+    City,
+    Highway,
+    /// m/s.
+    Posted(f32),
+}
+
+impl SpeedLimit {
+    /// The setting for a street that is a highway or not.
+    pub fn setting(highway: bool) -> SpeedLimit {
+        if highway { SpeedLimit::Highway } else { SpeedLimit::City }
+    }
+}
+
+/// Speed limits in m/s, by whether the street is a highway, for streets the game posts none on.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub city: f32,
@@ -420,8 +437,12 @@ impl Limits {
         Limits { city: city as f32 / 3.6, highway: highway as f32 / 3.6 }
     }
 
-    fn of(&self, highway: bool) -> f32 {
-        if highway { self.highway } else { self.city }
+    fn of(&self, limit: SpeedLimit) -> f32 {
+        match limit {
+            SpeedLimit::City => self.city,
+            SpeedLimit::Highway => self.highway,
+            SpeedLimit::Posted(ms) => ms,
+        }
     }
 }
 
@@ -1215,21 +1236,22 @@ impl Guide {
         }
     }
 
-    /// Warns once the car has been above the limit of its street for `SPEEDING_MS`. On the route the street is
-    /// that of the route points around the car: a highway if either end of its segment is on one, so a stretch
-    /// that leaves or joins a highway keeps the higher limit. Off the route, or where neither end's street is
-    /// known, it is the nearest named road node's.
+    /// Warns once the car has been above the limit of its street for `SPEEDING_MS`. On the route it is the higher
+    /// limit of the route points at either end of the car's segment, so a stretch that leaves or joins a faster
+    /// street keeps the higher limit. Off the route, or where neither end's street is known, it is the nearest
+    /// named road node's.
     fn check_speed(&mut self, s: &Snapshot) {
         let now = s.time_ms;
         let on_route = match &s.route {
             RouteState::Ready(r) => {
                 let at = progress(&r.points, &cumulative(&r.points), s.pos);
-                let ends = [r.road(at.seg).highway, r.road(at.seg + 1).highway];
-                (at.off_m < OFF_ROUTE_M && ends.iter().any(Option::is_some)).then(|| ends.contains(&Some(true)))
+                let ends = [r.road(at.seg).limit, r.road(at.seg + 1).limit];
+                let limit = ends.into_iter().flatten().map(|l| self.limits.of(l)).reduce(f32::max);
+                limit.filter(|_| at.off_m < OFF_ROUTE_M)
             }
             _ => None,
         };
-        if s.speed <= self.limits.of(on_route.unwrap_or(s.highway)) {
+        if s.speed <= on_route.unwrap_or(self.limits.of(s.limit)) {
             self.speeding_since = None;
             return;
         }

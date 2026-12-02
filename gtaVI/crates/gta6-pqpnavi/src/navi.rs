@@ -4,7 +4,9 @@
 use crate::gps::Slot;
 use navpack::{Event, Utterance, When, compose, effect};
 use pqpnavi_core::cars::Cars;
-use pqpnavi_core::guide::{Guide, GuideConfig, Phrasebook, RoadPoint, RouteState, Say, Snapshot, V3, Weather};
+use pqpnavi_core::guide::{
+    Guide, GuideConfig, Phrasebook, RoadPoint, RouteState, Say, Snapshot, SpeedLimit, V3, Weather,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Pause after a voice preview before the guide may speak.
@@ -27,7 +29,8 @@ pub struct Frame {
     pub speed: f32,
     pub route: RouteState,
     pub weather: Weather,
-    pub highway: bool,
+    /// The speed limit of the road node nearest the car.
+    pub limit: SpeedLimit,
     /// The voice switch key is down.
     pub key: bool,
 }
@@ -183,7 +186,7 @@ impl Brain {
             speed: f.speed,
             route: f.route.clone(),
             weather: f.weather,
-            highway: f.highway,
+            limit: f.limit,
         });
         (out.say, out.dropped) = (step.say, step.dropped);
         out
@@ -194,23 +197,50 @@ fn v3_text(p: V3) -> String {
     format!("{:.2},{:.2},{:.2}", p[0], p[1], p[2])
 }
 
-/// A route point's road in a log: bit 0 junction, 1 fast, 2 tunnel, 3 highway known, 4 highway, lanes from bit 8.
-pub fn road_code(r: &RoadPoint) -> u16 {
-    r.junction as u16
+/// A route point's road in a log: a hex code (bit 0 junction, 1 fast, 2 tunnel, 3 limit known, 4 highway, lanes
+/// from bit 8), then `/` and the posted limit where the game posts one.
+pub fn road_word(r: &RoadPoint) -> String {
+    let code = r.junction as u16
         | (r.fast as u16) << 1
         | (r.tunnel as u16) << 2
-        | (r.highway.is_some() as u16) << 3
-        | ((r.highway == Some(true)) as u16) << 4
-        | (r.lanes as u16) << 8
+        | (r.limit.is_some() as u16) << 3
+        | ((r.limit == Some(SpeedLimit::Highway)) as u16) << 4
+        | (r.lanes as u16) << 8;
+    match r.limit {
+        Some(SpeedLimit::Posted(ms)) => format!("{code:X}/{ms}"),
+        _ => format!("{code:X}"),
+    }
 }
 
-pub fn road_of(code: u16) -> RoadPoint {
-    RoadPoint {
+pub fn road_of(word: &str) -> Option<RoadPoint> {
+    let (code, posted) = match word.split_once('/') {
+        Some((code, ms)) => (code, Some(SpeedLimit::Posted(ms.parse().ok()?))),
+        None => (word, None),
+    };
+    let code = u16::from_str_radix(code, 16).ok()?;
+    Some(RoadPoint {
         junction: code & 1 != 0,
         fast: code & 2 != 0,
         tunnel: code & 4 != 0,
-        highway: (code & 8 != 0).then_some(code & 0x10 != 0),
+        limit: posted.or((code & 8 != 0).then(|| SpeedLimit::setting(code & 0x10 != 0))),
         lanes: (code >> 8) as u8,
+    })
+}
+
+/// A speed limit in a log: `city`, `highway`, or the posted limit in m/s.
+pub fn limit_text(l: SpeedLimit) -> String {
+    match l {
+        SpeedLimit::City => "city".to_owned(),
+        SpeedLimit::Highway => "highway".to_owned(),
+        SpeedLimit::Posted(ms) => ms.to_string(),
+    }
+}
+
+pub fn limit_of(text: &str) -> Option<SpeedLimit> {
+    match text {
+        "city" => Some(SpeedLimit::City),
+        "highway" => Some(SpeedLimit::Highway),
+        ms => ms.parse().ok().map(SpeedLimit::Posted),
     }
 }
 
@@ -223,14 +253,14 @@ pub fn frame_line(f: &Frame) -> String {
     };
     let car = f.car.map_or("0".to_owned(), |c| format!("{:08X} own={}", c.guid, own(&c)));
     format!(
-        "T gt={} car={car} pos={} hdg={:.1} spd={:.2} fog={} rain={} hw={} key={}",
+        "T gt={} car={car} pos={} hdg={:.1} spd={:.2} fog={} rain={} lim={} key={}",
         f.time_ms,
         v3_text(f.pos),
         f.heading_deg,
         f.speed,
         (f.weather == Weather::Fog) as u8,
         (f.weather == Weather::Rain) as u8,
-        f.highway as u8,
+        limit_text(f.limit),
         f.key as u8
     )
 }
@@ -240,7 +270,7 @@ pub fn frame_line(f: &Frame) -> String {
 pub fn route_line(i: usize, s: &Slot, nodes: &[u32], roads: &[RoadPoint], reversed: bool) -> String {
     let pts: Vec<String> = s.points.iter().map(|p| v3_text(*p)).collect();
     let nodes: Vec<String> = nodes.iter().map(|n| format!("{n:08X}")).collect();
-    let rd: Vec<String> = roads.iter().map(|r| format!("{:X}", road_code(r))).collect();
+    let rd: Vec<String> = roads.iter().map(road_word).collect();
     let turns = s.turns.as_ref().map_or("?".to_owned(), |t| {
         let entries: Vec<String> =
             t.iter().map(|t| format!("{}:{}:{}:{}", t.index, t.flag, t.maneuver, t.side)).collect();

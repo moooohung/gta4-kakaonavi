@@ -262,6 +262,8 @@ pub struct Node {
     pub pos: V3,
     pub flags: u32,
     pub street: u32,
+    /// The posted speed limit, m/s.
+    pub speed_limit: f32,
     pub class: u8,
     pub area: u32,
     pub link_count: u8,
@@ -290,6 +292,18 @@ pub fn region_nodes(img: &Image, r: u32) -> Option<(usize, u16)> {
     Some((mem::ptr(reg + p::REGION_NODES)?, mem::read::<u16>(reg + p::REGION_NODE_COUNT)?))
 }
 
+/// An IEEE 754 half-precision value.
+fn f16_to_f32(h: u16) -> f32 {
+    let (sign, exp, frac) = (h >> 15, i32::from((h >> 10) & 0x1F), f32::from(h & 0x3FF));
+    let magnitude = match exp {
+        0 => frac * 2f32.powi(-24),
+        0x1F if frac == 0.0 => f32::INFINITY,
+        0x1F => f32::NAN,
+        _ => (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    };
+    if sign == 1 { -magnitude } else { magnitude }
+}
+
 /// A node from its `NODE_SIZE` bytes, without its links.
 fn parse_node(raw: &[u8; p::NODE_SIZE]) -> Node {
     let u32_at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
@@ -299,6 +313,7 @@ fn parse_node(raw: &[u8; p::NODE_SIZE]) -> Node {
         pos: [f(0), f(4), f(8)],
         flags: u32_at(p::NODE_FLAGS),
         street: u32_at(p::NODE_STREET),
+        speed_limit: f16_to_f32(u16::from_le_bytes([raw[p::NODE_SPEED_LIMIT], raw[p::NODE_SPEED_LIMIT + 1]])),
         class: raw[p::NODE_CLASS],
         area: u32_at(p::NODE_AREA),
         link_count: raw[p::NODE_LINK_COUNT],
@@ -433,6 +448,23 @@ mod tests {
         assert_eq!(kind(clear, clear, 0.0, 0.25), Rain);
         assert_eq!(kind([0.0, 0.8], [0.0, 0.8], 1.0, 0.0), Clear);
         assert_eq!(kind([0.6, 0.0], [0.6, 0.0], 1.0, 0.25), Fog);
+    }
+
+    #[test]
+    fn a_node_reads_its_posted_speed_limit_as_a_half_float_at_0x24() {
+        // nodes.tsv rows at 60, 40, 70 and 10 mph, with the half floats nearest their speeds.
+        let rows = [
+            ("0154097e", 26.81, 0x4EB4),
+            ("00270907", 17.88, 0x4C78),
+            ("007e0811", 31.28, 0x4FD2),
+            ("002305eb", 4.47, 0x4478),
+        ];
+        for (addr, mps, half) in rows {
+            let mut raw = [0u8; p::NODE_SIZE];
+            raw[p::NODE_SPEED_LIMIT..p::NODE_SPEED_LIMIT + 2].copy_from_slice(&u16::to_le_bytes(half));
+            let limit = parse_node(&raw).speed_limit;
+            assert!((limit - mps).abs() < 0.005, "{addr}: {limit} m/s");
+        }
     }
 
     #[test]

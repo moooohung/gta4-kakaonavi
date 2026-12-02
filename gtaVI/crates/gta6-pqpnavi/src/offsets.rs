@@ -158,6 +158,9 @@ pub mod path {
     pub const NODE_FLAGS: usize = 0x0C;
     pub const NODE_ADDRESS: usize = 0x14;
     pub const NODE_STREET: usize = 0x20;
+    /// f16: the posted speed limit in m/s, 31.28 down to 4.47 for 70 to 10 mph (walkthestars/GTA6-Asset-Info,
+    /// formats/16-roads.md; every node of `nodes*.bin` holds one).
+    pub const NODE_SPEED_LIMIT: usize = 0x24;
     pub const NODE_LINK_BASE: usize = 0x26;
     pub const NODE_CLASS: usize = 0x2B;
     pub const NODE_LINK_COUNT: usize = 0x2C;
@@ -172,6 +175,9 @@ pub mod path {
     pub const NODE_FOOTPATH: u32 = 0x1000;
     pub const NODE_WATER: u32 = 0x8;
     pub const NODE_BLOCKED: u32 = 0x40;
+    /// Node flag of roads in a tunnel: 961 nodes, in runs such as the class-1 road at z = -29.5 along x = 339
+    /// (walkthestars/GTA6-Asset-Info, formats/16-roads.md).
+    pub const NODE_TUNNEL: u32 = 0x20;
     /// The class of the freeways: 60 to 70 mph three-lane one-way carriageways, and their connectors (evidence
     /// 7.7).
     pub const FREEWAY_CLASS: u8 = 0;

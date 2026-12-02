@@ -5,8 +5,8 @@
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
     CameraMode, Crossing, Fork, GivenFork, GivenLane, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions,
-    Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, Structure, Toll, TurnKind,
-    V3, Weather, has_camera, highway_by_name, is_highway, is_highway_with, maneuvers,
+    Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Side, Snapshot, SpeedLimit, Stages, Structure,
+    Toll, TurnKind, V3, Weather, has_camera, highway_by_name, is_highway, is_highway_with, maneuvers,
 };
 
 const STEP_M: f32 = 20.0;
@@ -88,14 +88,14 @@ struct Drive {
     speed: f32,
     /// The weather turns to this once the car is this far along.
     weather_after: Option<(Weather, f32)>,
-    /// The road node nearest the car is on a highway.
-    highway: bool,
+    /// The speed limit of the road node nearest the car.
+    limit: SpeedLimit,
 }
 
 const CITY: Drive = at(12.0);
 
 const fn at(speed: f32) -> Drive {
-    Drive { speed, weather_after: None, highway: false }
+    Drive { speed, weather_after: None, limit: SpeedLimit::City }
 }
 
 fn limits() -> Limits {
@@ -166,7 +166,7 @@ fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
             speed: d.speed,
             route: if a < total { RouteState::Ready(trimmed(route, k)) } else { RouteState::None },
             weather: d.weather_after.filter(|&(_, m)| a >= m).map_or(Weather::Clear, |(w, _)| w),
-            highway: d.highway,
+            limit: d.limit,
         };
         if let Some(s) = guide.step(&snap).say {
             said.push((a, s));
@@ -731,7 +731,7 @@ fn weather_warnings(seconds: u32, weather: impl Fn(u32) -> Weather) -> Vec<(u32,
                 speed: 10.0,
                 route: RouteState::None,
                 weather: weather(t / 1_000),
-                highway: false,
+                limit: SpeedLimit::City,
             };
             guide.step(&snap).say.filter(|s| matches!(s.event, Event::Fog | Event::Rain)).map(|s| (t / 1_000, s.event))
         })
@@ -764,7 +764,7 @@ fn speeding_warnings(street: &str, book: &Phrasebook, speed: impl Fn(u32) -> f32
                 speed: speed(t),
                 route: RouteState::None,
                 weather: Weather::Clear,
-                highway: is_highway(street),
+                limit: SpeedLimit::setting(is_highway(street)),
             };
             guide.step(&snap).say.filter(|s| s.event == Event::Speeding).map(|s| {
                 assert_eq!(s.utterance.ids(), [phrase::CHECK_SPEED_LIMIT]);
@@ -788,10 +788,29 @@ fn speeding_is_warned_above_the_limit_of_the_street() {
 /// are on a highway, a city street or an unnamed one (None), with the road node nearest the car on a highway or
 /// not.
 fn speeding_on_route(route_highway: Option<bool>, nearest_highway: bool, kmh: f32) -> bool {
-    let road = RoadPoint { highway: route_highway, ..RoadPoint::default() };
+    speeding_on_limits(route_highway.map(SpeedLimit::setting), SpeedLimit::setting(nearest_highway), kmh)
+}
+
+/// Whether the guide warned of speeding while a car drove at `kmh` along a straight 1.5 km route whose points
+/// have the limit `route` (None: unknown), with the road node nearest the car limited to `nearest`.
+fn speeding_on_limits(route: Option<SpeedLimit>, nearest: SpeedLimit, kmh: f32) -> bool {
+    let road = RoadPoint { limit: route, ..RoadPoint::default() };
     let route = build(&[Leg { road, ..leg(0.0, 1_500.0) }]);
-    let said = drive(&route, &book(&[]), Drive { highway: nearest_highway, ..at(kmh / 3.6) });
+    let said = drive(&route, &book(&[]), Drive { limit: nearest, ..at(kmh / 3.6) });
     said.iter().any(|(_, s)| s.event == Event::Speeding)
+}
+
+#[test]
+fn a_posted_limit_replaces_the_city_and_highway_settings() {
+    let mph = |m: f32| SpeedLimit::Posted(m * 0.44704);
+    // 40 mph is 64 km/h: 70 km/h on it speeds though the city setting is 80 km/h.
+    assert!(speeding_on_limits(Some(mph(40.0)), SpeedLimit::City, 70.0));
+    assert!(!speeding_on_limits(Some(mph(40.0)), SpeedLimit::City, 60.0));
+    // 70 mph is 113 km/h: 112 km/h is legal though the highway setting is 110 km/h.
+    assert!(!speeding_on_limits(Some(mph(70.0)), SpeedLimit::Highway, 112.0));
+    // Off the route, or on route points of unknown limit, the nearest node's posted limit counts.
+    assert!(speeding_on_limits(None, mph(40.0), 70.0));
+    assert!(!speeding_on_limits(None, mph(70.0), 112.0));
 }
 
 #[test]
@@ -825,7 +844,7 @@ fn safe_starts(ticks: &[(bool, f32, bool)]) -> Vec<u32> {
                 speed,
                 route: if routed { RouteState::Ready(route.clone()) } else { RouteState::None },
                 weather: Weather::Clear,
-                highway: false,
+                limit: SpeedLimit::City,
             };
             guide.step(&snap).say.filter(|s| s.event == Event::SafeStart).map(|s| {
                 assert_eq!(s.utterance.ids(), [phrase::SAFE_DRIVING]);
@@ -941,7 +960,7 @@ fn standing_car_gets_no_camera_warning() {
             speed: 0.0,
             route: RouteState::Ready(route.clone()),
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         guide.step(&snap).say.is_some_and(|s| s.event == Event::RedLightCamera)
     });
@@ -1131,7 +1150,7 @@ fn greeting_drive(remaining_m: f32, greeting_ms: u32, speed: impl Fn(u32) -> f32
             speed: speed(t),
             route: RouteState::Ready(ahead),
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
         along += speed(t) * TICK_MS as f32 / 1000.0;
@@ -1230,7 +1249,7 @@ fn facing_away(start_ms: u32, ms: u32) -> Vec<(u32, Event)> {
             speed: 5.0,
             route: RouteState::Ready(route.clone()),
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
     }
@@ -1273,7 +1292,7 @@ fn ride(
             speed,
             route: RouteState::Ready(route),
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s)));
     }
@@ -1432,7 +1451,7 @@ fn a_route_the_game_moves_onto_the_next_lane_is_no_reroute() {
             speed: 12.0,
             route: RouteState::Ready(ahead),
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| s.event));
         along += 12.0 * TICK_MS as f32 / 1000.0;
@@ -1466,7 +1485,7 @@ fn a_turn_announced_before_a_detour_is_announced_again_after_the_reroute() {
             speed: 12.0,
             route: RouteState::Ready(shown),
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
         if !off && along < 330.0 || t >= 33_000 {
@@ -1504,7 +1523,7 @@ fn a_turn_cue_is_not_repeated_when_the_game_recalculates_the_same_road() {
             speed: 12.0,
             route: shown,
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
         along = (along + 12.0 * TICK_MS as f32 / 1000.0).min(330.0);
@@ -1550,7 +1569,7 @@ fn one_departure_from_the_route_gets_one_reroute_cue() {
             speed,
             route: RouteState::Ready(shown),
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
         along += speed * TICK_MS as f32 / 1000.0;
@@ -1580,7 +1599,7 @@ fn a_reroute_is_not_said_again_for_a_second_recalculation_moments_later() {
             speed: 12.0,
             route: shown,
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
         along += 12.0 * TICK_MS as f32 / 1000.0;
@@ -1612,7 +1631,7 @@ fn a_turn_cue_cuts_a_long_recompute_cue() {
             speed,
             route: RouteState::Ready(ahead),
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
         along += speed * TICK_MS as f32 / 1000.0;
@@ -1645,7 +1664,7 @@ fn start_cue_survives_a_wrong_way_warning_the_voice_cannot_say() {
             speed: 5.0,
             route: RouteState::Ready(route.clone()),
             weather: Weather::Clear,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| s.event));
     }
@@ -1672,7 +1691,7 @@ fn drive_off(voice: Phrasebook, weather: Weather, route_from_ms: u32, speed: imp
             speed: speed(t),
             route: shown,
             weather,
-            highway: false,
+            limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s)));
         along += speed(t) * TICK_MS as f32 / 1000.0;
@@ -1769,7 +1788,7 @@ fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideCo
             speed: d.speed,
             route: if a < total { RouteState::Ready(trimmed(route, k)) } else { RouteState::None },
             weather: d.weather_after.filter(|&(_, m)| a >= m).map_or(Weather::Clear, |(w, _)| w),
-            highway: d.highway,
+            limit: d.limit,
         };
         if let Some(s) = guide.step(&snap).say {
             said.push((a, s));

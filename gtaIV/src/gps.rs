@@ -10,7 +10,9 @@
 //!   name table at 0x1032FE8. It only copies the phrase into the entity, and both callers ignore its result.
 
 use crate::mem;
-use pqpnavi_core::guide::{Crossing, Junctions, Landmark, RoadPoint, Route, RouteState, Toll, V3, dist2d, is_highway};
+use pqpnavi_core::guide::{
+    Crossing, Junctions, Landmark, RoadPoint, Route, RouteState, SpeedLimit, Toll, V3, dist2d, is_highway,
+};
 use pqpnavi_core::log;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -102,7 +104,11 @@ pub fn route_state(slot: Option<&Slot>, roads: &SlotRoads) -> RouteState {
                         fast: (nf[2] >> 4) & 3 >= FAST_CLASS,
                         tunnel: nf[1] & TUNNEL_BIT != 0,
                         lanes: roads.links.get(i).map_or(0, |l| l & LINK_LANES),
-                        highway: roads.streets.get(i).filter(|s| !s.is_empty()).map(|s| is_highway(s)),
+                        limit: roads
+                            .streets
+                            .get(i)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| SpeedLimit::setting(is_highway(s))),
                     }
                 })
                 .collect();

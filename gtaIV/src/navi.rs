@@ -8,7 +8,8 @@ use crate::world::{self, Roads};
 use crate::{gps, text};
 use pqpnavi_core::cars::Cars;
 use pqpnavi_core::guide::{
-    Crossing, Guide, Junctions, Landmark, Phrasebook, Route, RouteState, Say, Snapshot, V3, Weather, is_highway,
+    Crossing, Guide, Junctions, Landmark, Phrasebook, Route, RouteState, Say, Snapshot, SpeedLimit, V3, Weather,
+    is_highway,
 };
 use pqpnavi_core::log;
 use pqpnavi_core::settings::Settings;
@@ -538,9 +539,8 @@ impl Navi {
             None => route_state(picked, &SlotRoads::default()),
         };
         let weather = weather(n::current_weather());
-        let highway = is_highway(&self.street);
-        let step =
-            self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, weather, highway });
+        let limit = SpeedLimit::setting(is_highway(&self.street));
+        let step = self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, weather, limit });
         for d in &step.dropped {
             log!("DROP gt={now} {}", cue_text(d));
         }
@@ -635,8 +635,8 @@ mod tests {
         route.update(&slot(), 1, 1_000, || roads(true), &english());
         assert_eq!(route.roads.streets, ["Union Drive East", "Bridge Lane North", ""]);
         let RouteState::Ready(r) = route_state(Some(&slot()), &route.roads) else { panic!("no route") };
-        let highway: Vec<Option<bool>> = r.roads.iter().map(|p| p.highway).collect();
-        assert_eq!(highway, [Some(true), Some(false), None]);
+        let limits: Vec<Option<SpeedLimit>> = r.roads.iter().map(|p| p.limit).collect();
+        assert_eq!(limits, [Some(SpeedLimit::Highway), Some(SpeedLimit::City), None]);
     }
 
     #[test]
