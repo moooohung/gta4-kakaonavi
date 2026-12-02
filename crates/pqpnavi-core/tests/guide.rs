@@ -1246,6 +1246,55 @@ fn a_wrong_way_warning_cuts_a_long_start_cue() {
     assert!(said.iter().any(|&(t, e)| e == Event::UTurn && t < 3_000), "{said:?}");
 }
 
+/// The times and cues said while a car drove south from (0, -10) for 10 s, away from a route north that starts at
+/// `start_y(car y)`, then turned back and drove the route to its left turn 320 m north of (0, 0).
+fn driving_away_then_back(start_y: impl Fn(f32) -> f32) -> Vec<(u32, Event, Option<u32>)> {
+    let ahead = build(&[leg(0.0, 320.0), turn(90.0, 300.0)]);
+    let from = |start: V3| {
+        let rest = ahead.points.iter().position(|p| p[0] < 0.0 || p[1] > start[1]).unwrap();
+        let mut r = trimmed(&ahead, rest);
+        r.points.insert(0, start);
+        r.roads.insert(0, RoadPoint::default());
+        r
+    };
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    let mut y = -10.0f32;
+    for t in (0..50_000).step_by(TICK_MS as usize) {
+        let away = t < 10_000;
+        let (heading_deg, start) = if away { (180.0, [0.0, start_y(y), 0.0]) } else { (0.0, [0.0, y, 0.0]) };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, y, 0.0],
+            heading_deg,
+            speed: 12.0,
+            route: RouteState::Ready(from(start)),
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
+        y += if away { -1.2 } else { 1.2 };
+        if y > 310.0 {
+            break;
+        }
+    }
+    said
+}
+
+#[test]
+fn a_route_starting_behind_a_car_driving_away_gets_its_turn_cues_once_the_car_turns_back() {
+    // From GTA 6 runs: the game kept routing from a node 9 m behind a car driving away from it, or kept the route
+    // that starts where the car turned away, and the guide counted down the route's next maneuver, "300m 앞",
+    // while the distance to it grew.
+    let rerouted = driving_away_then_back(|y| y + 9.0);
+    assert!(rerouted.iter().any(|s| s.1 == Event::UTurn && s.0 < 10_000), "{rerouted:?}");
+    for said in [rerouted, driving_away_then_back(|_| -1.0)] {
+        assert!(!said.iter().any(|s| s.1 == Event::TurnLeft && s.0 < 10_000), "{said:?}");
+        assert!(said.iter().any(|s| s.1 == Event::TurnLeft && s.2.is_none() && s.0 >= 10_000), "{said:?}");
+    }
+}
+
 #[test]
 fn a_route_the_game_moves_onto_the_next_lane_is_no_reroute() {
     // From a GTA 6 run: on a highway the game moved the route's first points 2 to 3 m and the guide said
@@ -1471,11 +1520,13 @@ fn start_cue_survives_a_wrong_way_warning_the_voice_cannot_say() {
     let mut guide = Guide::new(voice, limits());
     let mut said = Vec::new();
     for time_ms in (1_000..6_000).step_by(TICK_MS as usize) {
+        // The turn's cue, said while the car still faces along the route, holds the start cue until the wrong-way
+        // warning.
         let snap = Snapshot {
             time_ms,
             driving: true,
             pos: [0.0, 0.0, 0.0],
-            heading_deg: 180.0,
+            heading_deg: if time_ms == 1_000 { 0.0 } else { 180.0 },
             speed: 5.0,
             route: RouteState::Ready(route.clone()),
             weather: Weather::Clear,

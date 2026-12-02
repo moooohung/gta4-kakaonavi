@@ -1429,7 +1429,8 @@ impl Guide {
         let on_route = at.off_m < OFF_ROUTE_M;
         let along_route = delta(p[at.seg], p[(at.seg + 1).min(end)]);
         let against = turn_deg(heading_dir(s.heading_deg), along_route).abs() > WRONG_WAY_DEG;
-        if against && s.speed > WRONG_WAY_MIN_SPEED && on_route && !self.arrived {
+        let wrong_way = against && s.speed > WRONG_WAY_MIN_SPEED && on_route;
+        if wrong_way && !self.arrived {
             let since = *self.wrong_way_since.get_or_insert(now);
             if !self.wrong_way_said && now.wrapping_sub(since) >= WRONG_WAY_MS {
                 self.wrong_way_said = true;
@@ -1446,6 +1447,12 @@ impl Guide {
         } else if now.wrapping_sub(*self.following_since.get_or_insert(now)) >= WRONG_WAY_MS {
             self.departed = false;
         }
+        // Before the route's first point, however far from it, the car heads toward the route only if it heads
+        // toward that point.
+        let leaving_start = at.seg == 0
+            && at.along_m == 0.0
+            && s.speed > WRONG_WAY_MIN_SPEED
+            && turn_deg(heading_dir(s.heading_deg), delta(s.pos, p[0])).abs() > WRONG_WAY_DEG;
 
         let mut out = Vec::new();
         self.pair = None;
@@ -1488,7 +1495,12 @@ impl Guide {
             }
         }
 
-        if let (Some(m), Some(rem)) = (ahead.first(), next_m) {
+        // A car driving against its route or away from its start is not heading toward its maneuvers: their cues
+        // wait until it turns back.
+        if let (Some(m), Some(rem)) = (ahead.first(), next_m)
+            && !wrong_way
+            && !leaving_start
+        {
             let stages = self.maneuver_stages(route, m.event, m.index);
             let cue = (m.event, m.detail);
             out.extend(self.due(cue, stages, rem, s.speed, m.node, (Rank::AtManeuver, Rank::Distance), step));
