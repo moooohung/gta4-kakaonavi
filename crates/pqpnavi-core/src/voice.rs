@@ -7,7 +7,7 @@ use navpack::{Archive, Event, Utterance, When, compose, effect, phrase};
 use rodio::Source;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 
 /// The loudness every voice plays at: the default woman voice's (`snd_default_woman_kor`, -14.91) by `loudness`,
 /// so the volume setting keeps its meaning for that voice, and the shared effects, played as they are, keep the
@@ -22,18 +22,31 @@ pub struct Voice {
     pub name: String,
     archive: Arc<Archive>,
     pub book: Phrasebook,
-    gain: OnceLock<f32>,
-    measuring: Mutex<Option<std::thread::JoinHandle<f32>>>,
+    /// What the voice's audio is multiplied by to play at `TARGET_LUFS`, set once measured.
+    gain: Gain,
+}
+
+/// A gain that may still be being measured.
+type Gain = Arc<OnceLock<f32>>;
+
+/// Settles a gain at 1 if its measurement ends without one.
+struct Unmeasured(Gain);
+
+impl Drop for Unmeasured {
+    fn drop(&mut self) {
+        let _ = self.0.set(1.0);
+    }
 }
 
 /// The audio of one clip of an utterance and the gain it plays at.
 pub struct Clip {
     audio: Vec<u8>,
-    gain: f32,
+    gain: Gain,
 }
 
 impl Clip {
-    /// What the clip plays: its audio decoded at its gain, kept within full scale.
+    /// What the clip plays: its audio decoded at its gain, kept within full scale. A gain still being measured is
+    /// waited for when the clip starts to play, on the audio thread.
     pub fn source(self) -> Result<impl Source + Send + 'static, String> {
         let decoder = rodio::Decoder::new(std::io::Cursor::new(self.audio)).map_err(|e| e.to_string())?;
         Ok(Limit::new(decoder, self.gain))
@@ -61,6 +74,8 @@ fn integrated_lufs(mp3: &[u8]) -> Option<f64> {
 /// allows, easing down over the `window` frames before it and back up over the `window` frames after.
 struct Limit<S> {
     input: S,
+    /// The gain until the first frame is read, then `gain`.
+    pending: Option<Gain>,
     gain: f32,
     format: (rodio::ChannelCount, rodio::SampleRate),
     channels: usize,
@@ -82,12 +97,13 @@ struct Limit<S> {
 }
 
 impl<S: Source> Limit<S> {
-    fn new(input: S, gain: f32) -> Limit<S> {
+    fn new(input: S, gain: Gain) -> Limit<S> {
         let format = (input.channels(), input.sample_rate());
         let window = (format.1.get() / 100).max(1) as usize;
         Limit {
             input,
-            gain,
+            pending: Some(gain),
+            gain: 1.0,
             format,
             channels: format.0.get() as usize,
             window,
@@ -105,6 +121,9 @@ impl<S: Source> Limit<S> {
 
     /// Reads the next frame, or a silent one past the end of the input; false once the input has none left.
     fn read_frame(&mut self) -> bool {
+        if let Some(gain) = self.pending.take() {
+            self.gain = *gain.wait();
+        }
         let mut peak = 0.0f32;
         if !self.ended {
             match self.input.next() {
@@ -196,26 +215,33 @@ pub fn random(n: usize) -> usize {
 
 impl Voice {
     /// Reads the voice's archive; its gain is measured meanwhile on a thread of its own, since decoding its long
-    /// greetings takes several times as long as the read.
+    /// greetings takes several times as long as the read, and the game thread never waits for it.
     pub fn load(path: &Path, id: String, name: String) -> Result<Voice, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let archive = Arc::new(Archive::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?);
-        let book = archive.phrasebook();
-        let measured = archive.clone();
-        let measuring = std::thread::Builder::new()
-            .name("PqpNavi loudness".into())
-            .spawn(move || loudness(&measured).map_or(1.0, |lufs| 10f64.powf((TARGET_LUFS - lufs) / 20.0) as f32))
-            .inspect_err(|e| crate::log!("voice {id}: loudness not measured: {e}"))
-            .ok();
-        Ok(Voice { id, name, archive, book, gain: OnceLock::new(), measuring: Mutex::new(measuring) })
+        let archive = Archive::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Voice::measured_by(id, name, archive, |a| {
+            loudness(a).map_or(1.0, |lufs| 10f64.powf((TARGET_LUFS - lufs) / 20.0) as f32)
+        }))
     }
 
-    /// What the voice's audio is multiplied by to play at `TARGET_LUFS`, once measured; 1 if it could not be.
-    fn gain(&self) -> f32 {
-        *self.gain.get_or_init(|| {
-            let measuring = self.measuring.lock().map(|mut m| m.take()).unwrap_or_default();
-            measuring.and_then(|m| m.join().ok()).unwrap_or(1.0)
-        })
+    /// The voice of `archive`, its gain found by `measure` on a thread of its own.
+    fn measured_by(
+        id: String,
+        name: String,
+        archive: Archive,
+        measure: impl FnOnce(&Archive) -> f32 + Send + 'static,
+    ) -> Voice {
+        let archive = Arc::new(archive);
+        let book = archive.phrasebook();
+        let gain = Gain::default();
+        let (measured, settled) = (archive.clone(), Unmeasured(gain.clone()));
+        let spawned = std::thread::Builder::new().name("PqpNavi loudness".into()).spawn(move || {
+            let _ = settled.0.set(measure(&measured));
+        });
+        if let Err(e) = spawned {
+            crate::log!("voice {id}: loudness not measured: {e}");
+        }
+        Voice { id, name, archive, book, gain }
     }
 
     /// The audio of every clip of `u`: phrases in the take composed (a random one for those the app says so, the
@@ -224,12 +250,12 @@ impl Voice {
         u.ids()
             .iter()
             .filter_map(|&id| match effects.clips.get(&id) {
-                Some((audio, _)) => Some(Clip { audio: audio.clone(), gain: 1.0 }),
+                Some((audio, _)) => Some(Clip { audio: audio.clone(), gain: Arc::new(OnceLock::from(1.0)) }),
                 None => {
                     let takes = self.archive.takes(id);
                     let pick = if phrase::random_take(id) { random(takes.len().max(1)) } else { 0 };
                     let audio = takes.get(pick).and_then(|&t| self.archive.mp3(t))?.to_vec();
-                    Some(Clip { audio, gain: self.gain() })
+                    Some(Clip { audio, gain: self.gain.clone() })
                 }
             })
             .collect()
@@ -364,13 +390,57 @@ mod tests {
     use super::*;
     use std::num::NonZero;
 
+    /// An archive of phrase 101 alone: one silent MPEG-1 layer III frame (128 kbit/s, 44.1 kHz).
+    fn one_phrase_archive() -> Archive {
+        let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
+        frame.resize(417, 0);
+        let mut bytes = vec![0, 1, 0, 101];
+        bytes.extend(12u32.to_be_bytes());
+        bytes.extend((frame.len() as u32).to_be_bytes());
+        bytes.extend(frame);
+        Archive::parse(bytes).unwrap()
+    }
+
+    #[test]
+    fn a_voice_hands_out_its_clips_while_its_loudness_is_still_being_measured() {
+        // GTA IV previews a voice the frame it loads it: the clips must not wait for the measurement there.
+        let (release, measuring) = mpsc::channel::<()>();
+        let voice = Voice::measured_by("v".into(), "v".into(), one_phrase_archive(), move |_| {
+            let _ = measuring.recv();
+            2.0
+        });
+        let (done, clips) = mpsc::channel();
+        std::thread::spawn(move || done.send(voice.clips(&Utterance::from_ids(&[101]), &Effects::default()).len()));
+        let handed = clips.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release.send(());
+        assert_eq!(handed, Ok(1));
+    }
+
+    #[test]
+    fn a_clip_asked_for_before_its_gain_is_measured_plays_at_that_gain() {
+        let gain = Gain::default();
+        let clip = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(1000).unwrap(), [0.2; 100]);
+        let source = Limit::new(clip, gain.clone());
+        let playing = std::thread::spawn(move || source.collect::<Vec<f32>>());
+        let _ = gain.set(2.0);
+        let played = playing.join().unwrap();
+        assert_eq!(played.len(), 100);
+        assert!(played.iter().all(|s| (s - 0.4).abs() < 1e-6), "{played:?}");
+    }
+
+    #[test]
+    fn a_voice_whose_measurement_fails_plays_as_it_is() {
+        let voice = Voice::measured_by("v".into(), "v".into(), one_phrase_archive(), |_| panic!("no loudness"));
+        assert_eq!(*voice.gain.wait(), 1.0);
+    }
+
     #[test]
     fn a_boosted_clip_plays_within_full_scale_and_at_its_gain_away_from_its_peaks() {
         // 10 ms is 10 frames at 1 kHz. Doubled, a stretch at 0.9 would play at 1.8.
         let level = |i: usize| if (500..600).contains(&i) { 0.9 } else { 0.2 };
         let samples: Vec<f32> = (0..1100).map(|i| if i % 2 == 0 { level(i) } else { -level(i) }).collect();
         let clip = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(1000).unwrap(), samples);
-        let played: Vec<f32> = Limit::new(clip, 2.0).collect();
+        let played: Vec<f32> = Limit::new(clip, Arc::new(OnceLock::from(2.0))).collect();
         assert_eq!(played.len(), 1100);
         assert!(played.iter().all(|s| s.abs() <= 1.0), "{played:?}");
         let far: Vec<usize> = (0..1100).filter(|&i| !(480..620).contains(&i)).collect();
