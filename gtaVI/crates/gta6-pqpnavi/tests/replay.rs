@@ -445,6 +445,42 @@ fn a_car_driving_away_from_its_route_gets_no_turn_cue_while_its_place_reads_froz
     assert_eq!(behind, [], "{behind:?}");
 }
 
+fn fixture(file: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(file)).unwrap()
+}
+
+#[test]
+fn a_fork_the_map_names_replaces_its_own_turn_and_not_the_turn_before_it() {
+    // From the Mandy run c3-right-turns-ds-t1 (gt 383000 to 427000), its routes' map read from nodes.tsv: the route
+    // turns left at (-10.0, 2181.6), then 80 m on keeps right at a fork beside an overpass at (-4.7, 2262.2), which
+    // the map names. Both junctions are one junction group.
+    let r = replay_log(&fixture("gta6-c3-jog-fork.log"));
+    let turn = cues_at(&r, [-10.0, 2181.6, 0.0]);
+    assert!(!turn.is_empty() && turn.iter().all(|c| c.1 == Event::TurnLeft), "{turn:?}");
+    let fork: Vec<Event> = r
+        .said
+        .iter()
+        .filter(|(_, s)| s.node.is_some_and(|n| dist2d(n, [-4.7, 2262.2, 0.0]) <= 10.0))
+        .map(|(_, s)| s.event)
+        .collect();
+    assert!(fork.contains(&Event::Overpass) && !fork.contains(&Event::KeepRight), "{fork:?}");
+}
+
+#[test]
+fn informational_cues_leave_the_tunnel_stages_and_the_speeding_warning_their_turn() {
+    // From the Mandy run c6-x339-tunnel-n4-y1 (gt 95000 to 126000): a steep grade and then a keep-going cue took the
+    // speaker, so the tunnel's 350 m stage was dropped as late, its cue at the entrance came 65 m before it, and
+    // the speeding warning raised meanwhile went stale.
+    let r = replay_log(&fixture("gta6-c6-tunnel-contention.log"));
+    let tunnel: Vec<_> = r.said.iter().filter(|(_, s)| s.event == Event::Tunnel).map(|(_, s)| s).collect();
+    assert_eq!(tunnel.iter().map(|s| s.at_m).collect::<Vec<_>>(), [Some(350), None], "{tunnel:?}");
+    // The cue at the entrance starts at least 9 s ahead of it (`AT_TURN_LEAD_S`), at the car's 18 m/s or more.
+    assert!(tunnel[1].remaining_m.is_some_and(|m| m >= 150.0), "{tunnel:?}");
+    let dropped: Vec<Event> = r.dropped.iter().map(|(_, s)| s.event).collect();
+    assert!(!dropped.contains(&Event::Tunnel) && !dropped.contains(&Event::Speeding), "{dropped:?}");
+    assert!(events(&r.said).contains(&Event::Speeding), "{:?}", events(&r.said));
+}
+
 /// The rows of `nodes.tsv` (a dump of the game's `nodes*.bin`) along the street 7ab93050 the way its traffic goes,
 /// from (825.5, -971.0) to (273.4, 273.2): 60 mph, 40 mph from the junction at (816.1, -944.6) to the one at
 /// (734.7, -733.8), 60 mph again, and the tunnel from (493.5, -635.9) along x = 339 to (286.7, 247.8).
@@ -782,25 +818,14 @@ fn the_places_the_map_names_are_announced_there_and_nowhere_else() {
             })
             .map(|w| w[1].pos)
             .collect();
-        let cum: Vec<f32> = std::iter::once(0.0)
-            .chain(points.windows(2).scan(0.0, |len, w| {
-                *len += dist2d(w[0], w[1]);
-                Some(*len)
-            }))
-            .collect();
-        let along = |at: [f32; 2]| points.iter().position(|&p| near(p, at)).map(|i| cum[i]);
         for s in &said {
             let at = s.node.unwrap();
             let named = places.iter().any(|p| p.1 == s.event && near(at, p.0));
             // The road's own tunnel flag announces the tunnel where the route enters it, as before the map.
             let entrance = s.event == Event::Tunnel && tunnel_entrances.iter().any(|&e| dist2d(e, at) <= 1.0);
-            // The guide puts an overpass or underpass where the route starts to climb or dip to it, within 120 m,
-            // reading the route from the car on: past that start, it finds one nearer the crossing on the same ramp.
-            let ramp = m.structures.iter().any(|&(start, over)| {
-                s.event == if over { Event::Overpass } else { Event::Underpass }
-                    && along([at[0], at[1]]).zip(along(start)).is_some_and(|(a, b)| (0.0..=120.0).contains(&(a - b)))
-            });
-            assert!(named || entrance || ramp, "{} {:08x}: {:?} at {at:?}", m.file, m.to, s.event);
+            // An overpass or underpass only where the route starts to climb or dip to it, though the guide reads the
+            // route from the car on, which past that start shows the ramp no more.
+            assert!(named || entrance, "{} {:08x}: {:?} at {at:?}", m.file, m.to, s.event);
         }
         for (at, event, exit) in &places {
             let cues: Vec<_> = said.iter().filter(|s| s.event == *event && near(s.node.unwrap(), *at)).collect();

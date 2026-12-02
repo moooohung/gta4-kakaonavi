@@ -4,18 +4,13 @@
 
 use navpack::Event;
 use pqpnavi_core::guide::{
-    Clock, Fork, GivenManeuver, JunctionGeometry, Maneuver, Route, Side, Structure, cumulative, junction_groups,
-    maneuvers,
+    CONTEXT_MERGE_M, Clock, Fork, GRADE_SEPARATION_M, GivenManeuver, JunctionGeometry, Maneuver, RAMP_RISE_M, Route,
+    Side, Structure, cumulative, junction_groups, maneuvers,
 };
 
-/// The route's branch passes another road this much below or above it (the guide's grade separation).
-const GRADE_SEPARATION_M: f32 = 4.0;
-/// The route's own height at the crossing differs this much from the fork's, so the branch itself dips or
-/// climbs (the guide's ramp rise).
-const RAMP_RISE_M: f32 = 3.0;
 /// A fork leads into the structure only this close before it: the guide drops the structure's own cue within
 /// this distance of a cue into it.
-const FORK_STRUCTURE_M: f32 = 150.0;
+const FORK_STRUCTURE_M: f32 = CONTEXT_MERGE_M;
 
 /// How far road `d` bends from the approach of `g`, positive to the left.
 fn bend(g: &JunctionGeometry, d: [f32; 2]) -> f32 {

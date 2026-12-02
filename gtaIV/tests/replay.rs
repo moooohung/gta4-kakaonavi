@@ -174,6 +174,22 @@ fn fork_phrases_are_said_where_the_roads_prove_the_fork_and_nowhere_else() {
 }
 
 #[test]
+fn a_street_level_beneath_an_elevated_road_is_no_underpass() {
+    // Session 1796112557 run 1 drives level under the road 38 m above 1128.4,-335.2, its route starting less than
+    // 120 m before the crossing as the GPS redraws it from the car.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let session = Session::parse(&std::fs::read_to_string(root.join("tests/data/session-1796112557.log")).unwrap());
+    let (said, dropped) = session.replay(&load(root, "snd_default_woman_kor"));
+    let under: Vec<[f32; 3]> = said
+        .iter()
+        .chain(&dropped)
+        .filter(|s| s.run == 1 && s.say.event == Event::Underpass)
+        .filter_map(|s| s.say.node.filter(|n| (n[0] - 1128.4).hypot(n[1] + 335.2) < 30.0))
+        .collect();
+    assert!(under.is_empty(), "{under:?}");
+}
+
+#[test]
 fn road_data_cues_are_said_by_voices_with_their_phrases_only() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     // The drive with road data was recorded with a 50 km/h city limit in PqpNavi.ini.

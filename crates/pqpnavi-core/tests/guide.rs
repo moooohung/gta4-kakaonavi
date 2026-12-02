@@ -760,7 +760,8 @@ fn the_tunnel_a_fork_leads_into_gets_no_cue_of_its_own() {
 fn grade_separated(route_z: f32, other_z: f32) -> Route {
     let ramp = |z| Leg { z, ..leg(0.0, 100.0) };
     let mut route = build(&[leg(0.0, 400.0), ramp(route_z * 0.5), ramp(route_z), ramp(route_z * 0.5), leg(0.0, 400.0)]);
-    let seg = route.points.iter().position(|p| p[1] >= 650.0).unwrap();
+    // At the top (or bottom) of the ramp, 500 to 600 m along.
+    let seg = route.points.iter().position(|p| p[1] >= 550.0).unwrap();
     route.crossings.push(Crossing { seg, t: 0.5, z: other_z });
     route
 }

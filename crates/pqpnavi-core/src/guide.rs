@@ -64,9 +64,9 @@ const SHARP_CURVE_DEG: f32 = 60.0;
 const CURVE_CLEAR_M: f32 = 25.0;
 const TUNNEL_MIN_M: f32 = 50.0;
 /// Another road this much above or below the route at a crossing.
-const GRADE_SEPARATION_M: f32 = 4.0;
+pub const GRADE_SEPARATION_M: f32 = 4.0;
 /// The route climbs or dips this much around the crossing, so it is the route that goes over or under.
-const RAMP_RISE_M: f32 = 3.0;
+pub const RAMP_RISE_M: f32 = 3.0;
 const RAMP_LOOK_M: f32 = 120.0;
 /// Korea's slope warning signs (도로교통법 시행규칙 별표 6, signs 116 and 117) mark grades from 3 % on roads
 /// designed for 100 km/h to 10 % on the slowest; a grade steep for any road is the last.
@@ -74,7 +74,7 @@ const STEEP_GRADE: f32 = 0.10;
 /// A grade is measured over at least this much route, so a node's height rounding does not make one.
 const GRADE_SPAN_M: f32 = 50.0;
 /// Contexts of one kind closer than this are one.
-const CONTEXT_MERGE_M: f32 = 150.0;
+pub const CONTEXT_MERGE_M: f32 = 150.0;
 /// The speed (m/s, about 11 km/h) at which a car counts as moved off; getting in can nudge a car below it.
 const MOVED_OFF_SPEED: f32 = 3.0;
 const SPEEDING_MS: u32 = 5_000;
@@ -418,14 +418,16 @@ impl Route {
 
     /// The lane the game names for the maneuver at point `index`.
     fn given_lane(&self, index: usize) -> Option<Lane> {
-        let groups = junction_groups(self);
-        self.lanes.iter().find(|l| same_place(&groups, l.index, index)).map(|l| l.lane)
+        let (groups, cum) = (junction_groups(self), cumulative(&self.points));
+        self.lanes.iter().find(|l| one_maneuver(&groups, &cum, l.index, index)).map(|l| l.lane)
     }
 }
 
-/// Route points `a` and `b` are one place: the same point, or in one of the junction groups `groups`.
-fn same_place(groups: &[Vec<usize>], a: usize, b: usize) -> bool {
-    a == b || groups.iter().any(|g| g.contains(&a) && g.contains(&b))
+/// Route points `a` and `b` are the place of one maneuver: the same point, or in one of the junction groups `groups`
+/// no farther apart along the route (`cum`) than one maneuver spans. A group can hold several maneuvers, such as the
+/// turns of a jog.
+fn one_maneuver(groups: &[Vec<usize>], cum: &[f32], a: usize, b: usize) -> bool {
+    a == b || (groups.iter().any(|g| g.contains(&a) && g.contains(&b)) && (cum[a] - cum[b]).abs() <= SAME_TURN_M)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -949,7 +951,14 @@ pub fn maneuvers(route: &Route, has: impl Fn(u16) -> bool) -> Vec<Point> {
         if !straight_on && !says(g.maneuver, &has) {
             continue;
         }
-        out.retain(|m| !same_place(&groups, m.index, g.index));
+        // The maneuver it names is the one nearest it; the others of its junction group stay.
+        let off = |m: &Point| (cum[m.index] - cum[g.index]).abs();
+        let named = (0..out.len())
+            .filter(|&i| one_maneuver(&groups, &cum, out[i].index, g.index))
+            .min_by(|&a, &b| off(&out[a]).total_cmp(&off(&out[b])));
+        if let Some(i) = named {
+            out.remove(i);
+        }
         if !straight_on {
             let (event, detail) = g.maneuver.cue();
             let turn = turn_at(route, g.index, DIRECTION_SPAN_M);
@@ -1046,10 +1055,11 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
         let Some(&next) = p.get(c.seg + 1) else { continue };
         let z = p[c.seg][2] + (next[2] - p[c.seg][2]) * c.t;
         let along = cum[c.seg] + (cum[c.seg + 1] - cum[c.seg]) * c.t;
-        // The route comes down after the crossing (or climbs back) and, where the route still shows it, climbed
-        // to it before, so it is the route that goes over or under, not a street under an elevated road.
-        let Some(after) = z_at(along + RAMP_LOOK_M) else { continue };
-        let sides: Vec<f32> = [Some(after), z_at(along - RAMP_LOOK_M)].into_iter().flatten().collect();
+        // The route climbs to the crossing and comes down after it (or dips and climbs back), so it is the route
+        // that goes over or under, not a street under an elevated road. A route that starts closer than that to the
+        // crossing, from a car already on the ramp or level beneath the road, cannot tell them apart.
+        let (Some(before), Some(after)) = (z_at(along - RAMP_LOOK_M), z_at(along + RAMP_LOOK_M)) else { continue };
+        let sides = [before, after];
         let event = if z - c.z >= GRADE_SEPARATION_M && sides.iter().all(|&zs| z - zs >= RAMP_RISE_M) {
             Event::Overpass
         } else if c.z - z >= GRADE_SEPARATION_M && sides.iter().all(|&zs| zs - z >= RAMP_RISE_M) {
@@ -1107,6 +1117,11 @@ fn turn_event(e: Event) -> bool {
             | JoinAfterBranch
             | UnprotectedLeft
     )
+}
+
+/// An event of a structure the route goes into, over or under.
+fn structure_event(e: Event) -> bool {
+    matches!(e, Event::Tunnel | Event::Overpass | Event::Underpass)
 }
 
 /// What the cues of a place say, where it is, and the maneuver after it they name too.
@@ -1182,6 +1197,7 @@ enum Rank {
     ContextNow,
     Distance,
     Lane,
+    Speeding,
     ContextDistance,
     Continue,
     Destination,
@@ -1205,6 +1221,16 @@ impl Candidate {
     /// A cue about a maneuver: at a junction, its distance stages, or the wrong-way U-turn.
     fn maneuver(&self) -> bool {
         matches!(self.rank, Rank::AtManeuver | Rank::Distance) || self.say.event == Event::UTurn
+    }
+
+    /// What the cue must not lose the speaker to, lowest first: a maneuver's cues, then the cues of a structure on
+    /// the route, then the rest. A cue waits rather than make one of a lower level late.
+    fn level(&self) -> u8 {
+        match self.say.event {
+            _ if self.maneuver() => 0,
+            e if structure_event(e) => 1,
+            _ => 2,
+        }
     }
 
     /// Waiting `wait_ms` at `speed` would bring the car past the point where this cue is late.
@@ -1283,9 +1309,9 @@ pub struct Guide {
     moved_off: bool,
     /// What plays, as far as cutting it short goes.
     playing: Playing,
-    /// Route distance until the next maneuver's next cue comes due; a cue of lesser importance that would
-    /// still play then waits.
-    maneuver_cue_in_m: Option<f32>,
+    /// Route distance until the next cue of the next maneuver and of each structure ahead comes due, with that cue's
+    /// level (`Candidate::level`); a cue of a higher level that would still play then waits.
+    cues_in_m: Vec<(u8, f32)>,
 }
 
 impl Guide {
@@ -1328,7 +1354,7 @@ impl Guide {
             speeding_said: None,
             moved_off: false,
             playing: Playing::Guidance,
-            maneuver_cue_in_m: None,
+            cues_in_m: Vec::new(),
         }
     }
 
@@ -1500,6 +1526,22 @@ impl Guide {
         }
         kept.extend(place);
         kept
+    }
+
+    /// Route distance until the next cue of `target`, `remaining` metres ahead, comes due; None when none is left.
+    fn next_cue_in_m(
+        &self,
+        target: Target,
+        (stages, at_place): (Tier, bool),
+        remaining: f32,
+        speed: f32,
+    ) -> Option<f32> {
+        let (event, node) = (target.cue.event, target.node);
+        self.cues(target, stages, at_place, remaining, speed)
+            .into_iter()
+            .filter(|(trigger, c)| *trigger < remaining && !self.played.contains(&Key::new(node, event, c.at_m)))
+            .map(|(trigger, _)| remaining - trigger)
+            .reduce(f32::min)
     }
 
     /// The cue of `target` due at `remaining`: the last one whose trigger distance was crossed. Earlier crossed
@@ -1728,12 +1770,7 @@ impl Guide {
             // they are next.
             let target = self.maneuver_target(route, m, &ahead[1..], &cum, at.along_m);
             out.extend(self.due(target, stages, (rem, s.speed), (Rank::AtManeuver, Rank::Distance), step));
-            self.maneuver_cue_in_m = self
-                .cues(target, stages.0, stages.1, rem, s.speed)
-                .into_iter()
-                .filter(|(trigger, c)| *trigger < rem && !self.played.contains(&Key::new(m.node, m.event, c.at_m)))
-                .map(|(trigger, _)| rem - trigger)
-                .reduce(f32::min);
+            self.cues_in_m.extend(self.next_cue_in_m(target, stages, rem, s.speed).map(|m| (0, m)));
             out.extend(self.lane_cue(route, m, stages.0, rem));
         }
         for c in contexts_with(route, self.camera_mode) {
@@ -1763,6 +1800,9 @@ impl Guide {
             };
             let ranks = (Rank::ContextNow, Rank::ContextDistance);
             out.extend(self.due(Target::at(&c), stages, (rem, s.speed), ranks, step));
+            if structure_event(c.event) {
+                self.cues_in_m.extend(self.next_cue_in_m(Target::at(&c), stages, rem, s.speed).map(|m| (1, m)));
+            }
         }
         let stages = self.maneuver_stages(route, Event::Destination, end);
         let target = Target { cue: Event::Destination.into(), node: route.dest, then: None };
@@ -1774,7 +1814,7 @@ impl Guide {
         let now = s.time_ms;
         let mut step = Step::default();
         let mut candidates = Vec::new();
-        self.maneuver_cue_in_m = None;
+        self.cues_in_m.clear();
         self.held = false;
         if !s.driving {
             self.forget_route();
@@ -1834,10 +1874,18 @@ impl Guide {
                 self.announcement = Some(a);
             }
         }
-        let (stale, fresh): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.notices).into_iter().partition(|n| now.wrapping_sub(n.since) > ANNOUNCE_STALE_MS);
+        let speeding = self.speeding_since.is_some();
+        // A speeding warning holds as long as the car speeds, however long other cues keep the speaker.
+        let stale = |n: &Announcement| match n.say.event {
+            Event::Speeding => !speeding,
+            _ => now.wrapping_sub(n.since) > ANNOUNCE_STALE_MS,
+        };
+        let (stale, fresh): (Vec<_>, Vec<_>) = std::mem::take(&mut self.notices).into_iter().partition(stale);
         step.dropped.extend(stale.iter().map(|n| n.say));
-        candidates.extend(fresh.iter().map(|n| Candidate::new(Rank::Notice, n.say, None)));
+        candidates.extend(fresh.iter().map(|n| {
+            let rank = if n.say.event == Event::Speeding { Rank::Speeding } else { Rank::Notice };
+            Candidate::new(rank, n.say, None)
+        }));
         self.notices = fresh;
 
         let waited = std::mem::take(&mut self.waiting);
@@ -1874,21 +1922,22 @@ impl Guide {
         // An extra cue was let run on the promise that the cue fits after its audio, so its pause can't hold the cue.
         let greeted = matches!(self.playing, Playing::Extra) && now >= self.speaking_until;
         let idle = now >= self.busy_until || greeted;
-        let maneuvers: Vec<Candidate> = candidates.iter().filter(|c| c.maneuver()).copied().collect();
+        let protected: Vec<Candidate> = candidates.iter().filter(|c| c.level() < 2).copied().collect();
         let in_the_way = |c: &Candidate| {
-            let ms = c.say.duration_ms + GAP_MS;
+            let (ms, level) = (c.say.duration_ms + GAP_MS, c.level());
             (matches!(
                 c.rank,
                 Rank::Lane
+                    | Rank::Speeding
                     | Rank::ContextNow
                     | Rank::ContextDistance
                     | Rank::Continue
                     | Rank::Destination
                     | Rank::Notice
-            ) && self.maneuver_cue_in_m.is_some_and(|m| s.speed * ms as f32 / 1000.0 > m))
-                // A cue about no maneuver, the greeting included, also waits while it would hold a due maneuver
-                // cue until it is late.
-                || (!c.maneuver() && c.rank != Rank::Arrive && maneuvers.iter().any(|m| m.late_after(ms, s.speed)))
+            ) && self.cues_in_m.iter().any(|&(l, m)| l < level && s.speed * ms as f32 / 1000.0 > m))
+                // Any cue but the arrival, the greeting included, also waits while it would hold a due cue of a
+                // lower level until it is late.
+                || (c.rank != Rank::Arrive && protected.iter().any(|p| p.level() < level && p.late_after(ms, s.speed)))
         };
         let mut chosen = None;
         // What plays is cut only for a cue that may cut it, so a cue ranked ahead that may not waits behind that cue.
