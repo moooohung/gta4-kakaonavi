@@ -12,22 +12,32 @@ setlocal EnableExtensions
 set "SELF=%~f0"
 if "%~1"=="__private" (
     set "RUNNER_DIR=%~2"
-    set "MODE=%~3"
+    call :args "%~3" "%~4"
 )
-rem Runs GTA 6 once with PqpNavi's test settings and then puts the user's own files back, whichever way the game
-rem ends. The game starts the way Foxhound's README says (Foxhound.exe --play): the saved launcher.ini settings and
-rem the shader and pipeline caches built with them. The title's saves and storage (%LOCALAPPDATA%\victory\data, the
-rem story progress among them) are mirrored first and mirrored back afterwards, so a test drive changes no save. If an
-rem earlier run never got to put the files back, they go back before anything else; the saves as they are then (a
-rem normal launch may have saved since) are first copied to _pqpnavi-test\kept-saves\<date-time>, so no save is lost.
+rem Runs GTA 6 once in one of its engines with PqpNavi's test settings and then puts the user's own files back,
+rem whichever way the game ends. Each engine lives in its own folder of the game folder and starts the way its own
+rem README says; its saves and settings are copied first and put back afterwards, so a test drive changes no save:
+rem   foxhound  foxhound\Foxhound.exe --play: the saved launcher.ini settings and the shader and pipeline caches built
+rem             with them. Saves %LOCALAPPDATA%\victory\data; settings %LOCALAPPDATA%\foxhound\launcher.ini and
+rem             controls.txt, %LOCALAPPDATA%\victory\victory-settings.txt.
+rem   mandy     mandy\scripts\play-d3d12.ps1 -Game <game folder>: builds mandy\d3d12\target\diag\leonida.exe when it
+rem             is missing, translates the shaders and runs the title. Saves and the title's settings
+rem             %LOCALAPPDATA%\Leonida\d3d12\data.
+rem   leila     leila\leila.exe opens its window, and PLAY there starts its engine, which it unpacks as
+rem             %LOCALAPPDATA%\Leila\engine\victory.exe. Saves %LOCALAPPDATA%\Leila\data; settings
+rem             %APPDATA%\Leila\config.json and %LOCALAPPDATA%\Leila\bindings.ini.
+rem If an earlier run never got to put the files back, they go back before anything else, for the engine that run
+rem used; the saves as they are then (a normal launch may have saved since) are first copied to
+rem _pqpnavi-test\kept-saves\<date-time>, so no save is lost.
 rem The test files are applied, the game run and the files put back by a supervisor this launcher starts without a
 rem window (its output goes to _pqpnavi-test\supervisor.log, shown here when it ends), so closing or killing this
-rem launcher still restores them when the game exits. The supervisor inherits the lock, and the game gets this run's
-rem token (PQPNAVI_TEST_RUN, also in the pending mark): PqpNavi turns its test behaviour on only when the two match,
-rem so test files left behind do nothing in a normal launch.
-rem   PqpNavi-test.bat           run with _pqpnavi-test\PqpNavi.test.ini (requires it unless dry-run)
-rem   PqpNavi-test.bat dry-run   back up, apply and restore the files without starting the game
-rem   PqpNavi-test.bat restore   only put back what an interrupted run left
+rem launcher still restores them when the engine's processes have ended. The supervisor inherits the lock, and the
+rem game gets this run's token (PQPNAVI_TEST_RUN, also in the pending mark): PqpNavi turns its test behaviour on only
+rem when the two match, so test files left behind do nothing in a normal launch.
+rem   PqpNavi-test.bat [engine]           run with _pqpnavi-test\PqpNavi.test.ini (requires it unless dry-run)
+rem   PqpNavi-test.bat [engine] dry-run   back up, apply and restore the files without starting the game
+rem   PqpNavi-test.bat restore            only put back what an interrupted run left
+rem engine: foxhound (the default), mandy or leila.
 
 if defined PQPNAVI_GAME_DIR (
     set "GAME_DIR=%PQPNAVI_GAME_DIR%"
@@ -42,22 +52,17 @@ if not exist "%GAME_DIR%\game_scarlett_master.exe" (
     echo Missing "%GAME_DIR%\game_scarlett_master.exe".
     exit /b 1
 )
-if not exist "%GAME_DIR%\victory.exe" (
-    echo Missing "%GAME_DIR%\victory.exe".
+if /i not "%MODE%"=="" if /i not "%MODE%"=="dry-run" if /i not "%MODE%"=="restore" (
+    echo Unknown engine or mode "%MODE%": PqpNavi-test.bat [foxhound^|mandy^|leila] [dry-run], or PqpNavi-test.bat restore.
     exit /b 1
 )
-if not exist "%GAME_DIR%\Foxhound.exe" (
-    echo Missing "%GAME_DIR%\Foxhound.exe".
-    exit /b 1
-)
+call :engine "%ENGINE%" || exit /b 1
 
 set "STATE=%GAME_DIR%\_pqpnavi-test"
 set "BACKUP=%STATE%\backup"
 set "PENDING=%STATE%\pending"
 
 set "GAME_FILES=xinput1_4.dll winmm.dll PqpNavi6.dll PqpNavi.ini PqpNavi.test.ini PqpNavi.log"
-set "FOXHOUND_DIR=%LOCALAPPDATA%\foxhound"
-set "TITLE_DATA_DIR=%LOCALAPPDATA%\victory"
 
 if "%~1"=="__supervise" goto supervise
 
@@ -68,7 +73,7 @@ set "LOCKED="
 2>nul (
     9>"%STATE%\lock" (
         set "LOCKED=1"
-        call :main %MODE%
+        call :main
     )
 )
 set "RC=%ERRORLEVEL%"
@@ -78,18 +83,65 @@ if not defined LOCKED (
 )
 exit /b %RC%
 
+rem The engine is the first argument when it names one; the mode follows it, or is the first argument.
+:args
+set "ENGINE=foxhound"
+set "MODE=%~1"
+for %%E in (foxhound mandy leila) do if /i "%~1"=="%%E" (
+    set "ENGINE=%%E"
+    set "MODE=%~2"
+)
+exit /b 0
+
+rem Sets what a run in engine %1 starts, waits for, and backs up.
+:engine
+for %%E in (foxhound mandy leila) do if /i "%~1"=="%%E" goto engine_%%E
+echo Unknown engine "%~1": foxhound, mandy or leila.
+exit /b 1
+
+:engine_foxhound
+set "ENGINE=foxhound"
+set "ENGINE_DIR=%GAME_DIR%\foxhound"
+set "LAUNCHER=%GAME_DIR%\foxhound\Foxhound.exe"
+set "PROCS=Foxhound.exe victory.exe"
+set "PROC_DIRS=%GAME_DIR%\foxhound"
+set SETTINGS="%LOCALAPPDATA%\foxhound\launcher.ini" "%LOCALAPPDATA%\foxhound\controls.txt" "%LOCALAPPDATA%\victory\victory-settings.txt"
+set "SAVES=%LOCALAPPDATA%\victory\data"
+exit /b 0
+
+:engine_mandy
+set "ENGINE=mandy"
+set "ENGINE_DIR=%GAME_DIR%\mandy"
+set "LAUNCHER=%GAME_DIR%\mandy\scripts\play-d3d12.ps1"
+set "PROCS=leonida.exe"
+set "PROC_DIRS=%GAME_DIR%\mandy"
+set "SETTINGS="
+set "MANDY_DATA=%LOCALAPPDATA%\Leonida\d3d12"
+set "SAVES=%LOCALAPPDATA%\Leonida\d3d12\data"
+exit /b 0
+
+:engine_leila
+set "ENGINE=leila"
+set "ENGINE_DIR=%GAME_DIR%\leila"
+set "LAUNCHER=%GAME_DIR%\leila\leila.exe"
+set "PROCS=leila.exe victory.exe"
+set "PROC_DIRS=%GAME_DIR%\leila|%LOCALAPPDATA%\Leila\engine"
+set SETTINGS="%APPDATA%\Leila\config.json" "%LOCALAPPDATA%\Leila\bindings.ini"
+set "SAVES=%LOCALAPPDATA%\Leila\data"
+exit /b 0
+
 :main
 forfiles /p "%TEMP%" /m PqpNavi-test-*.bat /d -1 /c "cmd /d /c del /f /q @path" >nul 2>&1
+if exist "%PENDING%" call :recover || exit /b 1
+if /i "%MODE%"=="restore" exit /b 0
 call :wait_game || exit /b 1
-if exist "%PENDING%" (
-    set "KEEP_CURRENT=1"
-    call :restore || exit /b 1
-    set "KEEP_CURRENT="
+if not exist "%LAUNCHER%" (
+    echo Missing "%LAUNCHER%": the %ENGINE% engine goes in "%ENGINE_DIR%".
+    exit /b 1
 )
-if /i "%~1"=="restore" exit /b 0
 
 set "DRY_RUN="
-if /i "%~1"=="dry-run" set "DRY_RUN=1"
+if /i "%MODE%"=="dry-run" set "DRY_RUN=1"
 if not defined DRY_RUN if not exist "%STATE%\PqpNavi.test.ini" (
     echo Missing "%STATE%\PqpNavi.test.ini".
     exit /b 1
@@ -99,8 +151,8 @@ rem Everything is backed up before the pending mark, and nothing changes before 
 if exist "%BACKUP%" rd /s /q "%BACKUP%"
 if exist "%BACKUP%" goto backup_failed
 md "%BACKUP%\game" || goto backup_failed
-md "%BACKUP%\foxhound" || goto backup_failed
-md "%BACKUP%\victory" || goto backup_failed
+md "%BACKUP%\local" || goto backup_failed
+(echo %ENGINE%)>"%BACKUP%\engine.txt" || goto backup_failed
 type nul > "%BACKUP%\absent_game.txt" || goto backup_failed
 type nul > "%BACKUP%\absent_local.txt" || goto backup_failed
 
@@ -112,14 +164,12 @@ for %%F in (%GAME_FILES%) do (
     )
 )
 
-call :backup_one "%FOXHOUND_DIR%\launcher.ini" "%BACKUP%\foxhound\launcher.ini" || goto backup_failed
-call :backup_one "%FOXHOUND_DIR%\controls.txt" "%BACKUP%\foxhound\controls.txt" || goto backup_failed
-call :backup_one "%TITLE_DATA_DIR%\victory-settings.txt" "%BACKUP%\victory\victory-settings.txt" || goto backup_failed
-if exist "%TITLE_DATA_DIR%\data\" (
-    robocopy "%TITLE_DATA_DIR%\data" "%BACKUP%\victory-data" /MIR /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if defined SETTINGS for %%F in (%SETTINGS%) do call :backup_one "%%~F" "%BACKUP%\local\%%~nxF" || goto backup_failed
+if exist "%SAVES%\" (
+    robocopy "%SAVES%" "%BACKUP%\saves" /MIR /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
     if errorlevel 8 goto backup_failed
 ) else (
-    type nul > "%BACKUP%\victory-data-absent" || goto backup_failed
+    type nul > "%BACKUP%\saves-absent" || goto backup_failed
 )
 
 set "PQPNAVI_TEST_RUN=%RANDOM%%RANDOM%-%RANDOM%%RANDOM%-%RANDOM%%RANDOM%"
@@ -130,10 +180,28 @@ rem handles, the lock among them (.NET starts it with handle inheritance on).
 set "PQPNAVI_SELF=%SELF%"
 set "SUPERVISOR_LOG=%STATE%\supervisor.log"
 if exist "%SUPERVISOR_LOG%" del /f /q "%SUPERVISOR_LOG%"
+if /i "%ENGINE%"=="leila" if not defined DRY_RUN echo Leila's window opens: press PLAY there. The files go back once Leila and its game have closed.
 pwsh -NoProfile -NonInteractive -Command "$q = [char]34; $si = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c ' + $q + $q + $env:PQPNAVI_SELF + $q + ' __supervise >' + $q + $env:SUPERVISOR_LOG + $q + ' 2>&1' + $q); $si.UseShellExecute = $false; $si.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($si); $p.WaitForExit(); exit $p.ExitCode"
 set "RC=%ERRORLEVEL%"
 if exist "%SUPERVISOR_LOG%" type "%SUPERVISOR_LOG%"
 exit /b %RC%
+
+rem Puts back the files of the run whose pending mark is in place, for the engine it ran in.
+:recover
+set "RUN_ENGINE=%ENGINE%"
+set "BACKUP_ENGINE="
+if exist "%BACKUP%\engine.txt" set /p BACKUP_ENGINE=<"%BACKUP%\engine.txt"
+if not defined BACKUP_ENGINE (
+    echo An earlier test run left "%PENDING%" without its engine in "%BACKUP%\engine.txt"; nothing was put back.
+    exit /b 1
+)
+call :engine "%BACKUP_ENGINE%" || exit /b 1
+call :wait_game || exit /b 1
+set "KEEP_CURRENT=1"
+call :restore || exit /b 1
+set "KEEP_CURRENT="
+call :engine "%RUN_ENGINE%"
+exit /b 0
 
 :supervise
 set "MARK="
@@ -157,18 +225,33 @@ if exist "%GAME_DIR%\PqpNavi.log" del "%GAME_DIR%\PqpNavi.log"
 
 set "RUN_RC=0"
 if defined DRY_RUN goto ran
-
-rem A batch file waits for Foxhound.exe, which prepares shaders and pipelines and then starts victory.exe;
-rem :wait_game below waits for whichever of them outlives it.
-pushd "%GAME_DIR%"
-"%GAME_DIR%\Foxhound.exe" --play --game "%GAME_DIR%"
-set "RUN_RC=%ERRORLEVEL%"
-popd
+call :play_%ENGINE%
 
 :ran
 call :wait_game || exit /b 1
 call :restore || exit /b 1
 exit /b %RUN_RC%
+
+rem A batch file waits for Foxhound.exe, which prepares shaders and pipelines and then starts victory.exe;
+rem :wait_game waits for whichever of them outlives it.
+:play_foxhound
+pushd "%GAME_DIR%"
+"%LAUNCHER%" --play --game "%GAME_DIR%"
+set "RUN_RC=%ERRORLEVEL%"
+popd
+exit /b 0
+
+rem Mandy's own start; the script returns when the game ends. Its data folder is named, so it is the one backed up.
+:play_mandy
+powershell -NoProfile -ExecutionPolicy Bypass -File "%LAUNCHER%" -Game "%GAME_DIR%" -Data "%MANDY_DATA%"
+set "RUN_RC=%ERRORLEVEL%"
+exit /b 0
+
+rem Leila starts the game only from PLAY in its window; :wait_game waits for the window and the game to close.
+:play_leila
+"%LAUNCHER%"
+set "RUN_RC=%ERRORLEVEL%"
+exit /b 0
 
 :backup_one
 if exist "%~1" (
@@ -187,10 +270,10 @@ echo Could not apply the test settings; putting the previous files back.
 call :restore
 exit /b 1
 
-rem Waits while a Foxhound.exe or victory.exe of this game folder runs; another install's do not count. One whose path
-rem cannot be read any more (a process being torn down still holds its files) counts until it is gone.
+rem Waits while one of the engine's processes runs from one of its folders; another install's do not count. One whose
+rem path cannot be read any more (a process being torn down still holds its files) counts until it is gone.
 :wait_game
-pwsh -NoProfile -NonInteractive -Command "$d = [IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd('\') + '\'; while (@(Get-CimInstance Win32_Process -Filter 'name=''victory.exe'' or name=''Foxhound.exe''' -ErrorAction Stop | Where-Object { -not $_.ExecutablePath -or $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }).Count) { Start-Sleep -Seconds 2 }" || (
+pwsh -NoProfile -NonInteractive -Command "$d = $env:PROC_DIRS -split '\|' | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') + '\' }; $n = $env:PROCS -split ' '; while (@(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $p = $_.ExecutablePath; $n -contains $_.Name -and (-not $p -or @($d | Where-Object { $p.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count) }).Count) { Start-Sleep -Seconds 2 }" || (
     echo Could not tell whether the game still runs; the files stay as they are.
     exit /b 1
 )
@@ -213,18 +296,16 @@ for %%F in (%GAME_FILES%) do (
     )
 )
 
-call :restore_one "%FOXHOUND_DIR%\launcher.ini" "%BACKUP%\foxhound\launcher.ini"
-call :restore_one "%FOXHOUND_DIR%\controls.txt" "%BACKUP%\foxhound\controls.txt"
-call :restore_one "%TITLE_DATA_DIR%\victory-settings.txt" "%BACKUP%\victory\victory-settings.txt"
-if exist "%BACKUP%\victory-data\" (
-    robocopy "%BACKUP%\victory-data" "%TITLE_DATA_DIR%\data" /MIR /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if defined SETTINGS for %%F in (%SETTINGS%) do call :restore_one "%%~F" "%BACKUP%\local\%%~nxF"
+if exist "%BACKUP%\saves\" (
+    robocopy "%BACKUP%\saves" "%SAVES%" /MIR /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
     if errorlevel 8 set "FAILED=1"
     rem The mirror changes files inside folders it keeps, which moves those folders' times; this puts them back.
-    robocopy "%BACKUP%\victory-data" "%TITLE_DATA_DIR%\data" /E /DCOPY:T /XF * /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+    robocopy "%BACKUP%\saves" "%SAVES%" /E /DCOPY:T /XF * /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
     if errorlevel 8 set "FAILED=1"
-) else if exist "%BACKUP%\victory-data-absent" (
-    if exist "%TITLE_DATA_DIR%\data\" rd /s /q "%TITLE_DATA_DIR%\data"
-    if exist "%TITLE_DATA_DIR%\data\" set "FAILED=1"
+) else if exist "%BACKUP%\saves-absent" (
+    if exist "%SAVES%\" rd /s /q "%SAVES%"
+    if exist "%SAVES%\" set "FAILED=1"
 )
 
 if defined FAILED (
@@ -242,12 +323,12 @@ rem Before a recovery puts the saves of an earlier run back, copies the saves as
 rem have saved since that run) to _pqpnavi-test\kept-saves\<date-time>.
 :keep_current
 if not defined KEEP_CURRENT exit /b 0
-if not exist "%TITLE_DATA_DIR%\data\" exit /b 0
+if not exist "%SAVES%\" exit /b 0
 set "STAMP="
 for /f "usebackq delims=" %%T in (`pwsh -NoProfile -NonInteractive -Command "Get-Date -Format yyyyMMdd-HHmmss"`) do set "STAMP=%%T"
 if not defined STAMP exit /b 1
 set "KEPT=%STATE%\kept-saves\%STAMP%"
-robocopy "%TITLE_DATA_DIR%\data" "%KEPT%" /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+robocopy "%SAVES%" "%KEPT%" /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
 if errorlevel 8 exit /b 1
 echo Recovering an earlier test run: the saves as they were before it are kept in "%KEPT%".
 exit /b 0
