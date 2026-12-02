@@ -94,7 +94,7 @@
 
 | 항목 | 상태 | 근거 (`게임 파일` / `world-scan`) | 세부 내용 |
 | :--- | :--- | :--- | :--- |
-| 요금소 (Toll Booth) | `[확인됨]` (기능 존재) / `[미확정]` (정적 월드 좌표) | `data.rpf/#24` 영어 GXT (`"Pay Toll (~1$~)"`, `"Road Tolls Paid"`, `"Toll Charge"`), `data.rpf/#602/886` (`PROG_STAT_CASH_TOLLBOOTH`), `common.rpf/#222` (`ds_18_toll_booth_attendant_1..3`, `ma_mar_01_toll_booth_attendant_1..3`, `port_parking_toll_booth_security_1..4`) | 게임 내 유료 요금소 시스템은 확실히 존재. 다만 `levels.rpf` 전체 스캔(`0DRPz=103,672`, `CMapData=10,981`, `entities=819,622`)에서 추정 아키타입명 63종으로 해시 매칭한 결과는 `0`건이었음(`.#typ` 해시 사전 또는 인게임 `Pay Toll` 근접 노드로 실제 좌표 수집 필요). |
+| 요금소 (Toll Booth) | `[확인됨]` (기능 존재, 정적 월드 좌표) | `data.rpf/#24` 영어 GXT (`"Pay Toll (~1$~)"`, `"Road Tolls Paid"`, `"Toll Charge"`), `data.rpf/#602/886` (`PROG_STAT_CASH_TOLLBOOTH`), `common.rpf/#222` (`ds_18_toll_booth_attendant_1..3`, `ma_mar_01_toll_booth_attendant_1..3`, `port_parking_toll_booth_security_1..4`), SixNG v0.29.3 `placements levels` (`30,789` 맵 파일, `2,250,722` 엔티티) | 실제 아키타입 이름(SixNG 이름 복원)으로 배치를 찾음: `ma_mar_01_toll` 요금소 광장 `(-2483.8, -3961.4)`, `ds_18_tollbooth` Barentine Dr 동행 `(-894.5, -1635.1)`, `nb_road_tollbooth_01` Delamore Dr `(723.9, 2976.9)`, `vi_10_entry_toll_01` `(658.5, 360.6)`, I-404 요금 갠트리 `ss_fw_03_toll_gantry`의 차로별 리더 `prop_am_gantry_toll_led_01a` 2기 `(-1917.7, 243.5)`, `(-1919.5, 264.6)`. `ma_mar_01_toll`(6차로 중 4)·`nb_road`·`vi_10` 부스 차로 노드는 `BarrierAhead`(bit 21) 플래그를 단다. 항구 `po_02*_tollbooth_*`·주차장 정산기(`prop_am_toll_payment_01a`)는 차로가 `NoThroughGps` 주차장 노드라 제외. `gta6-pqpnavi` `map::TOLLS`가 경로 링크가 구조물 평면 외곽에서 4 m 이내면 요금소(400)로 안내한다. 요금은 달러라 금액 안내 없음. |
 | 과속 / 신호 단속 카메라 | `[없음]` | `data.rpf/#24` (323,915행 GXT), `levels.rpf` `world-scan` | 323,915행 영어 GXT에 `speed camera` / `speed trap` / `red light camera` 관련 게임플레이 문자열 **0건**(`camera`는 사진기, CCTV, 보안카메라, 시네마틱 카메라만 존재), `levels.rpf` 스캔도 `0건`. **"GTA 6에 실제로 있는 것만 쓴다"** 규칙에 따라 단속 카메라 안내는 구현하지 않는다. |
 
 ---
@@ -123,7 +123,7 @@ Phase 4에서는 본격 구현에 앞서 최소 프로브 DLL(`xinput1_4.dll` �
 5. **도로 플래그(`고속도로`, `터널`, `신호등`) & `node + 0x20` 도로명**:
    - Interstate 97/27/404, Port Vice City Tunnel, Vice City 시내 신호등 교차로 위에서 현재 노드/링크의 `+0x0C`, `+0x2B`, `+0x2D`, `link +0x14`, `link +0x19`, `+0x20` 해시 및 `[0x9E24DB8]` 조회 문자열 덤프.
 6. **일시정지(Pause) 플래그 & GPS Mute 동작**: ESC/일시정지 메뉴 진입 시 상태 플래그 탐색 및 `[CGpsManager + 0x1A0]=1, [+0x1A4]=3` 기록 시 게임 기본 GPS 음성 실제 차단 확인.
-7. **요금소 위치 수집**: `Pay Toll (~1$~)` 표시 구간 통과 시 GPS 좌표 및 근처 아키타입 해시 로깅으로 실제 요금소 좌표 목록 확보.
+7. **요금소 위치 수집**: 맵 배치 데이터로 확보됨(§5). 인게임 `Pay Toll (~1$~)` 표시 지점과의 대조는 미실시.
 
 ### 7.1 Phase 4 런타임 프로브 결과 (2026-12-02, `tools/PqpNavi-test.bat` → `Foxhound.exe --play`)
 

@@ -1,15 +1,17 @@
 //! What the road graph shows of a GPS route beyond the road at each point (`roads::road_points`): the maneuvers the
 //! map names (a fork before a tunnel, an overpass or an underpass; a junction where the route leaves one freeway for
 //! another; a roundabout and the exit to take; a road that splits and joins again), the stretches it marks (fewer
-//! lanes, a tunnel below the sea) and the roads the route crosses over or under. Only nodes and links are read, so a
-//! route reads the same against the game's memory (`roads::Live`) and against a dump of its `nodes*.bin` (`Table`).
+//! lanes, a tunnel below the sea), the roads the route crosses over or under and the toll booths it passes. Only
+//! nodes and links are read, beside the map's toll structures, so a route reads the same against the game's memory
+//! (`roads::Live`) and against a dump of its `nodes*.bin` (`Table`).
 
+use crate::gps::segment_dist;
 use crate::offsets::path as p;
 use crate::roads::car_node;
 use crate::world::{Link, Node};
 use pqpnavi_core::guide::{
-    Clock, Crossing, Fork, GivenLane, GivenManeuver, GivenZone, Lane, Maneuver, Side, Structure, V3, Zone, cumulative,
-    dist2d,
+    Clock, Crossing, Fork, GivenLane, GivenManeuver, GivenZone, Landmark, Lane, Maneuver, Side, Structure, V3, Zone,
+    cumulative, dist2d,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -42,6 +44,84 @@ const RING_MAX_BEND_DEG: f32 = 45.0;
 const RING_MIN_JUNCTIONS: usize = 3;
 /// The other road out of a fork rejoins the route at most this far on, for the road to split and join again.
 const REJOIN_MAX_M: f32 = 400.0;
+/// A link this near a toll structure in plan view passes it: the lanes beside a booth run up to 2.6 m from it, and
+/// Barentine Dr's westbound carriageway, which its booth does not span, 5.6 m from that booth's end.
+const TOLL_LANE_M: f32 = 4.0;
+
+/// A toll booth, plaza or gantry reader by a road: where the map places its model (`levels.rpf`, read with SixNG's
+/// `placements`), its rotation about the vertical as stored (the quaternion's z and w), and the model's extent in
+/// plan view about that place.
+struct TollStructure {
+    at: V3,
+    rot_zw: [f32; 2],
+    min: [f32; 2],
+    max: [f32; 2],
+}
+
+/// Every toll structure the map places by a road cars drive. The port's booths and the pay machines of car parks
+/// and of a boat ramp's gate are left out: their lanes are not car nodes (`roads::car_node`) or they have no booth.
+const TOLLS: [TollStructure; 6] = [
+    // ma_mar_01_toll: a plaza of six lanes under one roof.
+    TollStructure { at: [-2483.75, -3961.38, 7.114], rot_zw: [0.0, 1.0], min: [-20.632, -9.977], max: [20.385, 9.593] },
+    // ds_18_tollbooth: across Barentine Dr's eastbound lanes.
+    TollStructure {
+        at: [-894.471, -1635.136, 10.672],
+        rot_zw: [-0.986_441, -0.164_115],
+        min: [-5.699, -21.091],
+        max: [5.908, 21.147],
+    },
+    // nb_road_tollbooth_01: between the lanes of Delamore Dr.
+    TollStructure { at: [723.870, 2976.905, 8.019], rot_zw: [0.0, 1.0], min: [-1.948, -2.952], max: [1.948, 2.944] },
+    // vi_10_entry_toll_01: an entry toll booth between the two lanes of its road.
+    TollStructure { at: [658.485, 360.647, 6.205], rot_zw: [0.0, 1.0], min: [-1.472, -3.105], max: [1.470, 3.105] },
+    // prop_am_gantry_toll_led_01a: the readers of the I-404 toll gantry, one over each carriageway.
+    TollStructure {
+        at: [-1917.671, 243.514, 24.267],
+        rot_zw: [-0.656, 0.754_761],
+        min: [-8.047, -0.004],
+        max: [8.047, 0.0],
+    },
+    TollStructure {
+        at: [-1919.458, 264.563, 24.267],
+        rot_zw: [0.754_761, 0.656],
+        min: [-8.047, -0.004],
+        max: [8.047, 0.0],
+    },
+];
+
+impl TollStructure {
+    /// Whether the link from `a` to `b` runs within `TOLL_LANE_M` of the structure in plan view.
+    fn passed_by(&self, a: V3, b: V3) -> bool {
+        let (s, c) = (2.0 * self.rot_zw[0].atan2(self.rot_zw[1])).sin_cos();
+        let local = |q: V3| {
+            let (dx, dy) = (q[0] - self.at[0], q[1] - self.at[1]);
+            [dx * c + dy * s, dy * c - dx * s, 0.0]
+        };
+        let (a, b, lo, hi) = (local(a), local(b), self.min, self.max);
+        let off = |q: V3| (lo[0] - q[0]).max(q[0] - hi[0]).max(0.0).hypot((lo[1] - q[1]).max(q[1] - hi[1]).max(0.0));
+        let corners = [[lo[0], lo[1], 0.0], [hi[0], lo[1], 0.0], [hi[0], hi[1], 0.0], [lo[0], hi[1], 0.0]];
+        enters(a, b, lo, hi)
+            || off(a).min(off(b)) <= TOLL_LANE_M
+            || corners.iter().any(|&k| segment_dist(a, b, k) <= TOLL_LANE_M)
+    }
+}
+
+/// Whether the segment from `a` to `b` enters the box from `lo` to `hi` in plan view.
+fn enters(a: V3, b: V3, lo: [f32; 2], hi: [f32; 2]) -> bool {
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for k in 0..2 {
+        let d = b[k] - a[k];
+        if d == 0.0 {
+            if a[k] < lo[k] || a[k] > hi[k] {
+                return false;
+            }
+        } else {
+            let (u, v) = ((lo[k] - a[k]) / d, (hi[k] - a[k]) / d);
+            (t0, t1) = (t0.max(u.min(v)), t1.min(u.max(v)));
+        }
+    }
+    t0 <= t1
+}
 
 /// The road graph a route is read against.
 pub trait Graph {
@@ -58,18 +138,28 @@ pub struct RouteMap {
     pub lanes: Vec<GivenLane>,
     pub zones: Vec<GivenZone>,
     pub crossings: Vec<Crossing>,
+    /// The toll structures the route passes, each once, by where the map places them.
+    pub tolls: Vec<Landmark>,
 }
 
 impl RouteMap {
     /// The map as a `ROUTE` line ends: ` given=[point:maneuver ...] lanes=[point:lane ...] zones=[point:zone ...]
-    /// cross=[segment:fraction:height ...]`.
+    /// cross=[segment:fraction:height ...] toll=[segment:x:y:z ...]`.
     pub fn log(&self) -> String {
         let list = |v: Vec<String>| format!("[{}]", v.join(" "));
         let given = self.given.iter().map(|g| format!("{}:{}", g.index, maneuver_word(g.maneuver))).collect();
         let lanes = self.lanes.iter().map(|l| format!("{}:{}", l.index, lane_word(l.lane))).collect();
         let zones = self.zones.iter().map(|z| format!("{}:{}", z.index, zone_word(z.zone))).collect();
         let cross = self.crossings.iter().map(|c| format!("{}:{}:{}", c.seg, c.t, c.z)).collect();
-        format!(" given={} lanes={} zones={} cross={}", list(given), list(lanes), list(zones), list(cross))
+        let toll = self.tolls.iter().map(|t| format!("{}:{}:{}:{}", t.seg, t.at[0], t.at[1], t.at[2])).collect();
+        format!(
+            " given={} lanes={} zones={} cross={} toll={}",
+            list(given),
+            list(lanes),
+            list(zones),
+            list(cross),
+            list(toll)
+        )
     }
 
     /// The map a `ROUTE` line logs; empty for a line written before the map was logged. A malformed entry is an
@@ -102,6 +192,12 @@ impl RouteMap {
                 [seg, t, z] => Some(Crossing { seg: point(seg)?, t: t.parse().ok()?, z: z.parse().ok()? }),
                 _ => None,
             })?,
+            tolls: entries(line, "toll", |e| match e {
+                [seg, x, y, z] => {
+                    Some(Landmark { seg: point(seg)?, at: [x.parse().ok()?, y.parse().ok()?, z.parse().ok()?] })
+                }
+                _ => None,
+            })?,
         })
     }
 
@@ -113,6 +209,7 @@ impl RouteMap {
             lanes: self.lanes.iter().filter_map(|l| Some(GivenLane { index: on(l.index)?, ..*l })).collect(),
             zones: self.zones.iter().filter_map(|z| Some(GivenZone { index: on(z.index)?, ..*z })).collect(),
             crossings: self.crossings.iter().filter_map(|c| Some(Crossing { seg: on(c.seg)?, ..*c })).collect(),
+            tolls: self.tolls.iter().filter_map(|t| Some(Landmark { seg: on(t.seg)?, ..*t })).collect(),
         }
     }
 }
@@ -135,6 +232,13 @@ pub fn read(points: &[V3], nodes: &[Option<Node>], g: &mut impl Graph) -> RouteM
         }
     }
     for run in runs(nodes) {
+        for w in run.windows(2) {
+            for t in &TOLLS {
+                if !map.tolls.iter().any(|l| l.at == t.at) && t.passed_by(w[0].node.pos, w[1].node.pos) {
+                    map.tolls.push(Landmark { seg: w[0].point, at: t.at });
+                }
+            }
+        }
         for k in 1..run.len().saturating_sub(1) {
             if let Some((maneuver, lane)) = given(g, &run, k) {
                 let index = run[k].point;

@@ -742,6 +742,8 @@ struct Mapped {
     zones: Vec<([f32; 2], Zone)>,
     /// Where the route goes over (true) or under another road, as the guide reads the crossings.
     structures: Vec<([f32; 2], bool)>,
+    /// Where the map places the toll structures the route passes (`placements` of `levels.rpf`).
+    tolls: Vec<[f32; 2]>,
     weather: Weather,
 }
 
@@ -758,6 +760,7 @@ fn mapped_routes() -> Vec<Mapped> {
         given: Vec::new(),
         zones: Vec::new(),
         structures: Vec::new(),
+        tolls: Vec::new(),
         weather: Weather::Clear,
     };
     vec![
@@ -817,6 +820,29 @@ fn mapped_routes() -> Vec<Mapped> {
             weather: Weather::Rain,
             ..at("nodes-x339-tunnel-area.tsv", 0x0013_0907, 0x0168_097e)
         },
+        // Through the toll plaza ma_mar_01_toll northbound and southbound, where the lanes drop from three to one
+        // beyond it; turning back short of it.
+        Mapped { tolls: vec![[-2483.75, -3961.38]], ..at("nodes-toll-plaza.tsv", 0x012f_075d, 0x00e4_0799) },
+        Mapped {
+            tolls: vec![[-2483.75, -3961.38]],
+            zones: vec![([-2494.65, -4059.98], Zone::Narrows), ([-2494.58, -4117.43], Zone::Narrows)],
+            ..at("nodes-toll-plaza.tsv", 0x00e2_0799, 0x0131_075d)
+        },
+        at("nodes-toll-plaza.tsv", 0x00db_0799, 0x00de_0799),
+        // Barentine Dr: eastbound through ds_18_tollbooth; westbound on the other carriageway, past the booth's end.
+        Mapped { tolls: vec![[-894.471, -1635.136]], ..at("nodes-toll-barentine.tsv", 0x0261_088c, 0x01c5_088c) },
+        at("nodes-toll-barentine.tsv", 0x01ff_088c, 0x02b5_088c),
+        // Delamore Dr past nb_road_tollbooth_01 between its lanes; Atlantic Ave past the end of Delamore Dr.
+        Mapped { tolls: vec![[723.870, 2976.905]], ..at("nodes-toll-delamore.tsv", 0x009f_0aab, 0x011e_0aab) },
+        at("nodes-toll-delamore.tsv", 0x0152_0aab, 0x011e_0aab),
+        // I-404 under the toll gantry's reader over each carriageway; the on-ramp climbing beside it, which drops to
+        // one lane.
+        Mapped { tolls: vec![[-1917.671, 243.514]], ..at("nodes-toll-i404.tsv", 0x0219_0979, 0x0330_097a) },
+        Mapped { tolls: vec![[-1919.458, 264.563]], ..at("nodes-toll-i404.tsv", 0x035d_097a, 0x024c_0979) },
+        Mapped {
+            zones: vec![([-1929.62, 223.07], Zone::Narrows)],
+            ..at("nodes-toll-i404.tsv", 0x01e3_0979, 0x030a_097a)
+        },
     ]
 }
 
@@ -855,6 +881,13 @@ fn the_map_names_each_place_its_nodes_show_on_the_route_and_no_other() {
         assert!(
             zones.len() == m.zones.len() && zones.iter().zip(&m.zones).all(|(a, b)| same(a.0, b.0) && a.1 == b.1),
             "{} {:08x}: {zones:?}",
+            m.file,
+            m.to
+        );
+        let tolls: Vec<[f32; 2]> = map.tolls.iter().map(|t| [t.at[0], t.at[1]]).collect();
+        assert!(
+            tolls.len() == m.tolls.len() && tolls.iter().zip(&m.tolls).all(|(&a, &b)| same(a, b)),
+            "{} {:08x}: {tolls:?}",
             m.file,
             m.to
         );
@@ -905,6 +938,7 @@ fn the_places_the_map_names_are_announced_there_and_nowhere_else() {
         places.extend(
             m.structures.iter().map(|&(at, over)| (at, if over { Event::Overpass } else { Event::Underpass }, None)),
         );
+        places.extend(m.tolls.iter().map(|&at| (at, Event::Toll, None)));
         let mapped = [
             Event::Tunnel,
             Event::Overpass,
@@ -915,6 +949,7 @@ fn the_places_the_map_names_are_announced_there_and_nowhere_else() {
             Event::JoinAfterBranch,
             Event::RoadNarrows,
             Event::FloodProne,
+            Event::Toll,
         ];
         // A cue said, or raised and given up for a more urgent one.
         let said: Vec<&pqpnavi_core::guide::Say> =
@@ -947,6 +982,24 @@ fn the_places_the_map_names_are_announced_there_and_nowhere_else() {
             }
         }
     }
+}
+
+#[test]
+fn the_route_through_the_ma_mar_toll_plaza_hears_400_before_it() {
+    let mut g = graph("nodes-toll-plaza.tsv");
+    let nodes = gps_route(&g, 0x012f_075d, 0x00e4_0799);
+    let points: Vec<V3> = nodes.iter().map(|n| n.pos).collect();
+    let matched: Vec<Option<Node>> = nodes.iter().cloned().map(Some).collect();
+    let map = map::read(&points, &matched, &mut g);
+    let (_, r) = mapped_drive(&nodes, &map, Weather::Clear, 15.0);
+    let toll: Vec<_> = r.said.iter().map(|(_, s)| s).filter(|s| s.event == Event::Toll).collect();
+    assert!(!toll.is_empty(), "{:?}", events(&r.said));
+    assert!(
+        toll.iter().all(|s| s.node.is_some_and(|p| near(p, [-2483.75, -3961.38]))
+            && s.remaining_m.is_some_and(|m| m > 0.0)
+            && s.utterance.phrases().any(|p| p == phrase::TOLL)),
+        "{toll:?}"
+    );
 }
 
 #[test]

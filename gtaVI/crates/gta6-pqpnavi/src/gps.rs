@@ -4,7 +4,7 @@
 use crate::map::RouteMap;
 use crate::mem::{self, Image};
 use crate::offsets::gps as o;
-use pqpnavi_core::guide::{GivenTurn, RoadPoint, Route, RouteState, Side, TurnKind, V3, dist2d};
+use pqpnavi_core::guide::{GivenTurn, RoadPoint, Route, RouteState, Side, Toll, TurnKind, V3, dist2d};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// One GPS slot as read from memory or a log.
@@ -117,7 +117,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], map: &RouteMap, pos
             segment_dist(points[a], points[a + 1], pos).total_cmp(&segment_dist(points[b], points[b + 1], pos))
         })
         .unwrap_or(0);
-    let RouteMap { given, lanes, zones, crossings } = map.from_point(nearest);
+    let RouteMap { given, lanes, zones, crossings, tolls } = map.from_point(nearest);
     RouteState::Ready(Route {
         dest: s.dest,
         points: points.split_off(nearest),
@@ -127,6 +127,8 @@ pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], map: &RouteMap, pos
         lanes,
         zones,
         crossings,
+        // Leonida's tolls are in dollars, which no voice can say in won.
+        tolls: tolls.into_iter().map(|site| Toll { site, fare_won: None }).collect(),
         ..Route::default()
     })
 }
