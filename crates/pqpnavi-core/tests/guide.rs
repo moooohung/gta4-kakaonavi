@@ -1332,6 +1332,34 @@ fn one_departure_from_the_route_gets_one_reroute_cue() {
 }
 
 #[test]
+fn a_reroute_is_not_said_again_for_a_second_recalculation_moments_later() {
+    // Driving along the route before the reroute does not count as driving along it after.
+    let route = build(&[leg(0.0, 1_000.0), turn(90.0, 300.0)]);
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..20_000).step_by(TICK_MS as usize) {
+        let shown = match t {
+            10_000..12_000 | 13_000..15_000 => RouteState::Calculating { dest: route.dest },
+            _ => RouteState::Ready(trimmed(&route, (along / STEP_M) as usize)),
+        };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, along, 0.0],
+            heading_deg: 0.0,
+            speed: 12.0,
+            route: shown,
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
+        along += 12.0 * TICK_MS as f32 / 1000.0;
+    }
+    assert_eq!(said.iter().filter(|s| s.1 == Event::Recompute).count(), 1, "{said:?}");
+}
+
+#[test]
 fn a_turn_cue_cuts_a_long_recompute_cue() {
     // From a GTA 6 run: a 9.9 s recompute cue played to its end while three left-turn cues went late.
     let route = build(&[leg(0.0, 120.0), turn(90.0, 300.0)]);
