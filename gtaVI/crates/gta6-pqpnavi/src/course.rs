@@ -19,8 +19,9 @@ use crate::mem::Image;
 use crate::natives::{self, DEFAULT_DRIVING_STYLE, OnScriptThread, RunError, SEAT_DRIVER, ScriptRef, Spawned};
 use crate::offsets::path::ROAD_CLASSES;
 use crate::probe;
+use crate::roads;
 use crate::world::{self, Node, Player, Vehicle};
-use pqpnavi_core::guide::{V3, Weather, dist2d};
+use pqpnavi_core::guide::{RoadPoint, V3, Weather, cumulative, dist2d};
 use pqpnavi_core::log;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -103,6 +104,12 @@ const DRIVE_LIMIT: Duration = Duration::from_secs(900);
 const AIM_AHEAD_M: f32 = 100.0;
 /// The task is aimed anew once the aim point has moved this far, which keeps it well beyond the stop range.
 const REAIM_M: f32 = 30.0;
+/// The task is aimed at least this far past each freeway junction short of its aim point. A lane that leaves a
+/// freeway runs beside it as its own road long past the junction: on course 1 every task given with the car at such
+/// a junction, aimed about 100 m past it, took the branch (c1-highway-a-as1, -f1, -g1), while tasks given 13 m or
+/// more before it or 18 m or more past it, aimed 74 to 127 m past it, kept to the route (-p1, -g2). Aimed so from
+/// 100 m before the junction, the task is next given 60 m past it.
+const PAST_FORK_M: f32 = 130.0;
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -240,9 +247,9 @@ fn off_route(points: &[V3], p: V3) -> Option<f32> {
     points.windows(2).map(|w| gps::segment_dist(w[0], w[1], p)).min_by(f32::total_cmp)
 }
 
-/// The point `ahead` metres along the polyline through `points` (2D lengths) from where `p` meets its nearest
-/// segment; None when the polyline ends sooner or has no segment.
-fn along(points: &[V3], p: V3, ahead: f32) -> Option<V3> {
+/// How far along the polyline through `points` (2D lengths, from its first point) `p` meets its nearest segment;
+/// None without a segment.
+fn progress(points: &[V3], p: V3) -> Option<f32> {
     let seg = (0..points.len().checked_sub(1)?).min_by(|&a, &b| {
         gps::segment_dist(points[a], points[a + 1], p).total_cmp(&gps::segment_dist(points[b], points[b + 1], p))
     })?;
@@ -253,8 +260,14 @@ fn along(points: &[V3], p: V3, ahead: f32) -> Option<V3> {
     } else {
         0.0
     };
-    let mut left = ahead + t * len;
-    for w in points[seg..].windows(2) {
+    Some(cumulative(&points[..=seg])[seg] + t * len)
+}
+
+/// The point `m` metres along the polyline through `points` (2D lengths) from its first point; None when the
+/// polyline ends sooner.
+fn point_at(points: &[V3], m: f32) -> Option<V3> {
+    let mut left = m;
+    for w in points.windows(2) {
         let l = dist2d(w[0], w[1]);
         if left <= l {
             let f = if l > 0.0 { left / l } else { 0.0 };
@@ -265,10 +278,23 @@ fn along(points: &[V3], p: V3, ahead: f32) -> Option<V3> {
     None
 }
 
-/// Where the drive task is aimed: `AIM_AHEAD_M` along the route from the car, or the destination when the route
-/// ends sooner or there is none.
-fn aim(route: Option<&Slot>, car: V3, to: V3) -> V3 {
-    route.and_then(|s| along(&s.points, car, AIM_AHEAD_M)).unwrap_or(to)
+/// The road at each point of `route`, from the road graph the game has streamed in; empty without a route.
+fn roads_of(img: &Image, route: Option<&Slot>) -> Vec<RoadPoint> {
+    route.map_or_else(Vec::new, |s| roads::road_points(&roads::match_route(img, &s.points).0))
+}
+
+/// Where the drive task is aimed: `AIM_AHEAD_M` along the route from the car, and at least `PAST_FORK_M` past
+/// each freeway junction short of that (`roads` along the route's points); the destination when the route ends
+/// sooner or there is none.
+fn aim(route: Option<&Slot>, roads: &[RoadPoint], car: V3, to: V3) -> V3 {
+    route
+        .and_then(|s| {
+            let ahead = progress(&s.points, car)? + AIM_AHEAD_M;
+            let cum = cumulative(&s.points);
+            let forks = roads.iter().zip(&cum).filter(|(r, m)| r.junction && r.fast && **m <= ahead);
+            point_at(&s.points, forks.fold(ahead, |m, (_, j)| m.max(j + PAST_FORK_M)))
+        })
+        .unwrap_or(to)
 }
 
 /// Whether the task aimed at `aimed` is aimed anew at `target`: once that point has moved `REAIM_M`, and always
@@ -1025,7 +1051,8 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
         };
         clock.job("drive", task)
     };
-    let mut aimed = aim(route_to(img, to).as_ref(), from, to);
+    let first = route_to(img, to);
+    let mut aimed = aim(first.as_ref(), &roads_of(img, first.as_ref()), from, to);
     let mut off: Vec<f32> = Vec::new();
     let (mut unread, mut no_route) = (0u32, 0u32);
     let start = Instant::now();
@@ -1033,9 +1060,10 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
         Err(e) => Err(format!("the drive task failed: {e}")),
         Ok(()) => {
             log!(
-                "COURSE {} called: TASK_VEHICLE_DRIVE_TO_COORD to {} at {speed} m/s, {AIM_AHEAD_M} m along the route to {}",
+                "COURSE {} called: TASK_VEHICLE_DRIVE_TO_COORD to {} at {speed} m/s, {:.0} m from the car, along the route to {}",
                 clock.at(),
                 v3(aimed),
+                dist2d(aimed, from),
                 v3(to)
             );
             let mut wandered = false;
@@ -1084,7 +1112,7 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
                 if let Some(s) = &route {
                     was = Some((s.points.len(), s.remaining_m));
                 }
-                let target = aim(route.as_ref(), pos, to);
+                let target = aim(route.as_ref(), &roads_of(img, route.as_ref()), pos, to);
                 if reaim(target, aimed, to) {
                     if let Err(e) = drive_to(target) {
                         break Err(format!("the drive task failed: {e}"));
@@ -1259,15 +1287,37 @@ mod tests {
     #[test]
     fn the_drive_is_aimed_along_the_route_from_the_car_and_at_the_destination_near_its_end() {
         let route = [[0.0, 0.0, 0.0], [0.0, 100.0, 10.0], [100.0, 100.0, 10.0]];
-        assert_eq!(along(&route, [1.0, 50.0, 0.0], 100.0), Some([50.0, 100.0, 10.0]));
+        let along = |p: V3, ahead: f32| point_at(&route, progress(&route, p)? + ahead);
+        assert_eq!(along([1.0, 50.0, 0.0], 100.0), Some([50.0, 100.0, 10.0]));
         // Round the corner: 10 m up to it, 20 m along the next leg.
-        assert_eq!(along(&route, [0.0, 90.0, 0.0], 30.0), Some([20.0, 100.0, 10.0]));
-        assert_eq!(along(&route, [1.0, 50.0, 0.0], 200.0), None);
+        assert_eq!(along([0.0, 90.0, 0.0], 30.0), Some([20.0, 100.0, 10.0]));
+        assert_eq!(along([1.0, 50.0, 0.0], 200.0), None);
         let to = [100.0, 110.0, 10.0];
         let slot = Slot { points: route.to_vec(), ..Slot::default() };
-        assert_eq!(aim(Some(&slot), [0.0, 0.0, 0.0], to), [0.0, 100.0, 10.0]);
-        assert_eq!(aim(Some(&slot), [60.0, 100.0, 0.0], to), to);
-        assert_eq!(aim(None, [0.0, 0.0, 0.0], to), to);
+        assert_eq!(aim(Some(&slot), &[], [0.0, 0.0, 0.0], to), [0.0, 100.0, 10.0]);
+        assert_eq!(aim(Some(&slot), &[], [60.0, 100.0, 0.0], to), to);
+        assert_eq!(aim(None, &[], [0.0, 0.0, 0.0], to), to);
+    }
+
+    #[test]
+    fn the_drive_is_aimed_well_past_a_freeway_fork_and_not_anew_until_the_car_is_clear_of_it() {
+        // North along x = 0 for 500 m, a point every 10 m; the junction at 150 m.
+        let slot = Slot { points: (0..=50).map(|i| [0.0, i as f32 * 10.0, 0.0]).collect(), ..Slot::default() };
+        let to = [0.0, 510.0, 0.0];
+        let road =
+            |fast| (0..=50).map(|i| RoadPoint { junction: i == 15, fast, ..RoadPoint::default() }).collect::<Vec<_>>();
+        let (freeway, city) = (road(true), road(false));
+        let aim_at = |roads: &[RoadPoint], y: f32| aim(Some(&slot), roads, [0.0, y, 0.0], to)[1];
+        assert_eq!(aim_at(&freeway, 40.0), 140.0);
+        assert_eq!(aim_at(&freeway, 50.0), 280.0);
+        assert_eq!(aim_at(&city, 50.0), 150.0);
+        // From 100 m before the junction until 60 m past it the task is not given anew: course 1 gave it 5 to 6 m
+        // past the junction and the car took the branch.
+        for y in (50..210).step_by(5) {
+            let target = aim(Some(&slot), &freeway, [0.0, y as f32, 0.0], to);
+            assert!(!reaim(target, [0.0, 280.0, 0.0], to), "aimed anew with the car at {y} m");
+        }
+        assert!(reaim(aim(Some(&slot), &freeway, [0.0, 210.0, 0.0], to), [0.0, 280.0, 0.0], to));
     }
 
     #[test]
