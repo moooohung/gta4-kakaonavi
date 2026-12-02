@@ -1151,7 +1151,7 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
         log!("COURSE {} guidance: {line}", clock.at());
     }
     log!(
-        "COURSE {} verdict: arrival {} ({}); on-route {} ({}; pass with 90% within {ON_ROUTE_M} m and {:.0}% measured; {no_route} samples without a route, {unread} unreadable); guidance {} ({} game maneuvers driven, {} without a final cue {} s or more ahead; {} wrong cues; GPS voice muted in {} of {} readings)",
+        "COURSE {} verdict: arrival {} ({}); on-route {} ({}; pass with 90% within {ON_ROUTE_M} m and {:.0}% measured; {no_route} samples without a route, {unread} unreadable); guidance {} ({} game maneuvers driven, {} without a final cue {} s or more ahead; {} wrong cues; {} cues unmeasured; slot 0 unreadable on {} ticks; GPS voice muted in {} of {} readings, {} unreadable)",
         clock.at(),
         pass(arrived),
         match &arrival {
@@ -1161,13 +1161,16 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
         pass(on_route(&off, no_route)),
         spread_text(&off),
         MEASURED_SHARE * 100.0,
-        pass(guidance.pass()),
+        guidance.status(),
         guidance.driven.len(),
         guidance.driven.iter().filter(|d| !d.ok()).count(),
         guidance::LEAD_S,
         guidance.wrong.len(),
+        guidance.unmeasured.len(),
+        guidance.gaps.len(),
         guidance.muted,
-        guidance.muted + guidance.unmuted + guidance.unread
+        guidance.muted + guidance.unmuted + guidance.unread,
+        guidance.unread
     );
     course_passes(arrived, &off, no_route, guidance.pass())
 }

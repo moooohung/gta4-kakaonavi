@@ -473,6 +473,9 @@ impl Navi {
                 }
                 None => (Slot::default(), Some("the slot changed under every read; read as empty")),
             };
+            if i == 0 && trouble.is_some() {
+                guidance::gap(now);
+            }
             if trouble != *logged {
                 log!("GPSREAD gt={now} slot={i} {}", trouble.unwrap_or("read whole"));
                 *logged = trouble;
@@ -493,7 +496,7 @@ impl Navi {
                 }
             }
         }
-        guidance::route(now, &slots[0]);
+        guidance::route(now, &slots[0], &self.roads[0].roads, pos);
         if car.is_some() {
             guidance::sample(now, pos);
         }
@@ -555,9 +558,10 @@ impl Navi {
         }
         if let Some(say) = out.say {
             let voice = self.brain.voice().unwrap_or_default().to_owned();
+            let audible = self.speaker.is_some() && self.voices.contains_key(&voice) && self.gain() > 0.0;
             self.play(&voice, &say.utterance);
-            log!("CUE gt={now} {} spd={speed:.1} voice={voice}", cue_text(&say));
-            guidance::said(now, &say, speed);
+            log!("CUE gt={now} {} spd={speed:.1} voice={voice} audible={}", cue_text(&say), u8::from(audible));
+            guidance::said(now, &say, speed, audible);
         }
     }
 }
