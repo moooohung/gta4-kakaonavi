@@ -3,6 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+/// KakaoNavi's packs in other languages (Japanese, and the default English voices): no car gets one at random.
+const NOT_KOREAN: [&str; 3] = ["20131030-00009", "snd_default_man_eng", "snd_default_woman_eng"];
+
 struct Entry {
     /// Handles are reused once a car is gone, so the model tells a new car in an old handle apart.
     model: u32,
@@ -25,8 +28,8 @@ impl Cars {
     }
 
     /// The voice of `car` the player just got into, and whether it is the player's own. A car seen for the first
-    /// time gets `owned_voice` when it was noted as the player's own and that pack is installed, else
-    /// `installed[random(installed.len())]`; None when no pack is installed.
+    /// time gets `owned_voice` when it was noted as the player's own and that pack is installed, else a random
+    /// installed Korean pack, or any installed pack where none is Korean; None when no pack is installed.
     pub fn enter(
         &mut self,
         car: u32,
@@ -37,10 +40,12 @@ impl Cars {
     ) -> Option<(&str, bool)> {
         if self.cars.get(&car).is_none_or(|e| e.model != model) {
             let owned = self.owned.contains(&car);
+            let korean: Vec<&String> = installed.iter().filter(|i| !NOT_KOREAN.contains(&i.as_str())).collect();
+            let pool = if korean.is_empty() { installed.iter().collect() } else { korean };
             let voice = match owned && installed.iter().any(|i| i == owned_voice) {
                 true => owned_voice.to_owned(),
-                false if installed.is_empty() => return None,
-                false => installed[random(installed.len())].clone(),
+                false if pool.is_empty() => return None,
+                false => pool[random(pool.len())].clone(),
             };
             self.cars.insert(car, Entry { model, voice, owned });
         }
@@ -122,6 +127,20 @@ mod tests {
         cars.note_owned(3);
         assert_eq!(voice_of(&mut cars, 3, 1, "missing", 0), Some(("kakao".into(), true)));
         assert!(Cars::default().enter(3, 1, "pororo", &[], |_| 0).is_none());
+    }
+
+    #[test]
+    fn a_random_voice_is_korean_while_a_korean_pack_is_installed() {
+        // A test drive got the Japanese pack at random and was guided in Japanese.
+        let installed: Vec<String> =
+            ["20131030-00009", "snd_default_man_eng", "kakao", "snd_default_woman_eng"].map(String::from).to_vec();
+        for pick in 0..4 {
+            let mut cars = Cars::default();
+            let voice = cars.enter(1, 1, "pororo", &installed, |n| pick % n).map(|(v, _)| v.to_owned());
+            assert_eq!(voice.as_deref(), Some("kakao"));
+        }
+        let english: Vec<String> = ["snd_default_man_eng"].map(String::from).to_vec();
+        assert_eq!(Cars::default().enter(1, 1, "pororo", &english, |_| 0).map(|(v, _)| v), Some("snd_default_man_eng"));
     }
 
     #[test]
