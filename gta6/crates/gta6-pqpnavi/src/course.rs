@@ -17,8 +17,9 @@ use crate::gps::{self, Slot};
 use crate::mem::Image;
 use crate::natives::{self, DEFAULT_DRIVING_STYLE, OnScriptThread, RunError, SEAT_DRIVER, ScriptRef, Spawned};
 use crate::offsets::path::ROAD_CLASSES;
+use crate::probe;
 use crate::world::{self, Node, Player, Vehicle};
-use pqpnavi_core::guide::{V3, dist2d};
+use pqpnavi_core::guide::{V3, Weather, dist2d};
 use pqpnavi_core::log;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -45,6 +46,8 @@ pub struct Course {
     pub spawn: Option<String>,
     /// Where the car is spawned and its heading in degrees; else on the road nearest the player.
     pub spawn_at: Option<(V3, f32)>,
+    /// The weather type name kept for the course, before the car ([`force_weather`]).
+    pub weather: Option<String>,
 }
 
 const DEFAULT_SPEED: f32 = 15.0;
@@ -65,6 +68,7 @@ const ROUTE_WITHIN: Duration = Duration::from_secs(15);
 const SEATED_WITHIN: Duration = Duration::from_secs(20);
 /// gta6master's bound for a whole spawn (docs/gta6-natives.md 5).
 const SPAWN_WITHIN: Duration = Duration::from_secs(20);
+const WEATHER_WITHIN: Duration = Duration::from_secs(5);
 /// The player counts as moved there within this distance (3D), and the waypoint as placed within this of the target.
 const NEAR_M: f32 = 10.0;
 /// Beside the driver's door, to the car's left.
@@ -119,9 +123,9 @@ fn numbers<const N: usize>(text: &str) -> Option<[f32; N]> {
 impl Course {
     /// The course in `PqpNavi.test.ini`, read through `get`: `teleport=car` or `teleport=x,y,z[,heading]`,
     /// `waypoint=x,y,z`, `drive=0|1` (1 needs a waypoint), `drive_speed=m/s`, `spawn=<model name>` (needs
-    /// `drive=1`; not with `teleport=car`), `spawn_at=x,y,z,heading` (needs `spawn`; not with `teleport`). None
-    /// when it has none of these; an error for any value that is not one of these, numbers included that are not
-    /// finite.
+    /// `drive=1`; not with `teleport=car`), `spawn_at=x,y,z,heading` (needs `spawn`; not with `teleport`),
+    /// `weather=<weather type name>`. None when it has none of these; an error for any value that is not one of
+    /// these, numbers included that are not finite.
     pub fn parse<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Result<Option<Course>, String> {
         let teleport = match get("teleport") {
             None => None,
@@ -175,13 +179,19 @@ impl Course {
         if spawn_at.is_some() && teleport.is_some() {
             return Err("spawn_at puts the player beside the spawn point; teleport would move it elsewhere".to_owned());
         }
-        Ok((teleport.is_some() || waypoint.is_some() || drive).then_some(Course {
+        let weather = match get("weather") {
+            None => None,
+            Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => Some(v.to_owned()),
+            Some(v) => return Err(format!("weather={v}: not a weather type name (letters, digits and _)")),
+        };
+        Ok((teleport.is_some() || waypoint.is_some() || drive || weather.is_some()).then_some(Course {
             teleport,
             waypoint,
             drive,
             speed,
             spawn,
             spawn_at,
+            weather,
         }))
     }
 }
@@ -409,24 +419,34 @@ fn drag_out_mark(img: &Image, guid: u32) -> &'static str {
     }
 }
 
-/// Whether the player at `p` was put back at `loaded`, where it stood when the course began, after the course
-/// moved it to `moved_to`. A course that leaves the player within `NEAR_M` of where it loaded cannot tell.
-fn placed_back(p: V3, loaded: V3, moved_to: V3) -> bool {
-    dist3d(p, loaded) <= NEAR_M && dist3d(p, moved_to) > NEAR_M
+/// Whether the player, at `p` one sample after `prev`, was put back at `loaded`, where it stood when the course
+/// began: it landed within `NEAR_M` of that spot in a jump of more than `NEAR_M`. The course moves the player only
+/// before the wait, and a player on foot that walks or is pushed towards the spot does not jump, so the jump is
+/// the game's. A course that leaves the player within `NEAR_M` of where it loaded cannot tell.
+fn placed_back(prev: V3, p: V3, loaded: V3) -> bool {
+    dist3d(p, loaded) <= NEAR_M && dist3d(prev, p) > NEAR_M
 }
 
-/// Waits for the game's placement of the player after the load (`placed_back`) until `PLACEMENT_WITHIN` after the
-/// player appeared. Where it put the player when seen; logs either way.
+/// Waits for the game's placement of the player after the load (`placed_back`), from the course's verified move
+/// to `moved_to`, until `PLACEMENT_WITHIN` after the player appeared. Where it put the player when seen; logs
+/// either way.
 fn placement(img: &Image, clock: &Clock, loaded: V3, moved_to: V3) -> Option<V3> {
     let within = PLACEMENT_WITHIN.saturating_sub(clock.start.elapsed());
-    let back = |p: &Player| placed_back(p.pos, loaded, moved_to).then_some(p.pos);
-    match clock.wait_for(within, || world::player(img).as_ref().and_then(back)) {
-        Some((p, after)) => {
+    let mut prev = moved_to;
+    let seen = clock.wait_for(within, || {
+        let p = world::player(img)?.pos;
+        let from = std::mem::replace(&mut prev, p);
+        placed_back(from, p, loaded).then_some((from, p))
+    });
+    match seen {
+        Some(((from, p), after)) => {
             log!(
-                "COURSE {} placement seen: the game put the player back at {}, {:.1} m from where it loaded, {} ms into the wait",
+                "COURSE {} placement seen: the game put the player back at {}, {:.1} m from where it loaded, in one jump of {:.1} m from {}, {} ms into the wait",
                 clock.at(),
                 v3(p),
                 dist3d(p, loaded),
+                dist3d(from, p),
+                v3(from),
                 after.as_millis()
             );
             Some(p)
@@ -444,6 +464,67 @@ fn placement(img: &Image, clock: &Clock, loaded: V3, moved_to: V3) -> Option<V3>
             );
             None
         }
+    }
+}
+
+/// Makes the weather type `name` the game's weather and keeps it (`SET_WEATHER_TYPE`, gta6-natives 3.2); true once
+/// the game reports it as its prev and next weather, the weather table's prev and next entries are it, and the
+/// connector classes it as a weather the guide warns of (not clear).
+fn force_weather(img: &Image, clock: &Clock, name: &str) -> bool {
+    let hash = probe::joaat(name);
+    let set = clock.job("weather", move |t| {
+        t.set_weather_type_persist(hash);
+        t.weather_type_hashes()
+    });
+    let hashes = match set {
+        Ok(h) => h,
+        Err(e) => {
+            log!("COURSE {} weather job failed: {e}", clock.at());
+            return false;
+        }
+    };
+    log!(
+        "COURSE {} called: SET_WEATHER_TYPE {name} ({hash:08X}) kept; weather_type_hashes [{:08X}, {:08X}]",
+        clock.at(),
+        hashes[0],
+        hashes[1]
+    );
+    if hashes != [hash; 2] {
+        log!("COURSE {} weather NOT set: the game's weather is not {name}", clock.at());
+        return false;
+    }
+    let entries = clock.wait_for(WEATHER_WITHIN, || world::weather(img).filter(|w| w.prev == hash && w.next == hash));
+    let Some((w, after)) = entries else {
+        log!(
+            "COURSE {} weather NOT verified in {} s: the weather table's prev and next entries are not {name}",
+            clock.at(),
+            WEATHER_WITHIN.as_secs()
+        );
+        return false;
+    };
+    let [fog, rain] = w.classed();
+    let kind = w.kind();
+    log!(
+        "COURSE {} weather {} the table's prev and next entries are {name} after {} ms: fog {fog:.3} rain {rain:.3}, {kind:?}",
+        clock.at(),
+        if kind == Weather::Clear { "NOT verified (clear, nothing for the guide to warn of):" } else { "verified:" },
+        after.as_millis()
+    );
+    kind != Weather::Clear
+}
+
+/// Releases the weather a course kept, and logs what the game reports after.
+fn release_weather(clock: &Clock) {
+    let cleared = clock.job("weather release", |t| {
+        t.clear_weather_type_persist();
+        t.weather_type_hashes()
+    });
+    match cleared {
+        Ok([prev, next]) => log!(
+            "COURSE {} called: CLEAR_WEATHER_TYPE_PERSIST; weather_type_hashes [{prev:08X}, {next:08X}]",
+            clock.at()
+        ),
+        Err(e) => log!("COURSE {} weather release job failed: {e}", clock.at()),
     }
 }
 
@@ -475,15 +556,25 @@ pub fn install(img: &Image) -> bool {
 }
 
 /// Turns autosave off now (the player has just appeared, so the session is loaded), then runs `course` on a thread
-/// of its own, starting `START_AFTER` from now, and logs its verdict.
+/// of its own, starting `START_AFTER` from now, and logs its verdict; then releases the weather a course with
+/// `weather` kept. A failed autosave job ends the course unrun, as a failed job does in the course.
 pub fn start(img: Image, course: Course, stop: &'static AtomicBool) {
     std::thread::spawn(move || {
         let clock = Clock { start: Instant::now(), stop };
         let when = format!("{} session loaded", clock.at());
-        autosave::confirmed_off(&when, clock.job("autosave", autosave::turn_off(img.clone())));
+        let loaded = clock.job("autosave", autosave::turn_off(img.clone()));
+        autosave::confirmed_off(&when, loaded);
+        if let Err(e) = loaded {
+            log!("COURSE {} autosave job at session load failed: {e}; course not run", clock.at());
+            log!("COURSE {} verdict: course {}", clock.at(), pass(false));
+            return;
+        }
         if clock.sleep(START_AFTER.saturating_sub(clock.start.elapsed())) {
             let ok = run(&img, &course, &clock);
             log!("COURSE {} verdict: course {}", clock.at(), pass(ok));
+            if course.weather.is_some() {
+                release_weather(&clock);
+            }
         }
     });
 }
@@ -747,6 +838,9 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
             }
             ok &= check_teleport(img, clock, at, pos, course.spawn_at.is_some());
         }
+    }
+    if let (true, Some(name)) = (ok, &course.weather) {
+        ok &= force_weather(img, clock, name);
     }
     if let Some(w) = waypoint_now {
         ok &= check_waypoint(img, clock, w).is_some();
@@ -1064,11 +1158,16 @@ mod tests {
                 speed: 12.0,
                 spawn: None,
                 spawn_at: None,
+                weather: None,
             }))
         );
         assert_eq!(
             parse("spawn=yosemite\nwaypoint=1,2,3\ndrive=1").map(|c| c.and_then(|c| c.spawn)),
             Ok(Some("yosemite".to_owned()))
+        );
+        assert_eq!(
+            parse("waypoint=1,2,3\ndrive=1\nweather=RAIN").map(|c| c.and_then(|c| c.weather)),
+            Ok(Some("RAIN".to_owned()))
         );
         assert_eq!(
             parse("spawn=yosemite\nspawn_at=4,5,6,90\nwaypoint=1,2,3\ndrive=1").map(|c| c.and_then(|c| c.spawn_at)),
@@ -1111,6 +1210,8 @@ mod tests {
             "waypoint=1,2,3\ndrive=1\nspawn=yosemite\nspawn_at=4,5,6",
             "waypoint=1,2,3\ndrive=1\nspawn=yosemite\nspawn_at=4,5,6,inf",
             "waypoint=1,2,3\ndrive=1\nspawn=yosemite\nspawn_at=4,5,6,90\nteleport=7,8,9",
+            "waypoint=1,2,3\nweather=",
+            "waypoint=1,2,3\nweather=heavy rain",
         ] {
             assert!(parse(ini).is_err(), "accepted: {ini:?}");
         }
@@ -1189,13 +1290,25 @@ mod tests {
     }
 
     #[test]
-    fn the_placement_is_the_player_put_back_where_it_loaded_after_the_course_moved_it() {
+    fn the_placement_is_a_jump_onto_where_the_player_loaded() {
         // c1-highway-a-s4: loaded floating at the save spot, teleported beside the spawn, put back at gt 67,731.
         let (loaded, moved_to) = ([-2353.3, -5535.0, 7.7], [-1064.9, -956.2, 3.9]);
-        assert!(placed_back([-2352.7, -5535.0, 7.0], loaded, moved_to));
-        assert!(!placed_back([-1070.7, -961.1, 2.6], loaded, moved_to));
+        assert!(placed_back(moved_to, [-2352.7, -5535.0, 7.0], loaded));
+        assert!(!placed_back(moved_to, [-1070.7, -961.1, 2.6], loaded));
         // A course that leaves the player where it loaded cannot see it.
-        assert!(!placed_back([-2352.7, -5535.0, 7.0], loaded, loaded));
+        assert!(!placed_back(loaded, [-2352.7, -5535.0, 7.0], loaded));
+    }
+
+    #[test]
+    fn a_player_walking_from_the_course_spot_to_a_load_spot_15_m_away_is_not_the_placement() {
+        let (loaded, moved_to) = ([0.0, 0.0, 0.0], [15.0, 0.0, 0.0]);
+        let mut prev = moved_to;
+        for step in 1..=10 {
+            let p = [15.0 - 1.5 * step as f32, 0.0, 0.0];
+            assert!(!placed_back(prev, p, loaded), "walked to {p:?}");
+            prev = p;
+        }
+        assert!(placed_back([14.6, 0.4, 0.0], [0.6, 0.0, 0.0], loaded));
     }
 
     #[test]

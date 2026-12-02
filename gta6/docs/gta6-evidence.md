@@ -84,7 +84,7 @@
 | 항목 | 상태 | 근거 (`메모리` / `게임 파일`) | 세부 내용 |
 | :--- | :--- | :--- | :--- |
 | 기본 GPS 음성 끄기 (오버라이드) | `[확인됨]` | `0x2a792b0`, `0x2a792c0`, `0x2a7b2c0`, GXT `"GPS Voice"` (`Voice`, `Voice 2`), `"GPS Turn Indicators"` | `[CGpsManager + 0x198]` -> `0x2a792b0`가 `+0x08` (`CGpsManager + 0x1A0`)에 `1`(오버라이드 활성), `+0x0C` (`CGpsManager + 0x1A4`)에 설정 값을 기록.<br>`0x2a7b2c0` 분기 분석: `ebx < 2` (`r12b`: 음성 `Voice`/`Voice 2` 송출, `vtable +0x10`) 및 `(ebx & ~2) == 0` (`r13b`: `0` 또는 `2` 턴 인디케이터 송출, `vtable +0x08`).<br>따라서 **`*(u8*)(mgr + 0x1A0) = 1; *(u32*)(mgr + 0x1A4) = 3;`** 을 쓰면 두 출력 경로 모두 차단되어 기본 GPS 음성 및 턴 알림이 완전히 꺼진다. (오버라이드 미사용 시 기본 설정은 `0x937140` = `[0xAAD3CE0] -> vtable +0x48`에서 조회). |
-| 날씨 / 안개(Fog) 읽기 | `[확인됨]` | `0xAB45E80`..`0xAB46198` (`CWeather`) | 보간 계수 `*(f32*)(base + 0xAB46198)`: `> 0.5`이면 next 인덱스 `[0xAB45E80 + 0x314]`, 아니면 prev 인덱스 `[0xAB45E80 + 0x310]`.<br>테이블 `[0xAB45EB8]` (stride `0x38`) -> `+0x28` params 포인터 -> **`+0x20` fog intensity (`f32 > 0.5` -> 안개 판정, `0xd61bde01`)**, `+0x18` rain (`> 0.0f`).<br>**비 판정 `[확인됨, 정적]`** (`0x245EEF0`, 원본 `E:\nabi\gta6-disasm\weather\rain-sites.txt`): 보간 계수가 `[0x5FC6EDC]`(0.5)보다 크면 next, 아니면 prev 항목 **하나**를 고른다. 그 항목의 `+0x20` 이 같은 0.5 보다 크면 `0xD61BDE01`(안개)을 쓰고 끝난다. 아니면 `+0x18` 을 `vxorps` 로 만든 0.0 과 비교해, 크면 `0x54A69840` 을 쓰고 끝난다(`0x245EF66`–`0x245EF7B`). 커넥터는 같은 항목으로 이 순서를 따라 `Weather::Rain` 을 넘긴다(안개가 먼저, 비 기준은 rain `> 0.0`). 섞인 값이 아니라 고른 항목을 보므로, 비 오는 항목으로 넘어가는 중이라도 보간 계수가 0.5 이하이면 비가 아니다. |
+| 날씨 / 안개(Fog) 읽기 | `[확인됨]` | `0xAB45E80`..`0xAB46198` (`CWeather`) | 보간 계수 `*(f32*)(base + 0xAB46198)`: `> 0.5`이면 next 인덱스 `[0xAB45E80 + 0x314]`, 아니면 prev 인덱스 `[0xAB45E80 + 0x310]`.<br>테이블 `[0xAB45EB8]` (stride `0x38`) -> `+0x28` params 포인터 -> **`+0x20` fog intensity (`f32 > 0.5` -> 안개 판정, `0xd61bde01`)**, `+0x18` rain (`> 0.0f`).<br>**비 판정 `[확인됨, 정적]`** (`0x245EEF0`, 원본 `E:\nabi\gta6-disasm\weather\rain-sites.txt`): 보간 계수가 `[0x5FC6EDC]`(0.5)보다 크면 next, 아니면 prev 항목 **하나**를 고른다. 그 항목의 `+0x20` 이 같은 0.5 보다 크면 `0xD61BDE01`(안개)을 쓰고 끝난다. 아니면 `+0x18` 을 `vxorps` 로 만든 0.0 과 비교해, 크면 `0x54A69840` 을 쓰고 끝난다(`0x245EF66`–`0x245EF7B`). 커넥터(`Weather::kind`)도 안개와 비를 모두 이 고른 항목으로, 같은 순서로 판정한다(안개 `> 0.5` 가 먼저, 다음 비 `> 0.0`). 섞인 값은 `PROBE weather` 줄에 함께 남긴다. 그래서 날씨가 바뀌는 중에는 어느 방향이든 보간 계수가 0.5 를 넘는 순간 판정이 바뀐다. 섞인 안개가 0.5 를 넘어도 고른 항목의 안개가 0.5 이하이면 안개가 아니다. 계절형 비(`AM_Rain` 등)는 자료의 rain 이 0 이라 이 판정으로는 비가 아니다(§7.7 비 시험). |
 
 ---
 
@@ -440,8 +440,8 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 
 **새 코어와 코스 대책을 넣은 재시험 (2026-12-02 10:09~11:11, DLL `DCA38C077F3B35FA`)**: 빌드는 `main` `901a38f` 에 이번 커넥터 변경을 더한 것이다. `901a38f` 에는 코어 `662f522` 가 들어 있다(마지막 안내 약 9초 전, 가까운 두 번째 턴 안내, 차가 옛 경로를 벗어났을 때만 재계산, 재계산 뒤 턴 안내 반복). 코스는 하나씩 차례로 돌렸다. 코스 설정은 앞과 같다.
 
-- **자동 저장 확인**: 이제 설정 바이트와 `IS_AUTOSAVE_ON` 이 둘 다 켜짐(1)일 때만 0 을 쓴다. 둘이 다르면 체인이 다른 곳을 가리키는 것이므로 쓰지 않는다. 쓴 뒤에는 네이티브로 꺼짐을 확인한다. 꺼짐이 확인되지 않으면 코스를 시작하지 않고 `course not started: autosave is not confirmed off` 를 남긴다. 실행 7번 모두 결과가 같았다. 로드 때는 `IS_AUTOSAVE_ON true, byte 1; wrote 0 -> IS_AUTOSAVE_ON false, byte 0`, 코스 직전에는 `false, byte 0: off; nothing written` 이었다. `SAVE` 는 끝까지 `message=3 flow=0 job10=0` 이었고 저장 실패 창은 뜨지 않았다. 저장 폴더 쓰기는 프로필 `v9` 하나뿐이었다. 실행마다 저장 22개 파일이 백업과 같았다.
-- **로드 뒤 배치 기다리기**: 첫 작업이 플레이어를 출발점으로 옮긴다. 그다음 코스는 게임이 플레이어를 로드한 자리(0.6~0.8 m 안)로 되돌리는 것을 기다린다(`placement seen`). 기다리는 시간은 플레이어가 나타난 뒤 60초까지다. 되돌림을 보면 `SET_ENTITY_COORDS` 를 다시 부르고 그 뒤에 차를 놓는다. 끝까지 못 보면 `placement NOT seen` 을 남기고 그대로 간다. 7번 모두 기다리기 시작한 뒤 1.75~3.5초 만에 되돌림을 보았다(코스 시각 16.0~17.8초). 그래서 대체 경로는 한 번도 쓰이지 않았다. `c1-s4` 처럼 달리는 중에 되돌려진 일도 없었다.
+- **자동 저장 확인**: 이제 설정 바이트와 `IS_AUTOSAVE_ON` 이 둘 다 켜짐(1)일 때만 0 을 쓴다. 둘이 다르면 체인이 다른 곳을 가리키는 것이므로 쓰지 않는다. 쓴 뒤에는 네이티브로 꺼짐을 확인한다. 꺼짐이 확인되지 않으면 코스를 시작하지 않고 `course not started: autosave is not confirmed off` 를 남긴다. 세션 로드 때의 작업이 실패하면(시작했지만 끝나지 않음) 코스를 돌리지 않고 `verdict: course FAIL` 로 끝낸다. 실행 7번 모두 결과가 같았다. 로드 때는 `IS_AUTOSAVE_ON true, byte 1; wrote 0 -> IS_AUTOSAVE_ON false, byte 0`, 코스 직전에는 `false, byte 0: off; nothing written` 이었다. `SAVE` 는 끝까지 `message=3 flow=0 job10=0` 이었고 저장 실패 창은 뜨지 않았다. 저장 폴더 쓰기는 프로필 `v9` 하나뿐이었다. 실행마다 저장 22개 파일이 백업과 같았다.
+- **로드 뒤 배치 기다리기**: 첫 작업이 플레이어를 출발점으로 옮긴다. 그다음 코스는 게임이 플레이어를 로드한 자리(0.6~0.8 m 안)로 되돌리는 것을 기다린다(`placement seen`). `4b3ef45` 뒤로는 되돌림을 "0.25초 간격 두 표본 사이에 10 m 넘게 뛰어 로드한 자리 10 m 안에 내린 것"으로 본다. 코스는 기다리기 전에만 플레이어를 옮기고, 걷거나 밀려서는 한 표본에 10 m 를 못 간다. 그래서 출발점과 로드한 자리가 20 m 안에 있어도, 출발점에서 로드한 자리 쪽으로 걸어간 것을 되돌림으로 보지 않는다. 이번 다섯 코스는 두 자리가 수 km 떨어져 있어 두 판정이 같은 표본을 고른다. 기다리는 시간은 플레이어가 나타난 뒤 60초까지다. 되돌림을 보면 `SET_ENTITY_COORDS` 를 다시 부르고 그 뒤에 차를 놓는다. 끝까지 못 보면 `placement NOT seen` 을 남기고 그대로 간다. 7번 모두 기다리기 시작한 뒤 1.75~3.5초 만에 되돌림을 보았다(코스 시각 16.0~17.8초). 그래서 대체 경로는 한 번도 쓰이지 않았다. `c1-s4` 처럼 달리는 중에 되돌려진 일도 없었다.
 - **작업 다시 내기**: 어떤 스크립트 호출도 시작하지 않은 작업(`NotStarted`, 15초)은 코스 한도(1,080초)까지 다시 낸다. 시작했지만 끝나지 않은 작업(`Unfinished`)은 앞과 같이 코스를 끝낸다. 이번 7번에서는 다시 낸 작업이 없었다(`submitted again` 0). 그래서 이 경로는 단위 시험으로만 확인됐다.
 - **끌어내기 대책**: 첫 작업과 앉히는 작업에서 플레이어 ped 에 `SET_PED_CAN_BE_DRAGGED_OUT false`, `SET_EVERYONE_IGNORE_PLAYER`, `SET_POLICE_IGNORE_PLAYER`, `SET_BLOCKING_OF_NON_TEMPORARY_EVENTS` 를 부른다(`gta6-natives.md` §3.2). 앞의 무적·수배 0 과 같은 작업이다. 끌어내기 핸들러(`0x4BE1EB0`)는 검사를 통과한 ped 에만 쓴다. 그래서 부른 뒤 ped 구성요소 `0x25` 의 `+0xE48` 비트 42 를 읽어 `drag-out mark` 로 남긴다. 14번 모두 `set` 이었다. 플레이어가 차를 떠난 일(`the player stopped driving`)은 없었다.
 - **비**: §4 의 판정으로 커넥터가 `Weather::Rain` 을 넘기고, `T` 줄에 `rain=` 을 더했다. 7번 모두 날씨 항목의 fog·rain 이 0.000 이어서 `Clear` 였다. 그래서 비 판정은 실행으로는 확인되지 않았다.
@@ -456,6 +456,17 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 
 - 마지막 안내: 3 m/s 이상에서 나온 마지막 기동 안내의 거리÷속도는 실행마다 중앙 8.2~8.9초다. 앞 시험에서는 마지막 안내가 거리로만 정해져 1.7~4.7초 전인 곳이 있었다. 이번에 짧은 것은 3.3~4.2초(코스 2·4·5)다. sharp_curve 는 7번 모두 0 이다.
 - 실패 2번(`c3-p1`, `c5-p1`)은 AI 주행 문제다. 같은 빌드로 다시 돌린 `-p2` 는 둘 다 PASS 였다. 그래서 다섯 코스 모두 이 빌드로 PASS 한 실행이 있다.
+
+**비 시험 (2026-12-02 11:27~11:56, DLL `89E3034331E709BD`)**: 코스 키 `weather=<날씨 이름>`(시험 실행만)을 더했다. 로드 뒤 배치를 처리한 다음, 차를 놓기 전에 스크립트 스레드 작업에서 `SET_WEATHER_TYPE(joaat(이름), 1, 1, 0, 0.0, 0, 0)`(`gta6-natives.md` §3.2)을 부르고 `weather_type_hashes()` 를 남긴다. 차는 세 가지가 맞아야 놓는다. 두 해시가 그 이름의 해시여야 하고, 날씨 표의 prev·next 항목이 그 해시여야 하며, §4 판정이 맑음이 아니어야 한다. 코스가 끝나면(verdict 뒤) `CLEAR_WEATHER_TYPE_PERSIST` 를 부른다. 코스는 코스 2(`c2b`)다.
+
+- `weather=RAIN`(`c2b-rain-r1`): `weather_type_hashes [2F55E2BE, 2F55E2BE]` 였다. `2F55E2BE` 는 `AM_Rain` 이다. 날씨 정의(`E:\nabi\gta6-disasm\weather\weather-data.xml`) 끝의 별칭 목록에 `Rain → AM_Rain` 이 있다. 그리고 `0x1CD5210` 은 항목을 찾기 전에 이 목록(`[0xAB45ED8]`)으로 해시를 바꾼다. `AM_Rain` 의 자료는 `CLOUDSCAPE_MIXED_HEAVY`(Rain 0)다. 그래서 코스는 차를 놓기 전에 `weather NOT set` 으로 끝났다.
+- `weather=THUNDERSTORM`(`c2b-thunder-r1`): `[FA4D667F, FA4D667F]` = `AM_Thunder_Storm` 이었다(별칭 `THUNDERSTORM → AM_Thunder_Storm`, 자료 `CLOUDSCAPE_MIXED_HEAVY`, Rain 0). 결과는 같았다.
+- 별칭 목록은 15쌍이다: `HIGHPRESSURE`, `SUNNY`, `clear`, `misty`, `FOG`, `CLOUDS`, `OVERCAST`, `OVERCASTDARK`, `DRIZZLE`, `Rain`, `Shower`, `THUNDER`, `THUNDERSTORM`, `HURRICANE`, `HAIL` 이 각각 `AM_` 날씨로 간다. Rain 이 0 보다 큰 자료(`THUNDERSTORM` 1.0, `HURRICANE`·`CLOUDSCAPE_HURRICANE` 0.8, `Rain` 0.6, `DRIZZLE` 0.4, `HAIL` 0.3, `Shower` 0.2)를 쓰는 날씨 168개 중에서, 별칭에 가려지지 않는 것은 `AM_Hurricane`(`03653F47`)과 `AM_Hurricane_Au`(`2392C7AC`, 둘 다 `CLOUDSCAPE_HURRICANE`)뿐이다. `AM_Rain`·`AM_Rain_Su` 같은 계절형 비는 자료의 Rain 이 0 이고, 비는 변형자(`W_MOD_precip_*_rain`)로만 온다. 그래서 §4 판정(게임 `0x245EEF0` 과 같은 것)은 보통의 비를 `Rain` 으로 보지 않는다.
+- `weather=AM_Hurricane`(`c2b-hurricane-r1`): `[03653F47, 03653F47]` 였다. 표 항목은 fog 0.000, rain 0.800 이었고 판정은 `Rain` 이었다. 이것으로 항목 `+0x28` 자료의 `+0x18` 이 XML 의 `Rain` 이라는 것이 실행에서 맞았다. `T` 줄의 `rain=1` 은 날씨를 바꾼 gt 61,866(걸어 다닐 때)부터 끝까지 이어졌다(바뀜 1번). 풀어 준 뒤에도 해시는 그대로였다. 유지만 풀리고 날씨는 순환이 바꿀 때까지 남는다.
+- 비 안내: 차에 앉은 직후(gt 68,656, 0.0 m/s) `rain`(문구 1005, 5.3초)이 한 번 나왔다. core 규칙은 운전 중 날씨가 비로 바뀔 때 말하고(걸을 때는 맑음으로 친다), 같은 날씨를 600초 안에 다시 말하지 않는다. 237초 주행 동안 비가 이어졌고 다시 말하지 않았다. 600초 뒤 다시 말하는지는 이 코스로는 확인되지 않았다.
+- 비 안내 때문에 start 안내가 gt 73,959 로 밀렸다. 첫 좌회전의 1100/550/330 단계 안내는 DROP 됐다. `c2b-p1` 에서도 같은 셋이 start 안내 때문에 DROP 됐다. 이번 마지막 안내는 136.4 m(15.2 m/s, 9.0초 전)였다.
+- 판정: 도착 PASS 14.0 m, 237초. 경로 유지 PASS 0.2/5.2/13.0. 턴 항목이 있는 기동 4개 모두 마지막 안내의 방향이 맞았다. 좌회전(코드 5)은 136.4 m, 급우회전(코드 2, 차 -120°)은 89.6 m, 좌회전(코드 2)은 59.7 m, 우회전(코드 4)은 111.3 m 였다(6.6~9.0초 전). 턴 항목이 없는 곳에서 나온 기동 안내는 없었다. sharp_curve 와 recompute 도 0 이다.
+- 같은 변경의 리뷰 수정 세 가지는 위 다섯 코스의 동작을 바꾸지 않아 다시 돌리지 않았다. 출발점이 로드한 자리에서 수 km 떨어져 있어 배치 판정이 같은 표본을 고르고, 세션 로드 작업은 늘 끝났으며, 날씨는 맑았다(모든 항목 0). 이번 세 실행의 배치는 모두 "한 번에 6,904.6 m 뛰어" 보였다.
 
 **로그** (SHA-256 앞 16자리, 줄 수):
 
@@ -499,6 +510,9 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 | `c4b-uturn-p1.log` | `A7997F9F2B7C875D` | 11,125 |
 | `c5-highway-b-p1.log` | `6A48B635F4172A43` | 19,197 |
 | `c5-highway-b-p2.log` | `2959A2DF9D5CE1C2` | 7,079 |
+| `c2b-rain-r1.log` | `DC3839D3B9F0392A` | 486 |
+| `c2b-thunder-r1.log` | `2FEDDBE1CFAC78D7` | 15,450 |
+| `c2b-hurricane-r1.log` | `73BD70078BA7BA06` | 5,304 |
 
 ### 7.8 경로점의 도로 노드와 턴 목록 인덱스 (오프라인, 2026-12-02)
 
