@@ -268,6 +268,16 @@ fn a_highway_exit_takes_the_side_of_the_game_turn_at_it() {
 }
 
 #[test]
+fn a_highway_exit_without_a_game_turn_at_it_ignores_a_later_turn_on_the_stretch() {
+    let mut route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), fast(turn(-40.0, 100.0)), leg(-40.0, 300.0)]);
+    let exit = maneuvers(&route, |_| true).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
+    route.turns = Some(vec![given(exit + 4, TurnKind::Turn, Side::Left)]);
+    let events: Vec<(usize, Event)> = maneuvers(&route, |_| true).iter().map(|m| (m.index, m.event)).collect();
+    assert!(events.contains(&(exit, Event::ExitRight)), "{events:?}");
+    assert!(!events.iter().any(|(_, e)| *e == Event::ExitLeft), "{events:?}");
+}
+
+#[test]
 fn a_highway_exit_takes_the_side_of_the_game_turn_nearest_it_not_a_later_one() {
     let mut route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), fast(turn(-40.0, 100.0)), leg(-40.0, 300.0)]);
     let exit = maneuvers(&route, |_| true).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
