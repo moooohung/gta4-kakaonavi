@@ -1511,6 +1511,19 @@ fn a_greeting_after_the_rain_warning_waits_for_the_first_turns_stage_cue() {
     }
 }
 
+#[test]
+fn a_turns_stage_cue_cuts_a_long_rain_warning_while_a_greeting_waits() {
+    // The greeting ranks ahead of the stage cue; were only it asked whether to cut the rain warning, the
+    // "300m 앞" cue would wait behind the warning until it was late.
+    let mut voice = book(&[]);
+    voice.insert(phrase::SLIPPERY_ROAD, 20_000);
+    voice.insert(phrase::START, 9_000);
+    let said = drive_off(voice, Weather::Rain, 2_000, |_| 9.0);
+    let order: Vec<_> = said.iter().map(|s| (s.0, s.1.event, s.1.at_m)).collect();
+    assert!(stage_said(&said, Event::TurnLeft, 330), "{order:?}");
+    assert!(said.iter().any(|(_, s)| s.event == Event::Start), "{order:?}");
+}
+
 fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideConfig) -> Vec<(f32, Say)> {
     let p = &route.points;
     let mut cum = vec![0.0];
