@@ -45,7 +45,7 @@ impl GameTurn {
 
     /// The maneuver as the guide takes it, at its junction's point counted from route point `from`; None for an
     /// entry that is invalid, no maneuver, or before `from`.
-    fn given(self, from: usize) -> Option<GivenTurn> {
+    pub(crate) fn given(self, from: usize) -> Option<GivenTurn> {
         let kind = match self.maneuver {
             _ if self.flag == 0 => return None,
             2 | 4 | 5 => TurnKind::Turn,
@@ -230,6 +230,12 @@ pub fn mute(img: &Image) -> bool {
         MUTED_AT.store(m, Ordering::Relaxed);
     }
     mem::write(m + o::MUTE_SETTING, o::MUTE_ALL) && mem::write(m + o::MUTE_OVERRIDE, 1u8)
+}
+
+/// Whether the game's GPS voice is muted as `mute` leaves it, read back; None when it cannot be read.
+pub fn muted(img: &Image) -> Option<bool> {
+    let m = manager(img)?;
+    Some(mem::read::<u8>(m + o::MUTE_OVERRIDE)? == 1 && mem::read::<u32>(m + o::MUTE_SETTING)? == o::MUTE_ALL)
 }
 
 /// Puts back what `mute` overrode.

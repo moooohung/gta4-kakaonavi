@@ -7,6 +7,7 @@ mod autosave;
 mod course;
 mod game;
 pub mod gps;
+mod guidance;
 mod input;
 mod mem;
 pub mod natives;

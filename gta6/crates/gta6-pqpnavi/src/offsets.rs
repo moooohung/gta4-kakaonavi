@@ -135,9 +135,9 @@ pub mod weather {
     pub const LERP: usize = 0xAB4_6198;
     pub const FOGGY: f32 = 0.5;
     /// 0x245EEF0 classes the weather from one entry, `[NEXT]` once `[LERP]` is above `SELECT_NEXT` (`[0x5FC6EDC]`,
-    /// 0.5), else `[PREV]`: fog above `FOGGY` (the same 0.5) is fog, else rain above `RAINY` (`vxorps`, 0.0) is rain.
+    /// 0.5), else `[PREV]`: fog above `FOGGY` (the same 0.5) is fog, else the entry's `RAIN` above 0 is rain. That
+    /// `RAIN` is 0 in ordinary rain, which comes from precipitation modifiers (`RAIN_LEVEL`).
     pub const SELECT_NEXT: f32 = 0.5;
-    pub const RAINY: f32 = 0.0;
     /// f32, what `GET_RAIN_LEVEL` returns. The weather update 0xB0C990 sets it every frame through 0x2371230 from
     /// the rain GPU effect: 0 unless the effect's density multiplier times its density is above 0, so it follows
     /// the precipitation modifiers' `gpu_fx_density`/`gpu_fx_heaviness`, not the weather entry's `RAIN`.
