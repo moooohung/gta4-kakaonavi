@@ -332,6 +332,30 @@ fn the_bend_of_a_jog_is_kept_when_the_map_gives_its_roads() {
     assert_eq!(events, [Event::KeepLeft, Event::TurnRight]);
 }
 
+/// The maneuvers of a jog: the road bends 40 degrees left at a junction whose other roads leave at `others`
+/// (bends from the approach), and 30 m on the route turns 70 degrees right.
+fn jog(others: &[f32]) -> Vec<Event> {
+    let (a, b) = (unit(40.0), unit(-30.0));
+    let p2 = [a[0] * 30.0, 30.0 + a[1] * 30.0];
+    let mut route =
+        logged_route(&[[0.0, -100.0], [0.0, 30.0], p2, [p2[0] + b[0] * 100.0, p2[1] + b[1] * 100.0]], &[1, 2]);
+    let bend = JunctionGeometry::new(unit(0.0), a, others.iter().map(|&d| unit(d)).collect()).unwrap();
+    let turn = JunctionGeometry::new(a, b, vec![a]).unwrap();
+    route.junctions = Junctions::for_route(&route, vec![(1, bend), (2, turn)]).unwrap();
+    maneuvers(&route, |_| true).iter().map(|m| m.event).collect()
+}
+
+#[test]
+fn a_jogs_bend_is_said_only_where_a_road_on_the_next_turns_side_could_take_the_car() {
+    assert_eq!(jog(&[-90.0]), [Event::KeepLeft, Event::TurnRight]);
+    // A road leaving left of the route's road: "왼쪽 방향" would point at it.
+    assert_eq!(jog(&[65.0]), [Event::TurnRight]);
+    assert_eq!(jog(&[-90.0, 65.0]), [Event::TurnRight]);
+    // No other road, or one too close to the route's road to tell apart: nothing to steer clear of.
+    assert_eq!(jog(&[]), [Event::TurnRight]);
+    assert_eq!(jog(&[30.0]), [Event::TurnRight]);
+}
+
 /// The maneuvers of a route that runs north to a junction at its point 1 and leaves it bending `bend` degrees
 /// (positive left), where the map gives the roads there, if any, as bends from the approach: the route's road
 /// and the other roads a car can leave on.

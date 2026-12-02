@@ -606,15 +606,6 @@ pub fn classify_junction(g: &JunctionGeometry) -> Option<Event> {
     if selected.abs() >= TURN_MIN_DEG {
         return classify(selected);
     }
-    match rival_sides(g) {
-        (false, true) => Some(Event::KeepLeft),
-        (true, false) => Some(Event::KeepRight),
-        _ => None,
-    }
-}
-
-/// Whether rivals of the route's road leave on its left and on its right.
-fn rival_sides(g: &JunctionGeometry) -> (bool, bool) {
     let sides: Vec<f32> = g
         .alternatives
         .iter()
@@ -622,7 +613,23 @@ fn rival_sides(g: &JunctionGeometry) -> (bool, bool) {
         .map(|a| turn_deg(g.selected.unit(), a.unit()))
         .filter(|side| side.abs() >= KEEP_MIN_DEG)
         .collect();
-    (sides.iter().any(|&s| s > 0.0), sides.iter().any(|&s| s < 0.0))
+    match (sides.iter().any(|&s| s > 0.0), sides.iter().any(|&s| s < 0.0)) {
+        (false, true) => Some(Event::KeepLeft),
+        (true, false) => Some(Event::KeepRight),
+        _ => None,
+    }
+}
+
+/// The cue of a junction a jog's next part turns away from by `next_turn` degrees: the way the route's road
+/// bends there, when every other road leaves well to the side the next part turns to, where the next part's cue,
+/// spoken before this junction, could send the car. None otherwise.
+fn jog_bend(g: &JunctionGeometry, next_turn: f32) -> Option<Event> {
+    let bend = g.bend(g.selected);
+    let toward_next = |a: &PlanDirection| {
+        let side = turn_deg(g.selected.unit(), a.unit());
+        side * bend < 0.0 && side * next_turn > 0.0 && side.abs() >= KEEP_MIN_DEG
+    };
+    (!g.alternatives.is_empty() && g.alternatives.iter().all(toward_next)).then(|| classify(bend)).flatten()
 }
 
 /// The side a highway exit leaves on: that of the route's road from the road continuing the approach most
@@ -732,10 +739,10 @@ pub fn maneuvers(route: &Route, has: impl Fn(u16) -> bool) -> Vec<Point> {
         ahead_m: 0.0,
         detail: Detail::None,
     };
-    // Groups this close are the parts of one jog.
-    let jog = |g: usize| {
-        let near = |a: &[usize], b: &[usize]| cum[b[0]] - cum[a[a.len() - 1]] <= SAME_TURN_M;
-        (g > 0 && near(&groups[g - 1], &groups[g])) || groups.get(g + 1).is_some_and(|n| near(&groups[g], n))
+    // The turn of the next part of the same jog: groups this close are parts of one.
+    let next_part_turn = |g: usize| {
+        let (this, next) = (&groups[g], groups.get(g + 1)?);
+        (cum[next[0]] - cum[this[this.len() - 1]] <= SAME_TURN_M).then(|| group_turn(route, next))
     };
     let mut out: Vec<Point> = match &route.turns {
         Some(turns) => turns
@@ -756,14 +763,7 @@ pub fn maneuvers(route: &Route, has: impl Fn(u16) -> bool) -> Vec<Point> {
                     })
                     .unwrap();
                 let event = match route.junctions.get(g) {
-                    // A jog's part that bends alone still goes the way it bends: the next part's cue comes before
-                    // it, and a road there on that cue's side could take the car.
-                    Some(roads) => {
-                        classify_junction(roads).or_else(|| match jog(g) && rival_sides(roads) == (false, false) {
-                            true => classify(roads.bend(roads.selected)),
-                            false => None,
-                        })
-                    }
+                    Some(roads) => classify_junction(roads).or_else(|| jog_bend(roads, next_part_turn(g)?)),
                     None => classify(turn),
                 }?;
                 Some(at(k, event, turn, route.road(group[0]).lanes))
