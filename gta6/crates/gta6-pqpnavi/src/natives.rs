@@ -106,6 +106,22 @@ pub const GET_ENTITY_COORDS: Command =
 /// `()` -> bool: the autosave byte of the settings object (0x447F5E0, `offsets::save`).
 pub const IS_AUTOSAVE_ON: Command =
     Command { name: "IS_AUTOSAVE_ON", rva: 0x446_1D20, id: 0x3CFB_9100_DA26_9303, id_at: 0x40 };
+/// `(ped reference, bool)`; 0x4BE1EB0 writes the negated bool to bit 42 of `+0xE48` in the ped's component
+/// 0x25 (0x4FA1860), the bit vehicle-entry code tests as `[+0xE4D] & 4` (0xD79675, 0xCE12CC). It writes only
+/// when the ped passes `[ped+0xE8] & 0x380000 == 0x180000` or component 0x12's `[+0x2B] & 2`.
+pub const SET_PED_CAN_BE_DRAGGED_OUT: Command =
+    Command { name: "SET_PED_CAN_BE_DRAGGED_OUT", rva: 0x4BD_8070, id: 0x7407_071E_2640_1238, id_at: 0x67 };
+/// `(ped reference, bool)`; 0x3E96610 sets (0x1A33B30) or clears (0x1171240) entry 7 of the ped's reason-keyed
+/// flag set (0x51CCAF0, key `48391B87`); a ped without one gets bit 6 of `+0x10` in 0x20A0320's record instead.
+pub const SET_EVERYONE_IGNORE_PLAYER: Command =
+    Command { name: "SET_EVERYONE_IGNORE_PLAYER", rva: 0x3E9_0490, id: 0x76DA_47AD_CB9C_F589, id_at: 0x67 };
+/// `(ped reference, bool)`; 0x3E95C70, the same as `SET_EVERYONE_IGNORE_PLAYER` with entry 6.
+pub const SET_POLICE_IGNORE_PLAYER: Command =
+    Command { name: "SET_POLICE_IGNORE_PLAYER", rva: 0x3E9_0FF0, id: 0x3CDC_5451_252F_7504, id_at: 0x67 };
+/// `(ped reference, bool)`; 0x13CE0A0 resolves the ped, takes its component from 0x4FDF400 and passes the bool to
+/// 0x4DFA80. Skipped for a ped 0x4E52850 accepts.
+pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: Command =
+    Command { name: "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", rva: 0x4BD_5CB0, id: 0x9268_240B_6075_56B2, id_at: 0x4D };
 
 /// The driving style the title's own drive tasks default to.
 pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
@@ -113,7 +129,11 @@ pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
 pub const SEAT_DRIVER: i32 = -1;
 pub const SEAT_ANY_FREE: i32 = -2;
 
-const COMMANDS: [Command; 18] = [
+const COMMANDS: [Command; 22] = [
+    SET_PED_CAN_BE_DRAGGED_OUT,
+    SET_EVERYONE_IGNORE_PLAYER,
+    SET_POLICE_IGNORE_PLAYER,
+    SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
     GET_ENTITY_COORDS,
     IS_AUTOSAVE_ON,
     GET_PLAYER_PED,
@@ -607,6 +627,24 @@ impl OnScriptThread {
 
     pub fn set_entity_invincible(&self, entity: ScriptRef, on: bool) {
         self.call(SET_ENTITY_INVINCIBLE, &mut [entity.0[0], entity.0[1], u64::from(on)]);
+    }
+
+    pub fn set_ped_can_be_dragged_out(&self, ped: ScriptRef, can: bool) {
+        self.call(SET_PED_CAN_BE_DRAGGED_OUT, &mut [ped.0[0], ped.0[1], u64::from(can)]);
+    }
+
+    /// `ped` is the player's ped, not a player index.
+    pub fn set_everyone_ignore_player(&self, ped: ScriptRef, ignore: bool) {
+        self.call(SET_EVERYONE_IGNORE_PLAYER, &mut [ped.0[0], ped.0[1], u64::from(ignore)]);
+    }
+
+    /// `ped` is the player's ped, not a player index.
+    pub fn set_police_ignore_player(&self, ped: ScriptRef, ignore: bool) {
+        self.call(SET_POLICE_IGNORE_PLAYER, &mut [ped.0[0], ped.0[1], u64::from(ignore)]);
+    }
+
+    pub fn set_blocking_of_non_temporary_events(&self, ped: ScriptRef, block: bool) {
+        self.call(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &mut [ped.0[0], ped.0[1], u64::from(block)]);
     }
 
     /// The script reference of a game entity, as the title's own handlers make one (0x2A6520(entity, &out, 2)).
