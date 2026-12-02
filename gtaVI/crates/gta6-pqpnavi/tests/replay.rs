@@ -950,6 +950,30 @@ fn the_places_the_map_names_are_announced_there_and_nowhere_else() {
 }
 
 #[test]
+fn the_i97_fork_says_203_for_i404_but_not_for_staying_on_i97() {
+    let mut g = graph("nodes-freeway-change.tsv");
+    let spoken_at_fork = |g: &mut Table, dest| {
+        let nodes = gps_route(g, 0x01f3_09f4, dest);
+        let points: Vec<_> = nodes.iter().map(|n| n.pos).collect();
+        let matched: Vec<_> = nodes.iter().cloned().map(Some).collect();
+        let map = map::read(&points, &matched, g);
+        let (_, replayed) = mapped_drive(&nodes, &map, Weather::Clear, 15.0);
+        replayed
+            .said
+            .into_iter()
+            .map(|(_, s)| s)
+            .filter(|s| s.node.is_some_and(|p| near(p, [-941.85, 867.01])))
+            .flat_map(|s| s.utterance.phrases().collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    assert!(spoken_at_fork(&mut g, 0x0054_09b7).contains(&phrase::AT_JUNCTION));
+    assert!(!spoken_at_fork(&mut g, 0x044f_09b8).contains(&phrase::AT_JUNCTION));
+    let mut local_road =
+        Table::parse(&include_str!("data/nodes-freeway-change.tsv").replace("\tc10dc0e0\t", "\tad657a68\t")).unwrap();
+    assert!(!spoken_at_fork(&mut local_road, 0x0054_09b7).contains(&phrase::AT_JUNCTION));
+}
+
+#[test]
 fn no_camera_warning_is_ever_given() {
     // Downtown: a junction every 100 m for 1.5 km, where GTA IV's cells would have put red-light cameras.
     let dest = [600.0, 1_500.0, 0.0];
@@ -965,5 +989,7 @@ fn no_camera_warning_is_ever_given() {
     let r = d.replay();
     let all: Vec<Event> = r.said.iter().chain(&r.dropped).map(|(_, s)| s.event).collect();
     assert!(all.contains(&Event::TurnRight), "{all:?}");
-    assert!(!all.contains(&Event::RedLightCamera), "{all:?}");
+    for event in [Event::RedLightCamera, Event::UnprotectedLeft, Event::Toll] {
+        assert!(!all.contains(&event), "{all:?}");
+    }
 }

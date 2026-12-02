@@ -247,6 +247,27 @@ fn side(d: f32) -> Side {
     if d > 0.0 { Side::Left } else { Side::Right }
 }
 
+fn freeway_name(n: &Node) -> Option<&'static str> {
+    if n.class != p::FREEWAY_CLASS {
+        return None;
+    }
+    // Class-0 routes joined to common.rpf location keys and English GXT labels by `gta6-recon streets`.
+    Some(match n.street {
+        0x0b6f_297b => "US-10",
+        0x2eee_1bcf => "SR-25",
+        0x5ead_f836 => "I-97",
+        0x7371_924e => "US-9",
+        0x7558_1b26 => "I-297",
+        0x7ab9_3050 => "Mariner's Hwy",
+        0xab32_e576 => "Admiral Cswy",
+        0xb07d_fa29 => "US-628",
+        0xc10d_c0e0 => "I-404",
+        0xc6bb_bb8c => "US-35",
+        0xef83_8d1f => "SR-45",
+        _ => return None,
+    })
+}
+
 /// The maneuver the map names where the route leaves the junction of step `k`, and the exit it names with it.
 fn given(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, Option<Lane>)> {
     let (p, j, q) = (&run[k - 1].node, &run[k].node, &run[k + 1].node);
@@ -273,11 +294,17 @@ fn given(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, Option
         return None;
     }
     let to_side = side(turn_deg(their_dir, mine_dir));
-    let freeway = |n: &Node| n.class == p::FREEWAY_CLASS;
-    let new_freeway =
-        run[k + 1..].iter().take_while(|s| freeway(&s.node)).any(|s| s.node.street != 0 && s.node.street != j.street);
-    let freeway_goes_on = freeway(other) && other.street == j.street && lanes(j, other) >= CARRIAGEWAY_MIN_LANES;
-    if freeway(j) && j.street != 0 && freeway(q) && freeway_goes_on && new_freeway {
+    if let Some(name) = freeway_name(j)
+        && freeway_name(p) == Some(name)
+        && freeway_name(other) == Some(name)
+        && lanes(j, other) >= CARRIAGEWAY_MIN_LANES
+        && one_way(j, q)
+        && lanes(j, q) < lanes(j, other)
+        && run[k + 1..]
+            .iter()
+            .take_while(|s| s.node.class == p::FREEWAY_CLASS && (s.node.street == 0 || freeway_name(&s.node).is_some()))
+            .any(|s| freeway_name(&s.node).is_some_and(|next| next != name))
+    {
         return Some((Maneuver::HighwayChange(to_side), None));
     }
     match (structure(g, j, mine), structure(g, j, theirs)) {

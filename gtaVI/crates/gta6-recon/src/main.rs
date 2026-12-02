@@ -44,6 +44,7 @@ fn main() {
         "disp" => cmd_disp(&dir, &args[1..]),
         "lsns-match" => cmd_lsns_match(&dir, &args[1], &args[2]),
         "nodes-dump" => cmd_nodes_dump(&dir, &args[1]),
+        "streets" => cmd_streets(&dir, args.get(1).expect("output TSV")),
         "course-route" => cmd_course_route(&dir, &args[1], &args[2]),
         "course-scan" => cmd_course_scan(&dir, &args[1..]),
         "course-judge" => cmd_course_judge(&args[1]),
@@ -733,7 +734,7 @@ fn cmd_str_xrefs(dir: &Path, args: &[String]) {
     }
 }
 
-fn cmd_gxt_en(dir: &Path, out_path: Option<&str>) {
+fn english_text(dir: &Path) -> Option<(usize, Vec<rpf9::GxtRow>)> {
     let crypto = Crypto::from_game_dir(dir).expect("crypto");
     let data = std::fs::read(dir.join("data.rpf")).expect("read data.rpf");
     let arch = Archive::open(&data, &crypto).expect("open data.rpf");
@@ -768,7 +769,56 @@ fn cmd_gxt_en(dir: &Path, out_path: Option<&str>) {
         }
     }
 
-    let Some((idx, rows)) = english else {
+    english
+}
+
+fn street_keys_from(text: &str, out: &mut std::collections::HashMap<u32, (String, String)>) {
+    let mut rest = text;
+    while let Some(i) = rest.find("<Item key=\"") {
+        let t = &rest[i + 11..];
+        let Some(j) = t.find('"') else { break };
+        let key = &t[..j];
+        rest = &t[j..];
+        let after = rest.trim_start_matches(|c| c != '>').get(1..).unwrap_or("").trim_start();
+        if let Some((name, _)) = after.strip_prefix("<Name>").and_then(|x| x.split_once("</Name>"))
+            && !name.trim().is_empty()
+        {
+            out.entry(rpf9::joaat(&key.to_ascii_lowercase()))
+                .or_insert_with(|| (key.to_owned(), name.trim().to_owned()));
+        }
+    }
+}
+
+fn cmd_streets(dir: &Path, out_path: &str) {
+    use std::collections::{BTreeSet, HashMap};
+    use std::io::Write;
+    let crypto = Crypto::from_game_dir(dir).expect("crypto");
+    let common = std::fs::read(dir.join("common.rpf")).expect("read common.rpf");
+    let arch = Archive::open(&common, &crypto).expect("open common.rpf");
+    let mut keys = HashMap::new();
+    walk_mem_archive("common.rpf", &arch, &crypto, 0, &mut |_, _, head, read| {
+        if rpf9::sniff(head) == "xml"
+            && let Ok(raw) = read()
+        {
+            street_keys_from(&String::from_utf8_lossy(&raw), &mut keys);
+        }
+    });
+    let (_, rows) = english_text(dir).expect("English text table");
+    let text: HashMap<_, _> = rows.into_iter().filter(|(h, _)| *h != 0).collect();
+    let hashes: BTreeSet<_> = read_road_nodes(dir).iter().map(|n| n.street).filter(|&h| h != 0).collect();
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out_path).expect("create streets"));
+    writeln!(w, "hash\tkey\tlabel\ttext").unwrap();
+    for h in hashes {
+        if let Some((key, label)) = keys.get(&h) {
+            let name = text.get(&rpf9::joaat(&label.to_ascii_lowercase())).map_or("", String::as_str);
+            writeln!(w, "{h:08x}\t{key}\t{label}\t{name}").unwrap();
+        }
+    }
+    w.flush().unwrap();
+}
+
+fn cmd_gxt_en(dir: &Path, out_path: Option<&str>) {
+    let Some((idx, rows)) = english_text(dir) else {
         println!("English language entry not found");
         return;
     };

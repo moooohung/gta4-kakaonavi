@@ -1,5 +1,12 @@
 # Third-party notices
 
+## SixNG
+
+`crates/gta6-recon/src/main.rs` (`street_keys_from`) adapts `crates/sixng-core/src/gamenames.rs` from
+[holdmysocks/SixNG](https://github.com/holdmysocks/SixNG/tree/536e9835486b577e07701c3bb0810f5cb125fadd),
+licensed under [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html). It is combined with PqpNavi under
+section 13 of the GNU Affero General Public License, version 3 or later.
+
 ## gta6master
 
 `crates/gta6-pqpnavi/src/natives.rs` adapts the vehicle spawn request layout and spawn sequence from

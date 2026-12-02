@@ -673,7 +673,7 @@ pub type GxtFileTable = (u64, Vec<GxtRow>);
 pub type GxtSliceTable = (usize, Vec<GxtRow>);
 pub type EntityPlacement = (u32, [f32; 3]);
 
-/// Extracts `(hash, string)` rows from a decompressed `0DRPz` `zldbmt` text resource.
+/// Extracts `(label hash, string)` rows from a decompressed `0DRPz` `zldbmt` text resource.
 pub fn parse_gxt_0drpz(data: &[u8]) -> Option<Vec<GxtRow>> {
     if data.len() < 0x60 || &data[0x10..0x15] != b"0DRPz" {
         return None;
@@ -691,13 +691,27 @@ pub fn parse_gxt_0drpz(data: &[u8]) -> Option<Vec<GxtRow>> {
         return None;
     }
     let rows = data.get(row_start..row_start.checked_add(row_bytes)?)?;
+    let descriptor = |reference: u64| desc.checked_add(((reference & 0x000F_FFFF) as usize).checked_sub(1)? * 16);
+    let mut labels = std::collections::HashMap::new();
+    for (_, size, start) in describe_0drpz(data)?.into_iter().filter(|&(kind, ..)| kind == 0x101) {
+        // Each group has 16 control bytes and 16 entries, each with a label hash and a reference into the row table.
+        for group in data.get(start..start.checked_add(size as usize)?)?.as_chunks::<272>().0 {
+            for (slot, _) in group[..16].iter().enumerate().filter(|(_, c)| **c & 0x80 == 0) {
+                let e = &group[16 + slot * 16..32 + slot * 16];
+                let hash = u32::from_le_bytes(e[..4].try_into().unwrap());
+                let reference = u64::from_le_bytes(e[8..].try_into().unwrap());
+                let offset = usize::try_from(reference >> 20).ok()?;
+                if descriptor(reference) == Some(desc) && offset.is_multiple_of(16) && offset < row_bytes {
+                    labels.insert(offset / 16, hash);
+                }
+            }
+        }
+    }
     let mut out = Vec::with_capacity(rows.len() / 16);
-    for row in rows.as_chunks::<16>().0 {
-        let key_hash = u32::from_le_bytes(row[0..4].try_into().unwrap());
+    for (i, row) in rows.as_chunks::<16>().0.iter().enumerate() {
         let reference = u64::from_le_bytes(row[8..16].try_into().unwrap());
-        let page = (reference & 0x000F_FFFF) as usize;
         let offset = usize::try_from(reference >> 20).ok()?;
-        let pdesc = desc + page.checked_sub(1)? * 16;
+        let pdesc = descriptor(reference)?;
         if u32_at(pdesc)? != 0x10 {
             return None;
         }
@@ -707,7 +721,7 @@ pub fn parse_gxt_0drpz(data: &[u8]) -> Option<Vec<GxtRow>> {
         let rem = pool.get(offset..)?;
         let end = rem.iter().position(|&b| b == 0)?;
         if let Ok(s) = std::str::from_utf8(&rem[..end]) {
-            out.push((key_hash, s.to_owned()));
+            out.push((labels.get(&i).copied().unwrap_or(0), s.to_owned()));
         }
     }
     Some(out)
