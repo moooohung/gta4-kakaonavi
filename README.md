@@ -11,8 +11,8 @@ GTA IV와 GTA 6에서 카카오내비 앱 목소리로 한국어 길안내를 �
 Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연결부가 포함되어 있습니다.
 
 - `crates/pqpnavi-core`, `crates/navpack`: 공용 안내 엔진
-- `crates/pqpnavi`: GTA IV 연결부
-- `gta6/`: GTA 6 연결부
+- `gtaIV/`: GTA IV 연결부
+- `gtaVI/`: GTA 6 연결부
 
 ## 주요 기능
 
@@ -56,12 +56,12 @@ Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연�
 
 > **주의**: Xbox Series용 실행 파일(`game_scarlett_master.exe`)을 Foxhound 호환 계층을 통해 PC에서 실행하는 환경에서만 동작합니다. 실행 파일의 SHA-256 해시가 `E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993`와 일치하지 않으면 동작하지 않습니다.
 
-1. `gta6/` 디렉터리로 이동하여 빌드합니다.
+1. `gtaVI/` 디렉터리로 이동하여 빌드합니다.
    ```bash
-   cd gta6
+   cd gtaVI
    cargo build --release
    ```
-2. 생성된 `gta6/target/release/gta6_pqpnavi.dll` 파일의 이름을 `xinput1_4.dll`로 변경합니다.
+2. 생성된 `gtaVI/target/x86_64-pc-windows-msvc/release/gta6_pqpnavi.dll` 파일의 이름을 `xinput1_4.dll`로 변경합니다.
 3. `xinput1_4.dll`을 `game_scarlett_master.exe`와 같은 폴더에 둡니다.
 4. 같은 폴더에 `PqpNavi/voices/` 디렉터리를 만들고 준비한 음성 파일과 효과음을 넣습니다.
 
@@ -82,6 +82,6 @@ Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연�
 - **테스트 실행**
   - 공용 크레이트: 저장소 루트에서 `cargo test --workspace`
   - GTA IV (32비트): 저장소 루트에서 `cargo test --workspace --target i686-pc-windows-msvc`
-  - GTA 6: `gta6/` 폴더에서 `cargo test --workspace`
-- **GTA 6 분석 근거**: `gta6/docs/gta6-evidence.md`, `gta6/docs/gta6-natives.md`
-- **서드파티 고지**: `gta6/THIRD_PARTY_NOTICES.md` (`gta6master`, MIT 라이선스)
+  - GTA 6: `gtaVI/` 폴더에서 `cargo test --workspace`
+- **GTA 6 분석 근거**: `gtaVI/docs/gta6-evidence.md`, `gtaVI/docs/gta6-natives.md`
+- **서드파티 고지**: `gtaVI/THIRD_PARTY_NOTICES.md` (`gta6master`, MIT 라이선스)
