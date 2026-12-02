@@ -28,12 +28,12 @@ Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연�
 
 이 저장소와 배포물에는 카카오내비 음성 파일이 포함되어 있지 않습니다. 음성 데이터는 Kakao Mobility의 저작물이므로 배포하지 않으며, 사용하실 음성 파일은 각자 직접 준비하셔야 합니다.
 
-준비한 파일은 모드 폴더 내 아래 경로에 규칙대로 배치해 주세요.
+준비한 파일은 두 게임 모두 아래 경로 규칙에 따라 배치합니다. GTA IV는 `PqpNavi.asi`가 있는 폴더, GTA 6는 게임 폴더(`game_scarlett_master.exe`가 있는 폴더)가 기준 경로입니다.
 
-- **목소리 파일:** `<목소리ID>.dlc` 파일을 압축을 풀지 않고 그대로 `PqpNavi/voices/` 폴더에 넣습니다.
+- 목소리 파일: `<목소리ID>.dlc` 파일을 압축을 풀지 않고 그대로 `PqpNavi/voices/` 폴더에 넣습니다.
   - 기본 목소리 ID 예시: `snd_default_woman_kor`(여성), `snd_default_man_kor`(남성), `20150514-00033`(뽀로로)
-- **효과음 파일:** 안내 효과음 3개를 각각 `snd_0.mp3`, `snd_3.mp3`, `snd_5.mp3` 이름으로 `PqpNavi/voices/effects/` 폴더에 넣습니다.
-- **표시 이름 설정 (선택):** `PqpNavi/voices/voices.tsv` 파일에 한 줄에 하나씩 `목소리ID<탭>표시 이름` 형식으로 적어 두면 게임 내에서 해당 이름으로 표시됩니다. 파일이 없거나 목록에 없는 항목은 목소리 ID가 그대로 표시됩니다.
+- 효과음 파일: 안내 효과음 3개를 각각 `snd_0.mp3`, `snd_3.mp3`, `snd_5.mp3` 이름으로 `PqpNavi/voices/effects/` 폴더에 넣습니다.
+- 표시 이름 설정 (선택): `PqpNavi/voices/voices.tsv` 파일에 한 줄에 하나씩 `목소리ID<탭>표시 이름` 형식으로 적어 두면 게임 내에서 해당 이름으로 표시됩니다. 파일이 없거나 목록에 없는 항목은 목소리 ID가 그대로 표시됩니다.
 
 ## 설치 방법
 
@@ -49,16 +49,38 @@ Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연�
 
 ### GTA 6 (실험 단계)
 
-> **주의**: Xbox Series용 실행 파일(`game_scarlett_master.exe`)을 Foxhound 호환 계층을 통해 PC에서 실행하는 환경에서만 동작합니다. 실행 파일의 SHA-256 해시가 `E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993`와 일치하지 않으면 동작하지 않습니다.
+> 주의: Foxhound, Mandy, Leila 엔진으로 `game_scarlett_master.exe`를 실행하는 환경에서만 동작합니다. 실행 파일의 SHA-256 해시가 `E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993`와 일치하지 않으면 동작하지 않습니다.
 
-1. `gtaVI/` 디렉터리로 이동하여 빌드합니다.
+세 엔진 모두 같은 게임 폴더(`game_scarlett_master.exe`가 있는 폴더)에 한 번만 설치하면 됩니다.
+
+1. `gtaVI` 디렉터리에서 모드 DLL과 설치기를 빌드합니다.
    ```bash
    cd gtaVI
    cargo build --release
    ```
-2. 생성된 `gtaVI/target/x86_64-pc-windows-msvc/release/gta6_pqpnavi.dll` 파일의 이름을 `xinput1_4.dll`로 변경합니다.
-3. `xinput1_4.dll`을 `game_scarlett_master.exe`와 같은 폴더에 둡니다.
-4. 같은 폴더에 `PqpNavi/voices/` 디렉터리를 만들고 준비한 음성 파일과 효과음을 넣습니다.
+   `gtaVI/target/x86_64-pc-windows-msvc/release/`에 `gta6_pqpnavi.dll`과 `gta6-install.exe`가 생성됩니다.
+2. `gtaVI/title-proxy` 디렉터리에서 프록시 DLL을 빌드합니다.
+   ```bash
+   cd title-proxy
+   cargo build --release
+   ```
+   `gtaVI/title-proxy/target/x86_64-pc-windows-msvc/release/gta6_title_proxy.dll`이 생성됩니다.
+3. `gta6_title_proxy.dll`과 `gta6_pqpnavi.dll`을 `gta6-install.exe`와 같은 폴더에 두고 설치기를 실행합니다.
+   ```bash
+   gta6-install install <게임 폴더>
+   ```
+   DLL 경로를 직접 지정하여 실행할 수도 있습니다.
+   ```bash
+   gta6-install install <게임 폴더> <프록시 DLL> <PqpNavi DLL>
+   ```
+   설치기는 게임 폴더의 `libHttpClient.GDK.dll`을 중계용 DLL로 교체하고 원본은 `libHttpClient.GDK.orig.dll`로 백업하며, PqpNavi를 `PqpNavi6.dll`로 복사합니다. 여러 번 실행해도 결과는 같으며, 게임 업데이트로 원본 파일이 복원되면 설치기를 다시 실행하면 됩니다.
+4. 게임 폴더에 `PqpNavi/voices/` 디렉터리를 만들고 준비한 음성 파일과 효과음을 넣습니다. 설정 파일(`PqpNavi.ini`)과 로그(`PqpNavi.log`)도 같은 게임 폴더에 위치합니다.
+
+모드를 제거할 때는 아래 명령어를 실행합니다.
+
+```bash
+gta6-install uninstall <게임 폴더>
+```
 
 ## 설정 파일 (`PqpNavi.ini`)
 
@@ -79,5 +101,6 @@ Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연�
   - GTA IV (32비트): 저장소 루트에서 `cargo test --workspace --target i686-pc-windows-msvc`
   - GTA 6: `gtaVI/` 폴더에서 `cargo test --workspace`
 - **GTA IV 실주행 테스트**: 저장소 루트에서 `cargo build --release -p pqpnavi --bin pqpnavi-test-launch`로 테스트 실행기를 빌드합니다. `target/i686-pc-windows-msvc/release/pqpnavi-test-launch.exe`와 `gtaIV/tools/PqpNavi-test.bat`을 `GTAIV.exe` 옆에 두고 `_pqpnavi-test/PqpNavi.test.ini`(코스 설정)를 준비해 실행합니다. GTA 6 엔진이 종료된 뒤 GTA IV를 최소화·비활성 상태로 시작하고, PqpNavi가 로드 시점부터 종료까지 게임 창이 활성화되지 못하게 막아 포커스와 키보드를 가져가지 않습니다. 포커스를 한 번이라도 가져가면 실행기가 실패로 끝납니다. 사용자 설정은 종료 후 복원합니다. `_pqpnavi-test/last-focus.log`에 포커스 변경과 키보드 이벤트 수를, `_pqpnavi-test/last-run.log`에 주행 로그를 남깁니다. 주행 로그는 `cargo run --example cuecheck`(안내 판정)과 `cargo run --example roadmarks`(분기·차로 데이터)로 확인합니다.
+- **알게 된 내용 정리**: `docs/README.md`
 - **GTA 6 분석 근거**: `gtaVI/docs/gta6-evidence.md`, `gtaVI/docs/gta6-natives.md`
 - **서드파티 고지**: `gtaVI/THIRD_PARTY_NOTICES.md` (`gta6master`, MIT 라이선스)
