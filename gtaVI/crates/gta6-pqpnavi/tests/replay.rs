@@ -616,7 +616,7 @@ fn tunnel_street() -> Vec<Node> {
             Node {
                 addr: hex(c[0]),
                 pos: [f(1), f(2), f(3)],
-                flags: hex(c[4]),
+                flags: u64::from_str_radix(c[4], 16).unwrap(),
                 class: c[5].parse().unwrap(),
                 street: hex(c[6]),
                 link_count: c[7].parse().unwrap(),
@@ -744,6 +744,8 @@ struct Mapped {
     structures: Vec<([f32; 2], bool)>,
     /// Where the map places the toll structures the route passes (`placements` of `levels.rpf`).
     tolls: Vec<[f32; 2]>,
+    /// Where the route crosses a railway track's link at its level.
+    rails: Vec<[f32; 2]>,
     weather: Weather,
 }
 
@@ -761,6 +763,7 @@ fn mapped_routes() -> Vec<Mapped> {
         zones: Vec::new(),
         structures: Vec::new(),
         tolls: Vec::new(),
+        rails: Vec::new(),
         weather: Weather::Clear,
     };
     vec![
@@ -843,6 +846,21 @@ fn mapped_routes() -> Vec<Mapped> {
             zones: vec![([-1929.62, 223.07], Zone::Narrows)],
             ..at("nodes-toll-i404.tsv", 0x01e3_0979, 0x030a_097a)
         },
+        // An oval roundabout around (-1177, -1886), every ring node flagged a roundabout by the game though its radii
+        // vary by a third: entered from the south-east at (-1158.5, -1881.8), left by its second exit, to the north.
+        Mapped {
+            given: vec![([-1158.5, -1881.8], Maneuver::Roundabout(clock(11)), Some(Lane::Exit(2)))],
+            ..at("nodes-roundabout-oval.tsv", 0x009b_088b, 0x035f_088b)
+        },
+        // US-70 over the railway at (-110.97, 3772.15), the end of its link there flagged a level crossing, both
+        // ways.
+        Mapped { rails: vec![[-110.97, 3772.15]], ..at("nodes-rail-crossing.tsv", 0x00da_0b21, 0x013b_0b22) },
+        Mapped { rails: vec![[-110.97, 3772.15]], ..at("nodes-rail-crossing.tsv", 0x013b_0b22, 0x00da_0b21) },
+        // The junction at (74.0, 4189.1), flagged a level crossing for its link west over the track at (33.10,
+        // 4182.15), 42 m away: through it west over the track, and through it south on the side the track does
+        // not cross.
+        Mapped { rails: vec![[33.10, 4182.15]], ..at("nodes-rail-junction.tsv", 0x028b_0b22, 0x0115_0b5d) },
+        at("nodes-rail-junction.tsv", 0x028b_0b22, 0x0282_0b22),
     ]
 }
 
@@ -888,6 +906,13 @@ fn the_map_names_each_place_its_nodes_show_on_the_route_and_no_other() {
         assert!(
             tolls.len() == m.tolls.len() && tolls.iter().zip(&m.tolls).all(|(&a, &b)| same(a, b)),
             "{} {:08x}: {tolls:?}",
+            m.file,
+            m.to
+        );
+        let rails: Vec<[f32; 2]> = map.rails.iter().map(|r| [r.at[0], r.at[1]]).collect();
+        assert!(
+            rails.len() == m.rails.len() && rails.iter().zip(&m.rails).all(|(&a, &b)| same(a, b)),
+            "{} {:08x}: {rails:?}",
             m.file,
             m.to
         );
@@ -939,6 +964,7 @@ fn the_places_the_map_names_are_announced_there_and_nowhere_else() {
             m.structures.iter().map(|&(at, over)| (at, if over { Event::Overpass } else { Event::Underpass }, None)),
         );
         places.extend(m.tolls.iter().map(|&at| (at, Event::Toll, None)));
+        places.extend(m.rails.iter().map(|&at| (at, Event::RailCrossing, None)));
         let mapped = [
             Event::Tunnel,
             Event::Overpass,
@@ -950,6 +976,7 @@ fn the_places_the_map_names_are_announced_there_and_nowhere_else() {
             Event::RoadNarrows,
             Event::FloodProne,
             Event::Toll,
+            Event::RailCrossing,
         ];
         // A cue said, or raised and given up for a more urgent one.
         let said: Vec<&pqpnavi_core::guide::Say> =

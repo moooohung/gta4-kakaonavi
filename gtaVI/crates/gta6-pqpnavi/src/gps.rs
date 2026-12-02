@@ -117,7 +117,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], map: &RouteMap, pos
             segment_dist(points[a], points[a + 1], pos).total_cmp(&segment_dist(points[b], points[b + 1], pos))
         })
         .unwrap_or(0);
-    let RouteMap { given, lanes, zones, crossings, tolls } = map.from_point(nearest);
+    let RouteMap { given, lanes, zones, crossings, tolls, rails } = map.from_point(nearest);
     RouteState::Ready(Route {
         dest: s.dest,
         points: points.split_off(nearest),
@@ -129,6 +129,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], map: &RouteMap, pos
         crossings,
         // Leonida's tolls are in dollars, which no voice can say in won.
         tolls: tolls.into_iter().map(|site| Toll { site, fare_won: None }).collect(),
+        rail_crossings: rails,
         ..Route::default()
     })
 }

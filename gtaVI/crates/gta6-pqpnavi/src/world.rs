@@ -279,7 +279,7 @@ pub struct Link {
 pub struct Node {
     pub addr: u32,
     pub pos: V3,
-    pub flags: u32,
+    pub flags: u64,
     pub street: u32,
     /// The posted speed limit, m/s.
     pub speed_limit: f32,
@@ -330,7 +330,7 @@ fn parse_node(raw: &[u8; p::NODE_SIZE]) -> Node {
     Node {
         addr: u32_at(p::NODE_ADDRESS),
         pos: [f(0), f(4), f(8)],
-        flags: u32_at(p::NODE_FLAGS),
+        flags: u64::from_le_bytes(raw[p::NODE_FLAGS..p::NODE_FLAGS + 8].try_into().unwrap()),
         street: u32_at(p::NODE_STREET),
         speed_limit: f16_to_f32(u16::from_le_bytes([raw[p::NODE_SPEED_LIMIT], raw[p::NODE_SPEED_LIMIT + 1]])),
         class: raw[p::NODE_CLASS],

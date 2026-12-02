@@ -1351,7 +1351,8 @@ fn le_f32(b: &[u8], off: usize) -> f32 {
 struct RoadNode {
     addr: u32,
     pos: [f32; 3],
-    flags: u32,
+    /// `+0x0C` u64 (SixNG `paths.rs` `NODE_FLAGS`).
+    flags: u64,
     class: u8,
     street: u32,
     links: u8,
@@ -1430,7 +1431,7 @@ fn read_road_nodes(dir: &Path) -> Vec<RoadNode> {
             out.push(RoadNode {
                 addr: le_u32(&raw, no + 0x14),
                 pos: [le_f32(&raw, no), le_f32(&raw, no + 4), le_f32(&raw, no + 8)],
-                flags: le_u32(&raw, no + 0x0c),
+                flags: le_u64(&raw, no + 0x0c),
                 class: raw[no + 0x2b],
                 street: le_u32(&raw, no + 0x20),
                 links: count,
@@ -1454,7 +1455,7 @@ fn cmd_nodes_dump(dir: &Path, out_path: &str) {
             n.out.iter().map(|(to, back, fwd, flags)| format!("{to:08x}/{back}/{fwd}/{flags:x}")).collect();
         writeln!(
             w,
-            "{:08x}\t{:.2}\t{:.2}\t{:.2}\t{:08x}\t{}\t{:08x}\t{}\t{}\t{:.2}\t{}",
+            "{:08x}\t{:.2}\t{:.2}\t{:.2}\t{:016x}\t{}\t{:08x}\t{}\t{}\t{:.2}\t{}",
             n.addr,
             n.pos[0],
             n.pos[1],
@@ -1479,11 +1480,11 @@ struct RoadGraph {
     next: Vec<Vec<(usize, f64)>>,
 }
 
-const FOOTPATH: u32 = 0x1000;
+const FOOTPATH: u64 = 0x1000;
 /// Boat routes: 88.5% of the 23,984 nodes with this flag sit at z 0.30 (sea level), against 0.06% of the other
 /// car nodes; a course spawned on one put the car in the water, 188 m from the GPS route's start.
-const WATER: u32 = 0x8;
-const NODE_BLOCKED: u32 = 0x40;
+const WATER: u64 = 0x8;
+const NODE_BLOCKED: u64 = 0x40;
 const LINK_BLOCKED: u32 = 4;
 /// Class of the 70/60/65 mph three-lane one-way carriageways (`nodes-dump`, speed `+0x24`).
 const FREEWAY_CLASS: u8 = 0;

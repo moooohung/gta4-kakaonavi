@@ -187,12 +187,19 @@ pub mod path {
     pub const SEA_LEVEL_Z: f32 = 0.3;
     /// Node flags of roads no car drives (evidence 7.7): footpaths, boat routes (88.5% of them at sea level) and
     /// nodes closed to traffic (0x5261280).
-    pub const NODE_FOOTPATH: u32 = 0x1000;
-    pub const NODE_WATER: u32 = 0x8;
-    pub const NODE_BLOCKED: u32 = 0x40;
+    pub const NODE_FOOTPATH: u64 = 0x1000;
+    pub const NODE_WATER: u64 = 0x8;
+    pub const NODE_BLOCKED: u64 = 0x40;
     /// Node flag of roads in a tunnel: 961 nodes, in runs such as the class-1 road at z = -29.5 along x = 339
     /// (walkthestars/GTA6-Asset-Info, formats/16-roads.md).
-    pub const NODE_TUNNEL: u32 = 0x20;
+    pub const NODE_TUNNEL: u64 = 0x20;
+    /// `PNF_RailwayCrossing` and `PNF_Roundabout` of the u64 node flags (SixNG `paths.rs` `NODE_FLAGS`): 36 and 197
+    /// car nodes of `nodes*.bin` (docs/road-data.md).
+    pub const NODE_RAIL_CROSSING: u64 = 1 << 34;
+    pub const NODE_ROUNDABOUT: u64 = 1 << 35;
+    /// The class of the 12,995 nodes along railway tracks, each flagged `NoGps`: every place a car link crosses one
+    /// of their links at its height has a `NODE_RAIL_CROSSING` end (docs/road-data.md).
+    pub const RAIL_CLASS: u8 = 11;
     /// The class of the freeways: 60 to 70 mph three-lane one-way carriageways, and their connectors (evidence
     /// 7.7).
     pub const FREEWAY_CLASS: u8 = 0;

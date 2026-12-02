@@ -1,7 +1,8 @@
 //! What the road graph shows of a GPS route beyond the road at each point (`roads::road_points`): the maneuvers the
 //! map names (a fork before a tunnel, an overpass or an underpass; a junction where the route leaves one freeway for
 //! another; a roundabout and the exit to take; a road that splits and joins again), the stretches it marks (fewer
-//! lanes, a tunnel below the sea), the roads the route crosses over or under and the toll booths it passes. Only
+//! lanes, a tunnel below the sea), the roads the route crosses over or under, its railway level crossings and the
+//! toll booths it passes. Only
 //! nodes and links are read, beside the map's toll structures, so a route reads the same against the game's memory
 //! (`roads::Live`) and against a dump of its `nodes*.bin` (`Table`).
 
@@ -36,11 +37,8 @@ const DIRECTION_SPAN_M: f32 = 15.0;
 const CARRIAGEWAY_MIN_LANES: u8 = 2;
 /// The longest roundabout looked for, around its ring of one-way links.
 const RING_MAX_M: f32 = 400.0;
-/// A ring drawn as a circle: its nodes' distances from their centre vary by at most this share of their mean, and it
-/// bends at most `RING_MAX_BEND_DEG` at any node. A block of one-way streets is a ring too, with right-angled corners.
-const RING_MAX_SPREAD: f32 = 0.1;
-const RING_MAX_BEND_DEG: f32 = 45.0;
-/// Roads meet a roundabout at three places or more.
+/// Roads meet a roundabout at three places or more. The game also flags turning circles at the ends of roads as
+/// roundabouts, rings that a single road meets.
 const RING_MIN_JUNCTIONS: usize = 3;
 /// The other road out of a fork rejoins the route at most this far on, for the road to split and join again.
 const REJOIN_MAX_M: f32 = 400.0;
@@ -140,25 +138,29 @@ pub struct RouteMap {
     pub crossings: Vec<Crossing>,
     /// The toll structures the route passes, each once, by where the map places them.
     pub tolls: Vec<Landmark>,
+    /// Where the route crosses a railway at its level (`level_crossings`).
+    pub rails: Vec<Landmark>,
 }
 
 impl RouteMap {
     /// The map as a `ROUTE` line ends: ` given=[point:maneuver ...] lanes=[point:lane ...] zones=[point:zone ...]
-    /// cross=[segment:fraction:height ...] toll=[segment:x:y:z ...]`.
+    /// cross=[segment:fraction:height ...] toll=[segment:x:y:z ...] rail=[segment:x:y:z ...]`.
     pub fn log(&self) -> String {
         let list = |v: Vec<String>| format!("[{}]", v.join(" "));
+        let landmarks =
+            |v: &[Landmark]| list(v.iter().map(|l| format!("{}:{}:{}:{}", l.seg, l.at[0], l.at[1], l.at[2])).collect());
         let given = self.given.iter().map(|g| format!("{}:{}", g.index, maneuver_word(g.maneuver))).collect();
         let lanes = self.lanes.iter().map(|l| format!("{}:{}", l.index, lane_word(l.lane))).collect();
         let zones = self.zones.iter().map(|z| format!("{}:{}", z.index, zone_word(z.zone))).collect();
         let cross = self.crossings.iter().map(|c| format!("{}:{}:{}", c.seg, c.t, c.z)).collect();
-        let toll = self.tolls.iter().map(|t| format!("{}:{}:{}:{}", t.seg, t.at[0], t.at[1], t.at[2])).collect();
         format!(
-            " given={} lanes={} zones={} cross={} toll={}",
+            " given={} lanes={} zones={} cross={} toll={} rail={}",
             list(given),
             list(lanes),
             list(zones),
             list(cross),
-            list(toll)
+            landmarks(&self.tolls),
+            landmarks(&self.rails)
         )
     }
 
@@ -175,6 +177,12 @@ impl RouteMap {
                 .collect()
         }
         let point = |s: &str| s.parse::<usize>().ok();
+        let landmark = |e: &[&str]| match e {
+            [seg, x, y, z] => {
+                Some(Landmark { seg: point(seg)?, at: [x.parse().ok()?, y.parse().ok()?, z.parse().ok()?] })
+            }
+            _ => None,
+        };
         Ok(RouteMap {
             given: entries(line, "given", |e| match e {
                 [i, m] => Some(GivenManeuver { index: point(i)?, maneuver: maneuver_of(m)? }),
@@ -192,12 +200,8 @@ impl RouteMap {
                 [seg, t, z] => Some(Crossing { seg: point(seg)?, t: t.parse().ok()?, z: z.parse().ok()? }),
                 _ => None,
             })?,
-            tolls: entries(line, "toll", |e| match e {
-                [seg, x, y, z] => {
-                    Some(Landmark { seg: point(seg)?, at: [x.parse().ok()?, y.parse().ok()?, z.parse().ok()?] })
-                }
-                _ => None,
-            })?,
+            tolls: entries(line, "toll", landmark)?,
+            rails: entries(line, "rail", landmark)?,
         })
     }
 
@@ -210,6 +214,7 @@ impl RouteMap {
             zones: self.zones.iter().filter_map(|z| Some(GivenZone { index: on(z.index)?, ..*z })).collect(),
             crossings: self.crossings.iter().filter_map(|c| Some(Crossing { seg: on(c.seg)?, ..*c })).collect(),
             tolls: self.tolls.iter().filter_map(|t| Some(Landmark { seg: on(t.seg)?, ..*t })).collect(),
+            rails: self.rails.iter().filter_map(|r| Some(Landmark { seg: on(r.seg)?, ..*r })).collect(),
         }
     }
 }
@@ -250,9 +255,57 @@ pub fn read(points: &[V3], nodes: &[Option<Node>], g: &mut impl Graph) -> RouteM
             }
         }
         map.zones.extend(floods(points, &run, &ramps));
+        map.rails.extend(level_crossings(points, &run, g));
     }
     map.zones.sort_by_key(|z| z.index);
     map
+}
+
+/// Where the route along `run` crosses a railway at its level. The game flags a node at each end of a link that
+/// crosses a track (`NODE_RAIL_CROSSING`), up to 42 m from the track where the node is a junction: along the route
+/// either side of each flagged node, the first place it crosses a track link at its height, or the flagged node
+/// itself where no track node lies near (a railway the road graph does not draw). A route through a flagged
+/// junction that crosses no track there gets none.
+fn level_crossings(points: &[V3], run: &[Step], g: &mut impl Graph) -> Vec<Landmark> {
+    // Point ranges around flagged nodes, joined where they overlap, with the first flagged node of each.
+    let mut around: Vec<(usize, usize, usize, V3)> = Vec::new();
+    for (k, s) in run.iter().enumerate().filter(|(_, s)| s.node.flags & p::NODE_RAIL_CROSSING != 0) {
+        let (from, to) = (run[k.saturating_sub(1)].point, run.get(k + 1).map_or(s.point, |n| n.point));
+        match around.last_mut() {
+            Some(r) if from <= r.1 => r.1 = to,
+            _ => around.push((from, to, s.point, s.node.pos)),
+        }
+    }
+    let mut out = Vec::new();
+    for (from, to, point, node) in around {
+        let (mut tracks, mut first): (bool, Option<(usize, f32, V3)>) = (false, None);
+        for (seg, w) in points[from..=to].windows(2).enumerate().map(|(i, w)| (from + i, w)) {
+            let (a, b) = (w[0], w[1]);
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0];
+            for n in g.near(mid, dist2d(a, b) / 2.0 + LINK_REACH_M).into_iter().filter(|n| n.class == p::RAIL_CLASS) {
+                tracks = true;
+                for l in &n.links {
+                    let Some(m) = g.node(l.to).filter(|m| m.class == p::RAIL_CLASS) else { continue };
+                    let Some((t, u)) = intersect(a, b, n.pos, m.pos) else { continue };
+                    let z = n.pos[2] + (m.pos[2] - n.pos[2]) * u;
+                    if (z - (a[2] + (b[2] - a[2]) * t)).abs() < GRADE_SEPARATION_M
+                        && first.is_none_or(|f| (seg, t) < (f.0, f.1))
+                    {
+                        first = Some((seg, t, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, z]));
+                    }
+                }
+            }
+            if first.is_some() {
+                break;
+            }
+        }
+        match first {
+            Some((seg, _, at)) => out.push(Landmark { seg, at }),
+            None if !tracks && point + 1 < points.len() => out.push(Landmark { seg: point, at: node }),
+            None => {}
+        }
+    }
+    out
 }
 
 /// A node the route passes, from the first route point on it.
@@ -469,7 +522,7 @@ fn rejoins(run: &[Step], k: usize, theirs: &[Node]) -> bool {
 /// the first or second.
 fn roundabout(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, Option<Lane>)> {
     let (j, q) = (&run[k].node, &run[k + 1].node);
-    if j.class == p::FREEWAY_CLASS || !one_way(j, q) {
+    if !circles(j) || !circles(q) || !one_way(j, q) {
         return None;
     }
     let ring = ring(g, j, q)?;
@@ -490,7 +543,8 @@ fn roundabout(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, O
     Some((Maneuver::Roundabout(clock), lane))
 }
 
-/// The shortest ring of one-way links from `j` through `q` back to `j`, drawn as a circle, from `j` on.
+/// The shortest ring of one-way links between roundabout nodes from `j` through `q` back to `j`, from `j` on, when
+/// `RING_MIN_JUNCTIONS` roads meet it.
 fn ring(g: &mut impl Graph, j: &Node, q: &Node) -> Option<Vec<Node>> {
     let mut seen: HashMap<u32, (f32, u32, Node)> = HashMap::from([(q.addr, (dist2d(j.pos, q.pos), j.addr, q.clone()))]);
     let mut heap = BinaryHeap::from([Reverse((dist2d(j.pos, q.pos).to_bits(), q.addr))]);
@@ -503,7 +557,7 @@ fn ring(g: &mut impl Graph, j: &Node, q: &Node) -> Option<Vec<Node>> {
             continue;
         }
         let n = seen[&addr].2.clone();
-        for w in ways(g, &n).into_iter().filter(|w| one_way(&n, w)) {
+        for w in ways(g, &n).into_iter().filter(|w| circles(w) && one_way(&n, w)) {
             let to = len + dist2d(n.pos, w.pos);
             if to <= RING_MAX_M && seen.get(&w.addr).is_none_or(|s| to < s.0) {
                 heap.push(Reverse((to.to_bits(), w.addr)));
@@ -518,22 +572,12 @@ fn ring(g: &mut impl Graph, j: &Node, q: &Node) -> Option<Vec<Node>> {
     }
     ring.reverse();
     ring.rotate_right(1);
-    round(&ring).then_some(ring)
+    (ring.iter().filter(|r| junction(r)).count() >= RING_MIN_JUNCTIONS).then_some(ring)
 }
 
-fn round(ring: &[Node]) -> bool {
-    let n = ring.len() as f32;
-    let centre = [0, 1].map(|i| ring.iter().map(|r| r.pos[i]).sum::<f32>() / n);
-    let radii: Vec<f32> = ring.iter().map(|r| (r.pos[0] - centre[0]).hypot(r.pos[1] - centre[1])).collect();
-    let mean = radii.iter().sum::<f32>() / n;
-    let spread = (radii.iter().map(|r| (r - mean).powi(2)).sum::<f32>() / n).sqrt() / mean;
-    let bend = |i: usize| {
-        let [a, b, c] = [0, 1, 2].map(|d| ring[(i + d) % ring.len()].pos);
-        turn_deg(plan(a, b), plan(b, c)).abs()
-    };
-    spread <= RING_MAX_SPREAD
-        && (0..ring.len()).all(|i| bend(i) <= RING_MAX_BEND_DEG)
-        && ring.iter().filter(|r| junction(r)).count() >= RING_MIN_JUNCTIONS
+/// A node of a roundabout's ring, which the game flags, whatever the ring's shape.
+fn circles(n: &Node) -> bool {
+    n.flags & p::NODE_ROUNDABOUT != 0
 }
 
 /// Step `k`, a node where no road meets the route, starts fewer lanes than lead to it.
@@ -758,7 +802,7 @@ impl Table {
             Ok(Node {
                 addr: hex(addr)?,
                 pos: [num(x)?, num(y)?, num(z)?],
-                flags: hex(flags)?,
+                flags: u64::from_str_radix(flags, 16).map_err(|e| format!("{flags}: {e}"))?,
                 class: class.parse().map_err(|e| format!("{class}: {e}"))?,
                 street: hex(street)?,
                 link_count: count.parse().map_err(|e| format!("{count}: {e}"))?,
