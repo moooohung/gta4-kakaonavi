@@ -2,22 +2,30 @@
 setlocal EnableExtensions
 rem Runs GTA IV once with PqpNavi's test settings and then puts the user's own files back, whichever way the
 rem game ends. If an earlier run never got to put them back, they go back before anything else.
-rem The game runs behind the user's windows: it starts minimized and never takes the foreground, FusionFix keeps it
-rem running without focus (BlockOnLostFocus = 0), and the test settings make PqpNavi speak without focus. It waits
-rem while a GTA 6 engine (Mandy, Foxhound or Leila) runs, since the two games do not fit in memory together.
-rem Copy it next to GTAIV.exe.
+rem The game runs behind the user's windows: pqpnavi-test-launch.exe starts it minimized without activation and
+rem logs every foreground change to _pqpnavi-test\last-focus.log, PqpNavi keeps every game window from becoming
+rem active from load to exit, FusionFix keeps it running without focus (BlockOnLostFocus = 0), and the test
+rem settings make PqpNavi speak without focus. (A separate Windows desktop is no option: D3D9 fails there with
+rem DD3D30.) It waits while a GTA 6 engine (Mandy, Foxhound or Leila) runs, since the two games do not fit in
+rem memory together.
+rem Copy it and pqpnavi-test-launch.exe next to GTAIV.exe.
 rem   PqpNavi-test.bat           run with _pqpnavi-test\PqpNavi.test.ini
 rem   PqpNavi-test.bat restore   only put back what an interrupted run left
-cd /d "%~dp0"
-set "STATE=%~dp0_pqpnavi-test"
+set "GAME_DIR=%~dp0"
+if defined PQPNAVI_GTAIV_GAME_DIR set "GAME_DIR=%PQPNAVI_GTAIV_GAME_DIR%\"
+cd /d "%GAME_DIR%" || exit /b 1
+set "STATE=%GAME_DIR%_pqpnavi-test"
 set "BACKUP=%STATE%\backup"
 set "PENDING=%STATE%\pending"
+set "TEST_INI=%STATE%\PqpNavi.test.ini"
+if defined PQPNAVI_GTAIV_TEST_INI set "TEST_INI=%PQPNAVI_GTAIV_TEST_INI%"
 rem The test settings, and the files the game and its mods rewrite on every run.
 set "FILES=commandline.txt plugins\GTAIV.EFLC.FusionFix.cfg plugins\PqpNavi.ini plugins\PqpNavi.test.ini plugins\PqpNavi.log"
 set "FILES=%FILES% AdvancedHookInit.log KoreanPatch.log ScriptHook.log plugins\AdvancedHookInit.log plugins\ScriptHookDotNet.log"
 set "FILES=%FILES% plugins\AudioMap.ini plugins\GTA_IV_DualSense.ini"
 set "REMIX=d3d9.dll a_gta4-rtx.asi update\1__remix_fixes.img update\1__remix_light_tweaks.img"
-set "ENGINES=leonida.exe victory.exe Foxhound.exe"
+set "ENGINES=leonida.exe victory.exe Foxhound.exe Leila.exe game_scarlett_master.exe"
+set "LAUNCHER=%~dp0pqpnavi-test-launch.exe"
 
 rem One launcher at a time: the lock file stays open for writing while a run lasts, and no second launcher can
 rem open it. The game inherits the handle, so a launcher killed mid-run keeps the lock until the game exits.
@@ -42,8 +50,12 @@ if exist "%PENDING%" (
     call :restore || exit /b 1
 )
 if /i "%~1"=="restore" exit /b 0
-if not exist "%STATE%\PqpNavi.test.ini" (
-    echo Missing "%STATE%\PqpNavi.test.ini".
+if not exist "%LAUNCHER%" (
+    echo Missing "%LAUNCHER%". Build it and copy it next to this file first.
+    exit /b 1
+)
+if not exist "%TEST_INI%" (
+    echo Missing "%TEST_INI%".
     exit /b 1
 )
 call :wait_engines
@@ -67,14 +79,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$t+=(('-renderquality 0','-shadowdensity 0','-texturequality 0','-viewdistance 1','-detailquality 0') -join [Environment]::NewLine)+[Environment]::NewLine; [IO.File]::WriteAllText($c,$t);" ^
   "$f='plugins\GTAIV.EFLC.FusionFix.cfg'; $t=[IO.File]::ReadAllText($f); $t=$t -replace '(?m)^SkipMenu = \d','SkipMenu = 1' -replace '(?m)^SkipIntro = \d','SkipIntro = 1' -replace '(?m)^BlockOnLostFocus = \d','BlockOnLostFocus = 0'; [IO.File]::WriteAllText($f,$t)" || goto apply_failed
 for /f "usebackq delims=" %%F in ("%BACKUP%\remix.txt") do ren "%%F" "%%~nxF.REMIX_OFF" || goto apply_failed
-copy /y "%STATE%\PqpNavi.test.ini" "plugins\PqpNavi.test.ini" >nul || goto apply_failed
+copy /y "%TEST_INI%" "plugins\PqpNavi.test.ini" >nul || goto apply_failed
 (echo.& echo background=1)>>"plugins\PqpNavi.test.ini" || goto apply_failed
 if exist "plugins\PqpNavi.log" del "plugins\PqpNavi.log"
 
-start "" /min /wait "%~dp0GTAIV.exe"
+"%LAUNCHER%"
+set "RUN_RC=%ERRORLEVEL%"
 call :wait_game
-call :restore
-exit /b
+call :restore || exit /b 1
+exit /b %RUN_RC%
 
 :backup_failed
 echo Could not back up the current files; nothing was changed.

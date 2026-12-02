@@ -78,6 +78,6 @@ Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연�
   - 공용 크레이트: 저장소 루트에서 `cargo test --workspace`
   - GTA IV (32비트): 저장소 루트에서 `cargo test --workspace --target i686-pc-windows-msvc`
   - GTA 6: `gtaVI/` 폴더에서 `cargo test --workspace`
-- **GTA IV 실주행 테스트**: `gtaIV/tools/PqpNavi-test.bat`을 `GTAIV.exe` 옆에 두고 `_pqpnavi-test/PqpNavi.test.ini`(코스 설정)를 준비해 실행합니다. GTA 6 엔진(`leonida.exe`, `victory.exe`, `Foxhound.exe`)이 실행 중이면 끝날 때까지 기다리고, 게임은 최소화된 채 뒤에서 돌며 포커스를 가져가지 않습니다. 끝나면 사용자 설정 파일을 되돌리고 로그를 `_pqpnavi-test/last-run.log`에 남깁니다. 로그는 `cargo run --example cuecheck`(안내 판정)과 `cargo run --example roadmarks`(분기·차로 데이터)로 확인합니다.
+- **GTA IV 실주행 테스트**: 저장소 루트에서 `cargo build --release -p pqpnavi --bin pqpnavi-test-launch`로 테스트 실행기를 빌드합니다. `target/i686-pc-windows-msvc/release/pqpnavi-test-launch.exe`와 `gtaIV/tools/PqpNavi-test.bat`을 `GTAIV.exe` 옆에 두고 `_pqpnavi-test/PqpNavi.test.ini`(코스 설정)를 준비해 실행합니다. GTA 6 엔진이 종료된 뒤 GTA IV를 최소화·비활성 상태로 시작하고, PqpNavi가 로드 시점부터 종료까지 게임 창이 활성화되지 못하게 막아 포커스와 키보드를 가져가지 않습니다. 포커스를 한 번이라도 가져가면 실행기가 실패로 끝납니다. 사용자 설정은 종료 후 복원합니다. `_pqpnavi-test/last-focus.log`에 포커스 변경과 키보드 이벤트 수를, `_pqpnavi-test/last-run.log`에 주행 로그를 남깁니다. 주행 로그는 `cargo run --example cuecheck`(안내 판정)과 `cargo run --example roadmarks`(분기·차로 데이터)로 확인합니다.
 - **GTA 6 분석 근거**: `gtaVI/docs/gta6-evidence.md`, `gtaVI/docs/gta6-natives.md`
 - **서드파티 고지**: `gtaVI/THIRD_PARTY_NOTICES.md` (`gta6master`, MIT 라이선스)

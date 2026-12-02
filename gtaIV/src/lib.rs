@@ -2,6 +2,7 @@
 //! CGame::Process sub-call (chained, never replaced) and runs the guide on the game thread once per frame.
 
 mod autotest;
+mod focus;
 mod gps;
 mod marks;
 mod mem;
@@ -17,8 +18,8 @@ use pqpnavi_core::log;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
-use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows_sys::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_THREAD_ATTACH};
 
 /// The CGame::Process call FusionFix chains onto; hooking the same site keeps both in the chain whatever the load order.
 const FRAME_CALL: &str = "E8 ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? B9";
@@ -41,13 +42,8 @@ struct Plugin {
 }
 
 impl Plugin {
-    fn new(module: &Path) -> Plugin {
-        Plugin {
-            module: module.to_owned(),
-            navi: None,
-            test: autotest::AutoTest::new(module.with_extension("test.ini")),
-            was_playing: false,
-        }
+    fn new(module: &Path, test: Option<autotest::AutoTest>) -> Plugin {
+        Plugin { module: module.to_owned(), navi: None, test, was_playing: false }
     }
 
     fn tick(&mut self) {
@@ -136,6 +132,10 @@ fn install(module: *mut c_void) {
     log::open(&path.with_extension("log"));
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     log!("==== PqpNavi {} loaded, unix={unix}, module={}", env!("CARGO_PKG_VERSION"), path.display());
+    let test = autotest::AutoTest::new(path.with_extension("test.ini"));
+    if test.as_ref().is_some_and(autotest::AutoTest::background) {
+        focus::block_activation();
+    }
 
     let (Some(frame), Some(gna), Some(pause)) = (
         single("frame call", FRAME_CALL),
@@ -152,7 +152,7 @@ fn install(module: *mut c_void) {
     natives::init(mem::call_target(gna));
     USER_PAUSE.store(mem::read_u32(pause + 2) as usize, Ordering::Relaxed);
     SCRIPT_PAUSE.store(mem::read_u32(pause + 8) as usize, Ordering::Relaxed);
-    *PLUGIN.lock().unwrap() = Some(Plugin::new(&path));
+    *PLUGIN.lock().unwrap() = Some(Plugin::new(&path, test));
 
     let prev = mem::call_target(frame);
     PREV_FRAME_FN.store(prev, Ordering::Relaxed);
@@ -170,9 +170,10 @@ fn install(module: *mut c_void) {
 /// Only the Windows loader calls this, with the module handle of this DLL in `module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
-    if reason == DLL_PROCESS_ATTACH {
-        unsafe { DisableThreadLibraryCalls(module) };
-        install(module);
+    match reason {
+        DLL_PROCESS_ATTACH => install(module),
+        DLL_THREAD_ATTACH => focus::thread_started(),
+        _ => {}
     }
     1
 }

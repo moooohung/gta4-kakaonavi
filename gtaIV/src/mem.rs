@@ -49,13 +49,19 @@ pub fn call_target(site: usize) -> usize {
 /// Points the `E8 rel32` call at `site` to `target`; returns the previous target so the caller can chain to it.
 pub unsafe fn redirect_call(site: usize, target: usize) -> usize {
     let prev = call_target(site);
-    let rel = (site + 1) as *mut u32;
+    let rel = target.wrapping_sub(site.wrapping_add(5)) as u32;
+    unsafe { write_code(site + 1, &rel.to_le_bytes()) };
+    prev
+}
+
+/// Overwrites the code at `addr` with `bytes`.
+pub unsafe fn write_code(addr: usize, bytes: &[u8]) {
+    let at = addr as *mut u8;
     let mut old = 0u32;
     unsafe {
-        VirtualProtect(rel as *const c_void, 4, PAGE_EXECUTE_READWRITE, &mut old);
-        rel.write_unaligned(target.wrapping_sub(site.wrapping_add(5)) as u32);
-        VirtualProtect(rel as *const c_void, 4, old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), rel as *const c_void, 4);
+        VirtualProtect(at as *const c_void, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old);
+        at.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        VirtualProtect(at as *const c_void, bytes.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const c_void, bytes.len());
     }
-    prev
 }
