@@ -762,3 +762,24 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 
 **로그** (`E:\nabi\gta6-disasm\runs\suite`, SHA-256 앞 16자리, 줄 수): `c3-pause-resume-m1.log` `FBA5DEC7D95E2253` 9,018(미터 `.meter.txt` `E1E79596AF5DDCD7`), `c3-pause-resume-m2.log` `CE203FC8AC166460` 5,375(미터 `D22ACDABA1DE68B5`), `c3-pause-resume-m3.log` `FA24103BDB21862F` 9,476. 프레임 시간은 각 `.supervisor.log` 다: `normal-mandy-absent1` `F87CB31FF1B20003`, `normal-mandy-navi1` `EC102520928C2A34`, `normal-mandy-navi2` `D4C5CE751BAB227A`, `normal-mandy-absent2` `E2C5B3717F316565`. PqpNavi 로그는 같은 이름의 `.log`(16~48줄)다. Leila 엔진 로그는 `normal-leila-absent1.game-1796229624.log`·`normal-leila-absent4.game-1796231336.log` 다.
 
+### 7.11 `main` `d2ed893` 의 Mandy 코스 3: 시작 인사 중의 우회전과 음성 크기 (2026-12-03, 숨은 데스크톱)
+
+**사용자 결정**: Foxhound 와 Leila 는 실제 게임 실행을 하지 않는다. Mandy 만 돌린다. 7.10 의 두 엔진 보통 플레이 비교는 하지 않은 채로 둔다.
+
+빌드는 `main` `d2ed893` 이다(`dafd890`·`be8dcb9`·`63c0093`·`a02f938` 포함, `xinput1_4.dll` `C5B1D30247F13367`). Mandy 는 7.10 과 같은 `leonida.exe`(2026-12-02 22:52)였다. 러너와 숨은 데스크톱, 미터는 7.10 과 같다. 시험 ini 는 7.10 의 코스 3 에서 `pause_after_ms` 만 뺐다. 게임 폴더의 `PqpNavi.ini` 는 `volume=50` 이다. 그래서 미터의 0.500 이 출력의 full scale 이다. 아래 수치는 그 0.500 에 대한 비율이다. GTA IV 는 돌지 않았다.
+
+**코스** (`c3-loud-n1`, 첫 실행): 도착 PASS(11.8 m, 273초), 경로 유지 PASS(중앙 0.2 m, p90 1.6 m), 안내 PASS. 판정은 기동 4개 모두 마지막 안내가 4초 넘게 앞섰다고 했다(우 7.5, 우 8.9, 우 9.0, 고가 8.8초). 틀린 안내 0, 게임 GPS 음성은 2,699회 읽기 모두 꺼짐. 장치 손실(`0x887A0005`)은 없었다. 음성은 `20140723-00016` 이었다.
+
+**시작 인사 중의 우회전**: 경로가 gt 64232 에 잡혔고(`gps_connected`), 시작 인사(`start`, 9,571 ms: 효과음 `snd_3` 과 "안내를 시작합니다")가 gt 66224 에 시작했다. 그때 차는 첫 우회전 (-426.6,662.6) 21.5 m 앞에 서 있었다. 인사가 끝까지 갔다면 gt 75795 까지 이어졌을 것이다. 차는 gt 71414 에 그 우회전을 돌았다. 우회전 안내는 인사를 끊고 gt 67650 에 20.2 m 앞(2.7 m/s)에서 나왔다(`dafd890`). 미터에서는 효과음이 66200~67400 에 full scale 이었고, 67500~67600 에 0.16 아래로 떨어졌다. 67700 부터 우회전 안내가 0.57(0.284/0.5) 로 났다. 7.10 m3 에서는 같은 자리에서 인사가 끝난 뒤 3.5초 앞에 나왔다.
+
+**음성 크기**: 미터로 안내마다 시작부터 길이까지의 피크를 읽었다(`cues.ps1` 방식: 10 ms 마다 세션 피크).
+
+- 효과음 없는 안내 11개(`gps_connected`, 우회전 셋, `continue_straight`, 고가·목적지 단계 여섯): 최대가 모두 0.567 이었다. full scale 에 닿은 표본은 없었다.
+- 0.567 은 오프라인 값과 맞는다. `d2ed893` 의 `voice::Clip` 으로 이 음성의 906·101·900·901 을 디코드했다. 원래 mp3 는 -10.1~-11.0 LUFS, 피크 1.000 이었고, full scale 에 붙은 표본이 3~5개씩 이어졌다(원본에서 이미 잘린 소리). 이 음성의 이득은 0.567배(-4.9 dB)다. 재생되는 소리는 -14.3~-15.8 LUFS, 피크 0.567 이었고, full scale 표본은 없었다. 게임 안에서도 이 음성이 측정된 이득으로 났다.
+- full scale 에 닿은 안내는 효과음이 든 5개뿐이다: 시작 인사(`snd_3`), "잠시 후"가 붙은 우회전 둘과 고가 하나(`snd_5`), 도착(`snd_0`). 효과음은 이득 1 로 그대로 난다. 그 파일들 자체가 full scale 에 16~65 표본 닿는다(이어지는 것은 1~2 표본). 재생된 소리도 같다. PqpNavi 가 더한 잘림이 아니다. 앱도 같은 파일을 이 크기로 낸다.
+- 같은 오프라인 시험(`crates/pqpnavi-core/tests/loudness.rs`, `--ignored`, 음성 23개)은 통과했다. 재생 크기는 -15.8~-14.2 LUFS(기준 -14.9)였고, 어느 음성도 피크 1.0 을 넘지 않았다. 7.10 의 음성 `20260604-00161` 은 원래 -17.9 LUFS 였고, 이제 +2.5 dB 높아져 리미터가 피크를 1.000 아래에 둔다(full scale 표본 1~3개, 이어짐 1~2).
+
+**정리**: 실행 동안 게임은 판정 뒤에도 목적지에 서 있었다. 그래서 `leonida.exe` 를 끝냈고, 러너는 0 으로 끝났다. pending 표시는 남지 않았다.
+
+**로그** (`E:\nabi\gta6-disasm\runs\suite`, SHA-256 앞 16자리, 줄 수): `c3-loud-n1.log` `3A764A2E34F1124B` 21,809, `c3-loud-n1.supervisor.log` `E2D49A9DF01F9691`, `c3-loud-n1.meter.txt` `5995296C630E4CC6` 117,684.
+
