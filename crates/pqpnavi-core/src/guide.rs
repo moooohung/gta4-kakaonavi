@@ -1256,6 +1256,8 @@ pub struct Guide {
     wrong_way_said: bool,
     /// The car goes against its route or, off its road, away from it: the maneuver cues wait.
     held: bool,
+    /// The car last moved faster than `WRONG_WAY_MIN_SPEED` against its route or away from it.
+    moving_away: bool,
     /// The car's place in the last snapshot, and the way it moved from the one before.
     last_pos: Option<V3>,
     motion: Option<[f32; 2]>,
@@ -1310,6 +1312,7 @@ impl Guide {
             wrong_way_since: None,
             wrong_way_said: false,
             held: false,
+            moving_away: false,
             last_pos: None,
             motion: None,
             departed: false,
@@ -1348,6 +1351,7 @@ impl Guide {
         self.announcement = None;
         self.wrong_way_since = None;
         self.wrong_way_said = false;
+        self.moving_away = false;
         self.departed = false;
         self.following_since = None;
         self.forks_into.clear();
@@ -1451,6 +1455,7 @@ impl Guide {
                 self.recompute(now);
             }
             self.forget_maneuver_cues();
+            self.moving_away = false;
         }
         self.recalculating = false;
         self.last_points.clone_from(&route.points);
@@ -1654,9 +1659,13 @@ impl Guide {
             (on_route && turn_deg(dir, along_route).abs() > WRONG_WAY_DEG)
                 || (at.off_m > LEFT_ROUTE_M && turn_deg(dir, delta(s.pos, at.nearest)).abs() > WRONG_WAY_DEG)
         };
-        // The heading may misread for a moment, so the way the car moved decides where it moved far enough.
+        // The heading may misread for a moment, so the way the car moved decides where it moved far enough. Standing,
+        // or with its place read frozen (which reads as no speed), the car keeps what it was last seen doing.
         let going = self.motion.unwrap_or(heading_dir(s.heading_deg));
-        self.held = s.speed > WRONG_WAY_MIN_SPEED && away(going);
+        if s.speed > WRONG_WAY_MIN_SPEED {
+            self.moving_away = away(going);
+        }
+        self.held = self.moving_away;
 
         let mut out = Vec::new();
         if self.arrived {

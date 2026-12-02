@@ -426,6 +426,18 @@ fn the_left_turns_the_game_listed_on_the_0302_drive_are_announced_from_its_turn_
     }
 }
 
+#[test]
+fn a_car_driving_away_from_its_route_gets_no_turn_cue_while_its_place_reads_frozen() {
+    // From the Mandy run c4b-uturn-h2: from gt 151453 the car's place read the same while it headed away from the
+    // route, its speed read down to 0, and the keep-right cue for the junction 305 m behind it was said.
+    let log =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/gta6-c4b-uturn-frozen.log"))
+            .unwrap();
+    let behind: Vec<_> =
+        cues_at(&replay_log(&log), [-1184.6, -103.7, 0.0]).into_iter().filter(|c| c.0 >= 151_400).collect();
+    assert_eq!(behind, [], "{behind:?}");
+}
+
 /// The rows of `nodes.tsv` (a dump of the game's `nodes*.bin`) along the street 7ab93050 the way its traffic goes,
 /// from (825.5, -971.0) to (273.4, 273.2): 60 mph, 40 mph from the junction at (816.1, -944.6) to the one at
 /// (734.7, -733.8), 60 mph again, and the tunnel from (493.5, -635.9) along x = 339 to (286.7, 247.8).
