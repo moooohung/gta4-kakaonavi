@@ -552,6 +552,23 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
   - 과속 `907`: 두 번 모두 없었다. 40 mph 구간((816.1,-944.6)~(734.7,-733.8), `lim=17.875`)의 속도는 `-h1` 중앙 18.1·최대 21.0 m/s(133 샘플), `-x1` 중앙 17.2·최대 21.1 m/s(136 샘플)로 22 m/s 를 유지하지 않았다.
   - 그 밖의 안내: 갈림 (732.2,-734.0) 의 lane_left·keep_left(차가 타지 않아 틀린 안내로 셈), 재계산 `902`(`-h1` 2번, `-x1` 1번), 고리 위 기동 안내, 급경사 `1013`(579.0,-642.2 와 터널 출구 334.9,81.3, `-h1` 은 650.4,-651.8 도), `continue_straight`(718.8,-664.4), 목적지 1,100·550 m, 도착 `61440,901`(`-x1` (287.4,250.9)).
 
+**창 앞 유지 러너와 `-y1`·`-n4-y1` (2026-12-02 20:52~21:03, `main` `3936233`, DLL `C854049DBF1070AB`)**: 커넥터는 게임 창이 포커스를 잃으면 그대로 gain 을 0 으로 둔다. 대신 러너(`tools/PqpNavi-test.bat`)가 실행 동안 게임 창을 앞에 둔다. 감독이 띄운 도우미(`PqpFront`)가 1초마다 엔진의 게임 실행 파일(`GAME_EXE`, `HOST_DIR` 안) 창이 전경인지 본다. 아니면 `AttachThreadInput`·`BringWindowToTop`·`SetForegroundWindow` 로 다시 앞으로 가져오고, 감독 로그에 한 줄 남긴다. 도우미는 잠금을 물려받고, pending 표시가 없어지거나 감독이 끝나면 끝난다. 감독은 파일을 되돌린 뒤 도우미가 끝나기를 기다린다(`:front_ended`). 가짜 엔진 러너 시험 30개가 통과했다. 가짜 엔진은 창이 없고, 도우미가 실행마다 하나 뜨는지, 실행과 함께 끝나는지, 감독이 죽으면 끝나는지를 본다. 두 실행 모두 Mandy Series X `-Resolution 1080 -NoFrameGen -Adapter 4090`(RTX 4090 index 0), 데이터 폴더 `%LOCALAPPDATA%\Leonida\d3d12` 다. STS2 훈련은 사용자가 20:27:32 에 트레이에서 멈췄다. 트레이 유휴 시작을 막는 hold 를 20:50:06 에 두었고 21:12:08 에 지웠다. 훈련은 멈춘 그대로 두었다.
+
+| 실행 | 결과 | `leonida.exe` private 최대 | 렌더 fps 중앙값 (5초 창 수) |
+| :--- | :--- | ---: | ---: |
+| `c2b-amrain-y1` | PASS. 도착 14.3 m(399초), 경로 0.7/2.4/4.4. 안내 14개가 모두 `audible=1` 이었다(첫 안내 비 `1005` gt 70563 포함). 로드 중 20:51:00~20:51:23 에 도우미가 창을 7번 다시 앞으로 가져왔고 1번은 실패했다(`brought back: False`). 주행(20:52:12~20:58:54) 중에는 기록이 없다 | 34.3 GB | 20.9 (78) |
+| `c6-x339-tunnel-n4-y1` | PASS. 도착 15.0 m(73초), 경로 0.5/0.7/1.9. 계획한 갈림을 탔다(아래) | 29.1 GB | 26.2 (15) |
+
+- 코스 `c6-x339-tunnel-n4.ini`: 출발 (810.1,-927.9) h20(앞 주행보다 46 m 앞, 갈림 (732.2,-734.0) 까지 경로로 208.9 m), `drive_speed=22`, `drive_style=0x100083`(기본 `0x104083` 에서 `0x4000` 을 뺌). 차는 갈림을 탔다. keep_left 는 gt 104977 rem 154.3 m 에서 나왔고, 재계산 없이 터널 (493.5,-633.9) 을 지나 도착했다.
+- 40 mph 구간(`lim=17.875`): 움직인 샘플 126개의 속도는 중앙 19.9·최대 23.7 m/s 였고, 72개가 제한을 넘었다. 105.9초부터 113초(`lim` 이 26.8 로 바뀜)까지 계속 넘었다.
+- (742,-754) 근처에서 나올 안내 둘은 말해지지 않았다.
+  - 터널 350 m 단계 `61442,101,340`: gt 111364, 차 (739.6,-754.1) 22.7 m/s, rem 299.9 m 에서 DROP 됐다. 그때 급경사 350 m 단계 `61442,101,1013`(노드 (650.4,-651.8), gt 109641 rem 177.3 m 에서 시작, 5,118 ms)이 말하는 중이었다. 이 단계 다음에는 터널 앞 안내가 있고, 그 시작 거리는 약 204 m(9초 × 22.7 m/s)다. 목소리가 말하는 거리 중 그보다 긴 가장 짧은 거리는 300 m 다. 그래서 남은 거리가 300 m 아래로 내려가자 늦은 안내로 버려졌다(`guide.rs` `due` 의 `late_below_m`).
+  - 과속 `907`: 105.9초부터 제한을 넘었고, 5초(`SPEEDING_MS`) 뒤인 약 110.9초에 알림이 생겼다. 그때도 급경사 안내가 말하는 중이었다. 그 안내가 끝난 114.8초에는 `continue_straight` `313`(rem 1,242.4 m, 7,627 ms)이 먼저 나왔다. 알림은 6초(`ANNOUNCE_STALE_MS`) 뒤 gt 116924, 차 (672.6,-664.5) 20.3 m/s 에서 DROP 됐다. 그 뒤로는 제한을 넘지 않았다.
+- 터널 앞 안내 `101,340`: `continue_straight` 가 나온 때 터널은 약 228 m 앞이었다. 터널 앞 안내는 약 204 m 에서 시작해야 했지만 그 말이 끝나기를 기다렸다. 그래서 gt 122485, rem 65.4 m(약 2.9초 전), 차 (558.8,-634.5) 22.8 m/s 에서 나왔다.
+- 그 밖의 안내: lane_left(gt 105088)는 keep_left 가 말하는 중이어서 DROP 됐다. 급경사 (337.6,94.4) 350 m 단계는 rem 284.9 m 에서 나왔다. 목적지 1,100 m·550 m 단계가 나왔고, 350 m 단계는 rem 37.3 m 에서 DROP 됐다. 도착 `61440,901` 은 (287.0,250.8) 에서 나왔다.
+
+**게임 폴더 설치 확인 (2026-12-02 21:06~21:11)**: `gta6-install install G:\Games\GTA.6.Recomp-InsaneRamZes <프록시> <커넥터>` 로 설치했다(프록시 `6E40EA82B3EEB68C`, 커넥터 `C854049DBF1070AB`). 원본 `libHttpClient.GDK.dll`(`14D97B3D071E0CE4`)은 `libHttpClient.GDK.orig.dll` 로 남았다. 해시는 같고, 수정 시각은 설치 시각으로 바뀌었다. 엔진마다 러너로 한 번씩 띄웠다. `_pqpnavi-test` 에는 `PqpNavi.test.ini`(`trace=0`)만 두었다. 그래서 러너는 호스트 폴더에 DLL 을 넣지 않았다. 게임 폴더의 `PqpNavi.log` 에 `IMAGE` 줄이 나오기까지 Foxhound 14초, Mandy 16초, Leila 32초(LAUNCH 를 누른 때 포함)가 걸렸다. 세 호스트(`foxhound\victory.exe`, `mandy\d3d12\target\diag\leonida.exe`, `%LOCALAPPDATA%\Leila\engine\victory.exe`) 모두 게임 폴더의 `PqpNavi6.dll` 을 올렸다. `xinput1_4.dll` 은 System32 것이었다. 프록시와 원본은 엔진 로더가 올리므로 Windows 모듈 목록에 없다. 세 로그 모두 `PqpNavi6 0.1.0 loaded, … dir=G:\Games\GTA.6.Recomp-InsaneRamZes\` 로 시작했다. 이어 `IMAGE victory-image-b99f876b74d4a77f.dll`(Mandy 는 `leonida-image-…`)과 `SAVE … message=3` 이 나왔다. 게임은 `IMAGE` 5초 뒤에 끝냈고, 러너가 파일과 저장을 되돌렸다(pending 없음). 확인이 통과해 설치는 그대로 두었다. 루트를 설치 전 기록(53개)과 비교하면, `libHttpClient.GDK.dll` 이 프록시로 바뀌고 `libHttpClient.GDK.orig.dll`·`PqpNavi6.dll` 이 더해진 것만 다르다.
+
 **로그** (SHA-256 앞 16자리, 줄 수):
 
 | 로그 | SHA-256 | 줄 |
@@ -638,6 +655,8 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 | `c2b-amrain-x1.log` | `42A40BA14E2271B2` | 6,170 |
 | `c4b-uturn-x1.log` | `0FAB76AF4DB2E54A` | 12,257 |
 | `c6-x339-tunnel-x1.log` | `4E29E1063D99F57D` | 4,969 |
+| `c2b-amrain-y1.log` | `76845132A04C05EA` | 6,959 |
+| `c6-x339-tunnel-n4-y1.log` | `4120F3786B6C8F97` | 2,832 |
 
 ### 7.8 경로점의 도로 노드와 턴 목록 인덱스 (오프라인, 2026-12-02)
 
