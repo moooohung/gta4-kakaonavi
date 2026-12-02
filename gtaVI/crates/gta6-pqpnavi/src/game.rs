@@ -376,12 +376,17 @@ impl SpeedFrom {
 /// last reading is the speed the car had. Scripts also stop asking for the player ped for 10 s and more while the
 /// car stands (evidence 7.7); past this age the speed comes from the car's positions.
 const GAME_SPEED_MAX_AGE: Duration = Duration::from_millis(SPEED_GAP_MS as u64);
+/// A reading taken longer than the positions' window before the car last moved is older news than the positions:
+/// in `c3-speed-pause-k4` it held 1.61 m/s for 0.9 s while the car pulled away to 3.5 m/s, and in `-k2` 2.76 m/s
+/// 1.2 s old while the car stood at 0.03 m/s.
+const GAME_SPEED_LEAD: Duration = Duration::from_millis(SPEED_WINDOW_MS as u64);
 
 /// The car's speed: the game's `GET_ENTITY_SPEED` reading (m/s, and its age) while it is fresh enough, else
-/// `moved`, the speed from the car's positions.
-fn car_speed(game: Option<(f32, Duration)>, moved: f32) -> (f32, SpeedFrom) {
+/// `moved`, the speed from the car's positions. `still` is how long the car's place has read the same: through a
+/// stall the place stops with the reading, so the reading holds.
+fn car_speed(game: Option<(f32, Duration)>, moved: f32, still: Duration) -> (f32, SpeedFrom) {
     match game {
-        Some((speed, age)) if age <= GAME_SPEED_MAX_AGE => (speed, SpeedFrom::Game),
+        Some((speed, age)) if age <= GAME_SPEED_MAX_AGE && age <= still + GAME_SPEED_LEAD => (speed, SpeedFrom::Game),
         _ => (moved, SpeedFrom::Positions),
     }
 }
@@ -390,10 +395,20 @@ fn car_speed(game: Option<(f32, Duration)>, moved: f32) -> (f32, SpeedFrom) {
 #[derive(Default)]
 struct Motion {
     samples: VecDeque<(u32, V3)>,
+    /// When the car's place last read different.
+    moved_at: u32,
 }
 
 impl Motion {
+    /// How long the car's place has read the same, as of the last `speed`.
+    fn still(&self, now: u32) -> Duration {
+        Duration::from_millis(now.wrapping_sub(self.moved_at).into())
+    }
+
     fn speed(&mut self, now: u32, pos: V3) -> f32 {
+        if self.samples.back().is_none_or(|&(_, p)| p != pos) {
+            self.moved_at = now;
+        }
         if self.samples.back().is_some_and(|&(t, _)| now.wrapping_sub(t) > SPEED_GAP_MS) {
             self.samples.clear();
         }
@@ -503,7 +518,7 @@ impl Navi {
     }
 
     fn gain(&self) -> f32 {
-        if self.focused && !self.paused() { self.settings.gain() } else { 0.0 }
+        if self.focused { self.settings.gain() } else { 0.0 }
     }
 
     fn play(&self, voice: &str, u: &navpack::Utterance) {
@@ -532,9 +547,16 @@ impl Navi {
                     None => log!("PAUSE gt={now} unreadable"),
                 }
             }
+            let was_paused = self.paused();
             (self.focused, self.pause) = (heard, pause);
             if let Some(s) = &self.speaker {
                 s.set_volume(self.gain());
+                // The guide's clock stops with the game, so the cue it is timing stops there too.
+                match (was_paused, self.paused()) {
+                    (false, true) => s.pause(),
+                    (true, false) => s.resume(),
+                    _ => {}
+                }
             }
         }
         let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal));
@@ -553,7 +575,7 @@ impl Navi {
         let (heading_deg, speed, moved) = match &player.vehicle {
             Some(v) => {
                 let moved = self.motion.speed(now, pos);
-                let (speed, from) = car_speed(natives::player_speed(), moved);
+                let (speed, from) = car_speed(natives::player_speed(), moved, self.motion.still(now));
                 if self.speed_from != Some(from) {
                     log!("SPEED gt={now} from={}", from.word());
                     self.speed_from = Some(from);
@@ -682,6 +704,8 @@ impl Navi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use navpack::{Event, effect};
+    use pqpnavi_core::guide::{DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Limits};
 
     #[test]
     fn while_a_course_runs_no_pad_phase_after_the_first_screen_may_press() {
@@ -699,9 +723,83 @@ mod tests {
     fn the_game_speed_holds_while_the_car_place_reads_frozen_and_positions_speak_only_without_a_reading() {
         // c3-speed-pause-k2 gt 97612: the place read the same for 0.2 s, the positions gave 6.72 m/s, and the
         // game's reading, 271 ms old, 14.41 m/s.
-        assert_eq!(car_speed(Some((14.41, Duration::from_millis(271))), 6.72), (14.41, SpeedFrom::Game));
-        assert_eq!(car_speed(Some((14.41, Duration::from_millis(2_500))), 4.1), (4.1, SpeedFrom::Positions));
-        assert_eq!(car_speed(None, 4.1), (4.1, SpeedFrom::Positions));
+        let ms = Duration::from_millis;
+        assert_eq!(car_speed(Some((14.41, ms(271))), 6.72, ms(200)), (14.41, SpeedFrom::Game));
+        assert_eq!(car_speed(Some((14.41, ms(2_500))), 4.1, ms(2_500)), (4.1, SpeedFrom::Positions));
+        assert_eq!(car_speed(None, 4.1, ms(0)), (4.1, SpeedFrom::Positions));
+    }
+
+    #[test]
+    fn a_game_reading_older_than_the_cars_last_move_gives_way_to_its_positions() {
+        let ms = Duration::from_millis;
+        // c3-speed-pause-k2 gt 110668: the car stopping, the reading 1.2 s old.
+        assert_eq!(car_speed(Some((2.76, ms(1_200))), 0.03, ms(0)), (0.03, SpeedFrom::Positions));
+        // Once the car stands, that reading stays older than its last move.
+        assert_eq!(car_speed(Some((2.76, ms(1_900))), 0.0, ms(700)), (0.0, SpeedFrom::Positions));
+    }
+
+    /// `log` with each `T` line's `spd=` chosen again by `car_speed`: the run's game reading where it took one
+    /// (after `SPEED from=game`), as old as the ticks it has read the same, against the speed from the positions.
+    fn respeed(log: &str) -> String {
+        let field = |line: &'_ str, key: &str| {
+            line.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('=')).map(str::to_owned)
+        };
+        let (mut from_game, mut motion, mut reading) = (false, Motion::default(), (String::new(), 0u32));
+        let mut out = Vec::new();
+        for line in log.lines() {
+            if line.starts_with("SPEED ") {
+                from_game = field(line, "from").as_deref() == Some("game");
+            }
+            if !line.starts_with("T ") || field(line, "car").as_deref() == Some("0") {
+                out.push(line.to_owned());
+                continue;
+            }
+            let now: u32 = field(line, "gt").unwrap().parse().unwrap();
+            let pos: Vec<f32> = field(line, "pos").unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+            let spd = field(line, "spd").unwrap();
+            if reading.0 != spd {
+                reading = (spd.clone(), now);
+            }
+            let moved = motion.speed(now, [pos[0], pos[1], pos[2]]);
+            let game = from_game.then(|| (spd.parse().unwrap(), Duration::from_millis((now - reading.1).into())));
+            let (speed, _) = car_speed(game, moved, motion.still(now));
+            out.push(line.replacen(&format!(" spd={spd} "), &format!(" spd={speed:.2} "), 1));
+        }
+        out.join("\n")
+    }
+
+    #[test]
+    fn both_turns_after_the_k4_pause_get_their_cue_4_s_ahead_from_speeds_that_follow_the_car() {
+        // c3-speed-pause-k4 from the car's entry to its second turn, in its voice 20140723-00018 (greeting 9.4 s).
+        // The game reading read 1.61 m/s from gt 72458 to 73376 while the car pulled away to 3.5 m/s, so the first
+        // turn's cue came due only once too late to fit, and the greeting took both turns' time.
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let log = respeed(&std::fs::read_to_string(data.join("gta6-c3-pause-k4.log")).unwrap());
+        let voice = "20140723-00018";
+        let mut book: Phrasebook = std::fs::read_to_string(data.join(format!("phrasebooks/{voice}.tsv")))
+            .unwrap()
+            .lines()
+            .filter_map(|l| {
+                let (p, ms) = l.split_once('\t')?;
+                Some((p.parse().ok()?, ms.parse().ok()?))
+            })
+            .collect();
+        book.extend([(effect::ARRIVE, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
+        let frames = crate::replay::parse(&log).unwrap();
+        let limits = Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH);
+        let books = HashMap::from([(voice.to_owned(), book)]);
+        let r = crate::replay::replay(&frames, crate::profile::config(limits), voice, &books, |_| 0);
+        for turn in [[-426.6, 662.6, 2.0], [-439.4, 817.3, 1.5]] {
+            let last = r
+                .said
+                .iter()
+                .rfind(|(_, s)| s.event == Event::TurnRight && s.node.is_some_and(|n| dist2d(n, turn) <= 1.0))
+                .map(|(t, s)| {
+                    let speed = frames.iter().find(|f| f.time_ms == *t).unwrap().speed;
+                    (*t, s.remaining_m.unwrap() / speed)
+                });
+            assert!(last.is_some_and(|(_, ahead_s)| ahead_s >= 4.0), "turn {turn:?}: {last:?}");
+        }
     }
 
     #[test]

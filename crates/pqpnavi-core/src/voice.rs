@@ -149,6 +149,15 @@ impl Speaker {
         self.player.set_volume(volume);
     }
 
+    /// Holds what plays where it is, until `resume`.
+    pub fn pause(&self) {
+        self.player.pause();
+    }
+
+    pub fn resume(&self) {
+        self.player.play();
+    }
+
     /// Stops what plays and plays `clips` back to back.
     pub fn play(&self, clips: Vec<Vec<u8>>, volume: f32) {
         self.player.clear();
@@ -160,5 +169,30 @@ impl Speaker {
             }
         }
         self.player.play();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZero;
+
+    #[test]
+    fn a_cue_paused_midway_plays_on_from_where_it_stopped() {
+        let (player, mut out) = rodio::Player::new();
+        let speaker = Speaker { player };
+        let clip =
+            rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(1000).unwrap(), [1.0; 1000]);
+        speaker.player.append(clip);
+        speaker.player.play();
+        let mut heard = |samples| (&mut out).take(samples).filter(|&s| s != 0.0).count();
+        let before = heard(300);
+        speaker.pause();
+        let during = heard(500);
+        speaker.resume();
+        let after = heard(1000);
+        // The pause takes hold within one of the player's 5 ms control periods.
+        assert!(during <= 5, "{during} samples heard while paused");
+        assert_eq!(before + during + after, 1000, "{before} + {during} + {after}");
     }
 }
