@@ -91,7 +91,7 @@ gta6-install uninstall <게임 폴더>
 | `owned_voice` | 플레이어 차량에 적용할 목소리 ID | `20150514-00033` (뽀로로) |
 | `volume` | 안내 음량 (`0`~`100`) | `65` |
 | `switch_key` | 목소리 전환 단축키 (가상 키 코드) | `0x79` (`F10`) |
-| `speed_limit_kmh` | 과속 경고 기준 일반도로 제한속도 (GTA 6은 도로마다 게임이 정한 제한속도를 씀) | `80` |
+| `speed_limit_kmh` | 과속 경고 기준 일반도로 제한속도 (GTA 6은 도로마다 게임이 정한 제한속도를 쓰고, 골목·주차장처럼 제한속도가 없는 길에서만 이 값을 씀) | `80` |
 | `highway_speed_limit_kmh` | 과속 경고 기준 고속도로 제한속도 (GTA 6은 도로마다 게임이 정한 제한속도를 씀) | `110` |
 
 ## 개발 및 참고 문서
@@ -103,4 +103,4 @@ gta6-install uninstall <게임 폴더>
 - **GTA IV 실주행 테스트**: 저장소 루트에서 `cargo build --release -p pqpnavi --bin pqpnavi-test-launch`로 테스트 실행기를 빌드합니다. `target/i686-pc-windows-msvc/release/pqpnavi-test-launch.exe`와 `gtaIV/tools/PqpNavi-test.bat`을 `GTAIV.exe` 옆에 두고 `_pqpnavi-test/PqpNavi.test.ini`(코스 설정)를 준비해 실행합니다. GTA 6 엔진이 종료된 뒤 GTA IV를 최소화·비활성 상태로 시작하고, PqpNavi가 로드 시점부터 종료까지 게임 창이 활성화되지 못하게 막아 포커스와 키보드를 가져가지 않습니다. 포커스를 한 번이라도 가져가면 실행기가 실패로 끝납니다. 사용자 설정은 종료 후 복원합니다. `_pqpnavi-test/last-focus.log`에 포커스 변경과 키보드 이벤트 수를, `_pqpnavi-test/last-run.log`에 주행 로그를 남깁니다. 주행 로그는 `cargo run --example cuecheck`(안내 판정)과 `cargo run --example roadmarks`(분기·차로 데이터)로 확인합니다.
 - **알게 된 내용 정리**: `docs/README.md`
 - **GTA 6 분석 근거**: `gtaVI/docs/gta6-evidence.md`, `gtaVI/docs/gta6-natives.md`
-- **서드파티 고지**: `gtaVI/THIRD_PARTY_NOTICES.md` (`gta6master`, MIT 라이선스)
+- **서드파티 고지**: `gtaVI/THIRD_PARTY_NOTICES.md` (`gta6master`, MIT 라이선스; SixNG, GPL-3.0)
