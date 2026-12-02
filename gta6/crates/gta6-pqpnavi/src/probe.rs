@@ -301,10 +301,11 @@ impl Probe {
             Some(w) => {
                 let ([fog, rain], [classed_fog, classed_rain]) = (w.blended(), w.classed());
                 format!(
-                    "prev={} next={} lerp={:.3} fog={fog:.3} rain={rain:.3} classed fog={classed_fog:.3} rain={classed_rain:.3} weather={:?}",
+                    "prev={} next={} lerp={:.3} fog={fog:.3} rain={rain:.3} classed fog={classed_fog:.3} rain={classed_rain:.3} rain_level={:.3} weather={:?}",
                     weather_name(w.prev),
                     weather_name(w.next),
                     w.lerp,
+                    w.rain_level,
                     w.kind()
                 )
             }
