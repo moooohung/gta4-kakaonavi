@@ -1285,6 +1285,53 @@ fn a_turn_cue_is_not_repeated_when_the_game_recalculates_the_same_road() {
 }
 
 #[test]
+fn one_departure_from_the_route_gets_one_reroute_cue() {
+    // From a GTA 6 run: the car stood 12 m off its route while the game first moved the route's first points
+    // toward it and then calculated a new one, and "경로를 재탐색합니다" came for each.
+    let route = build(&[leg(0.0, 1_000.0), turn(90.0, 300.0)]);
+    let beside = |x: f32| {
+        let mut r = route.clone();
+        r.points.iter_mut().for_each(|p| p[0] += x);
+        r
+    };
+    let (road_12, road_27) = (beside(12.0), beside(27.0));
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..45_000).step_by(TICK_MS as usize) {
+        let k = (along / STEP_M) as usize;
+        let (x, speed, shown) = match t {
+            ..10_000 => (0.0, 12.0, trimmed(&route, k)),
+            10_000..12_000 => (12.0, 0.0, trimmed(&route, k)),
+            12_000..22_000 => {
+                let mut resnapped = trimmed(&route, k);
+                resnapped.points[..2].iter_mut().for_each(|p| p[0] += 4.0);
+                (12.0, 0.0, resnapped)
+            }
+            22_000..25_000 => (12.0, 0.0, trimmed(&road_12, k)),
+            25_000..32_000 => (12.0, 12.0, trimmed(&road_12, k)),
+            32_000..34_000 => (27.0, 12.0, trimmed(&road_12, k)),
+            _ => (27.0, 12.0, trimmed(&road_27, k)),
+        };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [x, along, 0.0],
+            heading_deg: 0.0,
+            speed,
+            route: RouteState::Ready(shown),
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
+        along += speed * TICK_MS as f32 / 1000.0;
+    }
+    let reroutes: Vec<u32> = said.iter().filter(|s| s.1 == Event::Recompute).map(|s| s.0).collect();
+    assert_eq!(reroutes.len(), 2, "{said:?}");
+    assert!(reroutes[0] < 22_000 && reroutes[1] >= 34_000, "{said:?}");
+}
+
+#[test]
 fn a_turn_cue_cuts_a_long_recompute_cue() {
     // From a GTA 6 run: a 9.9 s recompute cue played to its end while three left-turn cues went late.
     let route = build(&[leg(0.0, 120.0), turn(90.0, 300.0)]);
