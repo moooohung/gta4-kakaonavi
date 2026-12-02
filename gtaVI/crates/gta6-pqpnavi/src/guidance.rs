@@ -478,7 +478,14 @@ impl Judge {
         for k in 1..self.track.len() {
             along[k] = along[k - 1] + dist2d(self.track[k - 1].pos, self.track[k].pos);
         }
-        let mut passed: Vec<(&Entry, Passage)> = self.entries.iter().filter_map(|e| Some((e, e.passage?))).collect();
+        // The car drove through a place after the game listed it only if it came nearest the place after that: an
+        // entry of a route computed anew with the car at or just past its place was not driven to (c4b-uturn-g2).
+        let mut passed: Vec<(&Entry, Passage)> = self
+            .entries
+            .iter()
+            .filter_map(|e| Some((e, e.passage?)))
+            .filter(|(e, v)| self.track[v.nearest].gt > e.first_gt)
+            .collect();
         passed.sort_by_key(|(_, v)| v.nearest);
         let mut used = vec![false; self.cues.len()];
         let mut driven = Vec::new();
@@ -694,6 +701,11 @@ mod tests {
             "c3-right-turns-f1",
             "c5-highway-b-f1",
             "c2b-amrain-f1",
+            "c2b-sharp-right-g1",
+            "c3-right-turns-g1",
+            "c5-highway-b-g1",
+            "c2b-amrain-g1",
+            "c1-highway-a-g2",
         ] {
             let v = suite(name);
             assert!(v.pass(), "{name}: {:#?}", v.lines());
@@ -727,6 +739,23 @@ mod tests {
         let c4b = suite("c4b-uturn-f1");
         assert!(c4b.wrong.iter().any(|w| matches!(w, Miscue::NotDriven { gt: 85_891, .. })), "{:#?}", c4b.lines());
         assert!(!c1.pass() && !c4b.pass());
+        // c1-highway-a-g1 did the same at gt 146,291, after exit_right at 1100, 550 and 330 m.
+        let c1 = suite("c1-highway-a-g1");
+        assert_eq!(c1.wrong.iter().filter(|w| at(w)).count(), 3, "{:#?}", c1.lines());
+    }
+
+    #[test]
+    #[ignore = "reads the private suite logs in E:\\nabi\\gta6-disasm\\runs\\suite"]
+    fn c4b_uturn_g_runs_fail_only_on_a_cue_for_the_route_behind_the_car() {
+        // g1: at gt 96,249 the game computed a route starting 7.7 m behind the car with a U-turn entry 1.7 m from it,
+        // and at gt 96,453 the guide said turn_right (40.7 m) for the turn at (-1133.6, -361.4) behind the car.
+        // g2: at gt 107,747 a route whose first point, a left-turn entry, lay 8.5 m behind the car; at gt 107,850
+        // keep_right (330 m) for (-1184.6, -103.7) along it. Neither entry was driven to; every other entry was cued.
+        for (name, gt) in [("c4b-uturn-g1", 96_453), ("c4b-uturn-g2", 107_850)] {
+            let v = suite(name);
+            assert!(v.driven.iter().all(Driven::ok), "{name}: {:#?}", v.lines());
+            assert!(matches!(v.wrong[..], [Miscue::NotDriven { gt: g, .. }] if g == gt), "{name}: {:#?}", v.lines());
+        }
     }
 
     /// North along x = 0 for 100 m, then right (east) for 100 m; the game lists the right turn at (0, 100).
@@ -805,6 +834,18 @@ mod tests {
         assert!(matches!(on.driven[..], [Driven { taken: false, .. }]), "{:?}", on.driven);
         assert_eq!(on.status(), "FAIL");
         assert!(drive(&STRAIGHT_ON, &[cue(Event::TurnRight, 80.0, JUNCTION)]).pass());
+    }
+
+    #[test]
+    fn a_game_entry_first_listed_with_the_car_just_past_its_place_was_not_driven_through() {
+        // The game lists the right turn only once the car is 8 m past the junction, driving on north.
+        let mut j = Judge::default();
+        let mut gt = 0;
+        drive_on(&mut j, &mut gt, &no_entries(), &[], &[[0.0, 0.0, 0.0], [0.0, 108.0, 0.0]]);
+        drive_on(&mut j, &mut gt, &right_turn(), &[], &[[0.0, 108.0, 0.0], [0.0, 200.0, 0.0]]);
+        let v = j.verdict();
+        assert!(v.driven.is_empty(), "{:?}", v.driven);
+        assert_eq!(v.status(), "UNJUDGED");
     }
 
     #[test]
