@@ -25,7 +25,9 @@ rem             with them. Host foxhound\victory.exe. Saves %LOCALAPPDATA%\victo
 rem             %LOCALAPPDATA%\foxhound\launcher.ini and controls.txt, %LOCALAPPDATA%\victory\victory-settings.txt.
 rem   mandy     mandy\scripts\play-d3d12.ps1 -Game <game folder> -SeriesS -NoFrameGen: builds
 rem             mandy\d3d12\target\diag\leonida.exe, the host, when it is missing, translates the shaders and runs the
-rem             title with its lightest profile. Saves and the title's settings %LOCALAPPDATA%\Leonida\d3d12\data.
+rem             title with its lightest profile; PQPNAVI_MANDY_ARGS adds this PC's switches (-Adapter 4090 where
+rem             Windows' default card is a virtual one). Saves and the title's settings
+rem             %LOCALAPPDATA%\Leonida\d3d12\data.
 rem   leila     leila\leila.exe opens its window, and PLAY there starts its engine, which it unpacks as
 rem             %LOCALAPPDATA%\Leila\engine\victory.exe, the host. Saves %LOCALAPPDATA%\Leila\data; settings
 rem             %APPDATA%\Leila\config.json and %LOCALAPPDATA%\Leila\bindings.ini.
@@ -254,7 +256,7 @@ rem Mandy's own start; the script returns when the game ends. Its data folder is
 rem test drive needs no picture quality, and Mandy's default Series X profile with frame generation took 29-34 GB of a
 rem 32 GB PC before the card was removed; Series S without frame generation is its lightest load.
 :play_mandy
-powershell -NoProfile -ExecutionPolicy Bypass -File "%LAUNCHER%" -Game "%GAME_DIR%" -Data "%MANDY_DATA%" -SeriesS -NoFrameGen
+powershell -NoProfile -ExecutionPolicy Bypass -File "%LAUNCHER%" -Game "%GAME_DIR%" -Data "%MANDY_DATA%" -SeriesS -NoFrameGen %PQPNAVI_MANDY_ARGS%
 set "RUN_RC=%ERRORLEVEL%"
 exit /b 0
 
