@@ -545,6 +545,42 @@ fn a_turn_cue_waiting_behind_the_greeting_still_ends_a_second_ahead_as_the_car_s
     assert!(ahead_s >= cue.duration_ms as f32 / 1000.0 + 1.0, "{t}: {ahead_s} s ahead, {cue:?}");
 }
 
+/// The Mandy run c6-x339-tunnel-x1 from gt 45000 to 90000 in its voice: the keep-left at (732.2, -734.0) cut the
+/// 12.9 s greeting at gt 70577, and at gt 71085 the game rerouted the car onto a route that turns left at
+/// (748.9, -622.4) instead.
+fn tunnel_reroute() -> (Vec<Frame>, Replayed) {
+    const VOICE: &str = "20140723-00017";
+    let frames = parse(&fixture("gta6-c6-tunnel-reroute.log")).unwrap();
+    let limits = Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH);
+    let books = HashMap::from([(VOICE.to_owned(), book(VOICE))]);
+    let r = replay(&frames, profile::config(limits), VOICE, &books, |_| 0);
+    (frames, r)
+}
+
+#[test]
+fn a_new_route_is_announced_once_the_turn_cues_free_the_speaker() {
+    let (_, r) = tunnel_reroute();
+    let recompute: Vec<u32> = r.said.iter().filter(|(_, s)| s.event == Event::Recompute).map(|(t, _)| *t).collect();
+    assert!(recompute.iter().any(|&t| t >= 71_085), "{recompute:?}");
+    let dropped: Vec<u32> = r.dropped.iter().filter(|(_, s)| s.event == Event::Recompute).map(|(t, _)| *t).collect();
+    assert_eq!(dropped, [], "{dropped:?}");
+}
+
+#[test]
+fn a_cue_of_the_replaced_route_gives_way_to_the_new_routes_turn() {
+    // The keep-left cue played on, so the new route's turn cue came 146 m ahead, too close for its lead effect.
+    let (frames, r) = tunnel_reroute();
+    let (t, cue) = r
+        .said
+        .iter()
+        .find(|(_, s)| s.at_m.is_none() && s.node.is_some_and(|n| dist2d(n, [748.9, -622.4, 0.0]) <= 1.0))
+        .unwrap();
+    let speed = frames.iter().find(|f| f.time_ms == *t).unwrap().speed;
+    let ahead_s = cue.remaining_m.unwrap() / speed;
+    assert!(cue.utterance.phrases().any(|id| id == effect::LAST_STAGE), "{t}: {cue:?}");
+    assert!(ahead_s >= cue.duration_ms as f32 / 1000.0 + 1.0, "{t}: {ahead_s} s ahead, {cue:?}");
+}
+
 #[test]
 fn the_route_start_due_while_the_game_was_paused_is_said_after_it_resumes() {
     // From the Mandy run c3-speed-pause-k4: the game paused at gt 61964 while the GPS fix was being said, its route

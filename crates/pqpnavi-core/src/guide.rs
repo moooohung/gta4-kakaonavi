@@ -1251,6 +1251,9 @@ struct Announcement {
 enum Playing {
     /// A maneuver cue: plays to the end.
     Guidance,
+    /// A maneuver cue of the route the game has since replaced: a maneuver cue of the new route that could not wait
+    /// for its end cuts it.
+    Replaced,
     /// Any other cue (start, recompute, contexts, notices): the arrival cuts it, and so does a maneuver cue that
     /// could not wait for its end.
     Extra,
@@ -1483,6 +1486,9 @@ impl Guide {
                 self.recompute(now);
             }
             self.forget_maneuver_cues();
+            if self.playing == Playing::Guidance {
+                self.playing = Playing::Replaced;
+            }
             self.moving_away = false;
         }
         self.recalculating = false;
@@ -1871,8 +1877,10 @@ impl Guide {
         self.weather_was = if s.driving { s.weather } else { Weather::Clear };
 
         if let Some(a) = self.announcement.take() {
-            // The start greeting belongs to the route, not to a moment, so it waits out cues that came first.
-            if a.say.event != Event::Start && now.wrapping_sub(a.since) > ANNOUNCE_STALE_MS {
+            // The start greeting and the news of a new route belong to the route, not to a moment, so they wait out
+            // cues that came first; a newer route's news replaces them.
+            if !matches!(a.say.event, Event::Start | Event::Recompute) && now.wrapping_sub(a.since) > ANNOUNCE_STALE_MS
+            {
                 step.dropped.push(a.say);
             } else {
                 let rank = if a.say.event == Event::Arrive { Rank::Arrive } else { Rank::Announce };
@@ -1915,11 +1923,11 @@ impl Guide {
                 Playing::Guidance => false,
                 // An extra cue plays on unless waiting for its end would make the maneuver cue late; a wrong-way
                 // warning is about the moment, so it never waits.
-                Playing::Extra => {
+                Playing::Extra | Playing::Replaced => {
                     (maneuver
                         && (c.say.remaining_m.is_none()
                             || c.late_after(self.speaking_until.saturating_sub(now), s.speed)))
-                        || c.rank == Rank::Arrive
+                        || (c.rank == Rank::Arrive && self.playing == Playing::Extra)
                 }
                 Playing::Preview => maneuver || c.rank == Rank::Arrive || c.say.event == Event::Start,
                 Playing::Farewell => maneuver || c.say.event == Event::Start,
