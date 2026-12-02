@@ -10,6 +10,7 @@
 //! the pad's Auto Drive (autodrive.rs). Any other end keeps the pad off for the run, since a job that did not
 //! finish in time may still act on the player later.
 
+use crate::autosave;
 use crate::gps::{self, Slot};
 use crate::mem::Image;
 use crate::natives::{self, DEFAULT_DRIVING_STYLE, SEAT_DRIVER, ScriptRef, Spawned};
@@ -365,12 +366,13 @@ pub fn install(img: &Image) -> bool {
     r.is_ok()
 }
 
-/// Runs `course` on a thread of its own, starting `START_AFTER` from now (the player has just appeared), and logs
-/// its verdict.
+/// Turns autosave off now (the player has just appeared, so the session is loaded), then runs `course` on a thread
+/// of its own, starting `START_AFTER` from now, and logs its verdict.
 pub fn start(img: Image, course: Course, stop: &'static AtomicBool) {
     std::thread::spawn(move || {
         let clock = Clock { start: Instant::now(), stop };
-        if clock.sleep(START_AFTER) {
+        autosave::turn_off(&img, &format!("{} session loaded", clock.at()), JOB_TIMEOUT);
+        if clock.sleep(START_AFTER.saturating_sub(clock.start.elapsed())) {
             let ok = run(&img, &course, &clock);
             log!("COURSE {} verdict: course {}", clock.at(), pass(ok));
         }
@@ -559,6 +561,7 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
         player.vehicle.as_ref().map_or(String::new(), |v| format!(" in car {:08X}", v.guid)),
         last_car.as_ref().map_or("none".to_owned(), |c| format!("{:08X} at {}", c.guid, v3(c.pos)))
     );
+    autosave::turn_off(img, &format!("{} before the course", clock.at()), JOB_TIMEOUT);
     let mut ok = true;
     let teleport = match (course.teleport, course.spawn_at) {
         (_, Some((at, heading))) => Some(beside_spawn(at, heading)),

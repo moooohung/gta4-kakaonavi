@@ -3,6 +3,7 @@
 //! `pqpnavi-core` guide.
 
 mod autodrive;
+mod autosave;
 mod course;
 mod game;
 pub mod gps;
