@@ -23,6 +23,8 @@ rem xinput1_4.dll, which the host loads from its own folder, so a run puts the b
 rem or the installed PqpNavi6.dll when no build is staged) and moves the installed PqpNavi6.dll aside, so the proxy
 rem loads nothing and each process runs one PqpNavi. PqpNavi reads its ini files and the pending mark
 rem (_pqpnavi-test\pending) and writes PqpNavi.log beside itself: those go to the host's folder too.
+rem Test runs use Mandy only. Foxhound and Leila run on the user's desktop and take the foreground, so they are
+rem refused; their entries below remain so a run of theirs that never put its files back still can.
 rem   foxhound  foxhound\Foxhound.exe --play: the saved launcher.ini settings and the shader and pipeline caches built
 rem             with them. Host foxhound\victory.exe. Saves %LOCALAPPDATA%\victory\data; settings
 rem             %LOCALAPPDATA%\foxhound\launcher.ini and controls.txt, %LOCALAPPDATA%\victory\victory-settings.txt.
@@ -39,10 +41,9 @@ rem used; the saves as they are then (a normal launch may have saved since) are 
 rem _pqpnavi-test\kept-saves\<date-time>, so no save is lost.
 rem The test files are applied, the game run and the files put back by a supervisor this launcher starts without a
 rem window (its output goes to _pqpnavi-test\supervisor.log, shown here when it ends), so closing or killing this
-rem launcher still restores them when the engine's processes have ended. An engine that starts the game without a
-rem click (mandy) runs it on a desktop of its own (WinSta0\PqpNaviTest). Only the status window is on the user's
-rem desktop; it shows the course name from PQPNAVI_TEST_COURSE when set. Leila's PLAY button
-rem needs the user's desktop. The supervisor inherits the lock, and the
+rem launcher still restores them when the engine's processes have ended. Mandy runs the game on a desktop of its own
+rem (WinSta0\PqpNaviTest). Only the status window is on the user's desktop; it shows the course name from
+rem PQPNAVI_TEST_COURSE when set. The supervisor inherits the lock, and the
 rem game gets this run's token (PQPNAVI_TEST_RUN, also in the pending mark): PqpNavi turns its test behaviour on only
 rem when the two match, so test files left behind do nothing in a normal launch.
 rem The test files (PqpNavi.test.ini, and xinput1_4.dll and PqpNavi.ini when given) come from _pqpnavi-test, or
@@ -50,7 +51,7 @@ rem from the folder PQPNAVI_TEST_FILES names, so runs of several callers do not 
 rem   PqpNavi-test.bat [engine]           run with PqpNavi.test.ini (requires it unless dry-run)
 rem   PqpNavi-test.bat [engine] dry-run   back up, apply and restore the files without starting the game
 rem   PqpNavi-test.bat restore            only put back what an interrupted run left
-rem engine: foxhound (the default), mandy or leila.
+rem engine: mandy, the default and the only one that runs.
 
 if defined PQPNAVI_GAME_DIR (
     set "GAME_DIR=%PQPNAVI_GAME_DIR%"
@@ -66,7 +67,7 @@ if not exist "%GAME_DIR%\game_scarlett_master.exe" (
     exit /b 1
 )
 if /i not "%MODE%"=="" if /i not "%MODE%"=="dry-run" if /i not "%MODE%"=="restore" (
-    echo Unknown engine or mode "%MODE%": PqpNavi-test.bat [foxhound^|mandy^|leila] [dry-run], or PqpNavi-test.bat restore.
+    echo Unknown engine or mode "%MODE%": PqpNavi-test.bat [mandy] [dry-run], or PqpNavi-test.bat restore.
     exit /b 1
 )
 call :engine "%ENGINE%" || exit /b 1
@@ -100,7 +101,7 @@ exit /b %RC%
 
 rem The engine is the first argument when it names one; the mode follows it, or is the first argument.
 :args
-set "ENGINE=foxhound"
+set "ENGINE=mandy"
 set "MODE=%~1"
 for %%E in (foxhound mandy leila) do if /i "%~1"=="%%E" (
     set "ENGINE=%%E"
@@ -155,7 +156,10 @@ exit /b 0
 forfiles /p "%TEMP%" /m PqpNavi-test-*.bat /d -1 /c "cmd /d /c del /f /q @path" >nul 2>&1
 if exist "%PENDING%" call :recover || exit /b 1
 if /i "%MODE%"=="restore" exit /b 0
-call :wait_game || exit /b 1
+if /i not "%ENGINE%"=="mandy" (
+    echo Test runs use Mandy only: %ENGINE% runs on your desktop and takes the foreground. Run PqpNavi-test.bat mandy.
+    exit /b 1
+)
 if not exist "%LAUNCHER%" (
     echo Missing "%LAUNCHER%": the %ENGINE% engine goes in "%ENGINE_DIR%".
     exit /b 1
@@ -177,7 +181,7 @@ if not defined DRY_RUN if not exist "%TEST_SOURCE%\PqpNavi.test.ini" (
     echo Missing "%TEST_SOURCE%\PqpNavi.test.ini".
     exit /b 1
 )
-call :wait_gtaiv
+call :wait_others || exit /b 1
 
 rem Everything is backed up before the pending mark, and nothing changes before it.
 if exist "%BACKUP%" rd /s /q "%BACKUP%"
@@ -216,7 +220,6 @@ set "PQPNAVI_SUPERVISOR_PID="
 set "PQPNAVI_STATUS_PS=$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; $refs = [IO.Directory]::GetFiles((Join-Path $PSHOME 'ref'), '*.dll') + @([System.Windows.Forms.Form], [System.Windows.Forms.Message], [System.Drawing.Font]).Assembly.Location + (Join-Path $PSHOME 'System.Private.Windows.Core.dll'); Add-Type -Path (Join-Path $env:RUNNER_DIR 'PqpNavi-launch.cs') -ReferencedAssemblies $refs"
 set "SUPERVISOR_LOG=%STATE%\supervisor.log"
 if exist "%SUPERVISOR_LOG%" del /f /q "%SUPERVISOR_LOG%"
-if /i "%ENGINE%"=="leila" if not defined DRY_RUN echo Leila's window opens: press PLAY there. The files go back once Leila and its game have closed.
 pwsh -NoProfile -NonInteractive -Command ". ([scriptblock]::Create($env:PQPNAVI_STATUS_PS)); $q = [char]34; $status = ''; if ($env:GAME_DESKTOP -and -not $env:DRY_RUN) { $body = $env:PQPNAVI_STATUS_PS + '; [PqpLaunch]::Status()'; $status = $q + [Environment]::ProcessPath + $q + ' -NoProfile -NonInteractive -Sta -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body)) }; exit [PqpLaunch]::Run($q + $env:ComSpec + $q + ' /d /c ' + $q + $q + $env:PQPNAVI_SELF + $q + ' __supervise >' + $q + $env:SUPERVISOR_LOG + $q + ' 2>&1' + $q, [string]$env:GAME_DESKTOP, $status)"
 set "RC=%ERRORLEVEL%"
 if exist "%SUPERVISOR_LOG%" type "%SUPERVISOR_LOG%"
@@ -278,27 +281,12 @@ call :wait_game || exit /b 1
 call :restore || exit /b 1
 exit /b %RUN_RC%
 
-rem A batch file waits for Foxhound.exe, which prepares shaders and pipelines and then starts victory.exe;
-rem :wait_game waits for whichever of them outlives it.
-:play_foxhound
-pushd "%GAME_DIR%"
-"%LAUNCHER%" --play --game "%GAME_DIR%"
-set "RUN_RC=%ERRORLEVEL%"
-popd
-exit /b 0
-
 rem Mandy's own start; the script returns when the game ends. Its data folder is named, so it is the one backed up. A
 rem test drive keeps the Series X profile the user plays, so the pipelines it records are the ones play uses, at a
 rem fixed 1080-line render height and without frame generation: the profile's default output with frame generation
 rem took 29-34 GB of a 32 GB PC before the card was removed.
 :play_mandy
 powershell -NoProfile -ExecutionPolicy Bypass -File "%LAUNCHER%" -Game "%GAME_DIR%" -Data "%MANDY_DATA%" -Resolution 1080 -NoFrameGen %PQPNAVI_MANDY_ARGS%
-set "RUN_RC=%ERRORLEVEL%"
-exit /b 0
-
-rem Leila starts the game only from PLAY in its window; :wait_game waits for the window and the game to close.
-:play_leila
-"%LAUNCHER%"
 set "RUN_RC=%ERRORLEVEL%"
 exit /b 0
 
@@ -319,9 +307,13 @@ echo Could not apply the test settings; putting the previous files back.
 call :restore
 exit /b 1
 
-rem This PC cannot hold GTA IV and GTA 6 at once: a run waits while GTA IV runs, holding the lock.
-:wait_gtaiv
-pwsh -NoProfile -NonInteractive -Command "$said = $false; while (Get-Process -Name GTAIV, LaunchGTAIV -ErrorAction SilentlyContinue) { if (-not $said) { 'GTA IV is running; this run starts once it has closed.'; $said = $true }; Start-Sleep -Seconds 5 }"
+rem This PC holds one game at a time: a run waits, holding the lock, while GTA IV or any GTA 6 engine of this game
+rem folder runs (Foxhound and its host, Mandy's host, Leila and the host it unpacks), whichever engine this run uses.
+:wait_others
+pwsh -NoProfile -NonInteractive -Command "$engines = @{ ([IO.Path]::Combine($env:GAME_DIR, 'foxhound')) = 'Foxhound.exe', 'victory.exe'; ([IO.Path]::Combine($env:GAME_DIR, 'mandy')) = @('leonida.exe'); ([IO.Path]::Combine($env:GAME_DIR, 'leila')) = @('leila.exe'); ([IO.Path]::Combine($env:LOCALAPPDATA, 'Leila', 'engine')) = @('victory.exe') }; $said = $false; while ($true) { $busy = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $n = $_.Name; $p = $_.ExecutablePath; $n -in 'GTAIV.exe', 'LaunchGTAIV.exe' -or @($engines.GetEnumerator() | Where-Object { $n -in $_.Value -and (-not $p -or $p.StartsWith([IO.Path]::GetFullPath($_.Key).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) }).Count }); if (-not $busy.Count) { break }; if (-not $said) { 'Another game is running (' + (($busy.Name | Sort-Object -Unique) -join ', ') + '); this run starts once it has closed.'; $said = $true }; Start-Sleep -Seconds 5 }" || (
+    echo Could not tell whether another game runs; nothing was changed.
+    exit /b 1
+)
 exit /b 0
 
 rem Waits while one of the engine's processes runs from one of its folders; another install's do not count. One whose
