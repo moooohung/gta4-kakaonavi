@@ -625,6 +625,19 @@ fn a_gentler_grade_or_a_voice_without_the_phrase_gets_no_grade_cue() {
 }
 
 #[test]
+fn a_warning_held_up_past_its_distance_by_another_is_still_said() {
+    // A red-light camera at the top of a grade: the first warning holds the speaker until the other's "300m 앞"
+    // no longer fits.
+    let mut route = shifted(hill(-24.0), -60.0, -440.0);
+    let seg = route.points.iter().position(|p| p[1] >= 60.0).unwrap();
+    route.signals.push(Landmark { seg, at: route.points[seg] });
+    let said = drive(&route, &book_ms(3_000, &[]), at(18.0));
+    for event in [Event::RedLightCamera, Event::SteepGrade] {
+        assert!(said.iter().any(|(_, s)| s.event == event), "{event:?} missing from {:?}", events(&said));
+    }
+}
+
+#[test]
 fn sharp_bend_without_junction_is_a_sharp_curve() {
     let route = build(&[leg(0.0, 500.0), leg(90.0, 400.0)]);
     let said = drive(&route, &book(&[]), CITY);
