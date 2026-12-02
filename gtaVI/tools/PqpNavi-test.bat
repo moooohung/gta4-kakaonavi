@@ -40,8 +40,8 @@ rem _pqpnavi-test\kept-saves\<date-time>, so no save is lost.
 rem The test files are applied, the game run and the files put back by a supervisor this launcher starts without a
 rem window (its output goes to _pqpnavi-test\supervisor.log, shown here when it ends), so closing or killing this
 rem launcher still restores them when the engine's processes have ended. An engine that starts the game without a
-rem click (mandy) runs it on a desktop of its own (WinSta0\PqpNaviTest), which nobody sees: no window on the user's
-rem screen or taskbar, and no focus taken; a runner-started PqpNavi speaks with its window behind. Leila's PLAY button
+rem click (mandy) runs it on a desktop of its own (WinSta0\PqpNaviTest). Only the status window is on the user's
+rem desktop; it shows the course name from PQPNAVI_TEST_COURSE when set. Leila's PLAY button
 rem needs the user's desktop. The supervisor inherits the lock, and the
 rem game gets this run's token (PQPNAVI_TEST_RUN, also in the pending mark): PqpNavi turns its test behaviour on only
 rem when the two match, so test files left behind do nothing in a normal launch.
@@ -167,6 +167,10 @@ if not exist "%GAME_DIR%\libHttpClient.GDK.orig.dll" (
 
 set "TEST_SOURCE=%STATE%"
 if defined PQPNAVI_TEST_FILES set "TEST_SOURCE=%PQPNAVI_TEST_FILES%"
+if not exist "%RUNNER_DIR%PqpNavi-launch.cs" (
+    echo Missing "%RUNNER_DIR%PqpNavi-launch.cs".
+    exit /b 1
+)
 set "DRY_RUN="
 if /i "%MODE%"=="dry-run" set "DRY_RUN=1"
 if not defined DRY_RUN if not exist "%TEST_SOURCE%\PqpNavi.test.ini" (
@@ -207,12 +211,13 @@ set "PQPNAVI_TEST_RUN=%RANDOM%%RANDOM%-%RANDOM%%RANDOM%-%RANDOM%%RANDOM%"
 rem The supervisor runs with no window and no tie to this console (CREATE_NO_WINDOW), on the engine's desktop, and
 rem inherits this launcher's handles, the lock among them. The desktop lasts while this launcher or a process on it
 rem runs.
-set "PQPNAVI_LAUNCH_CS=using System; using System.Text; using System.Runtime.InteropServices; public static class PqpLaunch { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SI { public int cb; public string reserved, desktop, title; public int x, y, w, h, cx, cy, fill, flags; public short show, reserved2; public IntPtr reserved3, stdin, stdout, stderr; } [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr process, thread; public int pid, tid; } [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, int flags, uint access, IntPtr sa); [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref SI si, out PI pi); [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms); [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code); public static int Run(string cmd, string desktop) { SI si = new SI(); si.cb = Marshal.SizeOf(si); if (desktop.Length != 0) { if (CreateDesktopW(desktop, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero) == IntPtr.Zero) return -1; si.desktop = @"WinSta0\" + desktop; } PI pi; if (!CreateProcessW(null, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, true, 0x08000000, IntPtr.Zero, null, ref si, out pi)) return -1; WaitForSingleObject(pi.process, 0xFFFFFFFF); uint code; GetExitCodeProcess(pi.process, out code); return (int)code; } }"
 set "PQPNAVI_SELF=%SELF%"
+set "PQPNAVI_SUPERVISOR_PID="
+set "PQPNAVI_STATUS_PS=$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; $refs = [IO.Directory]::GetFiles((Join-Path $PSHOME 'ref'), '*.dll') + @([System.Windows.Forms.Form], [System.Windows.Forms.Message], [System.Drawing.Font]).Assembly.Location + (Join-Path $PSHOME 'System.Private.Windows.Core.dll'); Add-Type -Path (Join-Path $env:RUNNER_DIR 'PqpNavi-launch.cs') -ReferencedAssemblies $refs"
 set "SUPERVISOR_LOG=%STATE%\supervisor.log"
 if exist "%SUPERVISOR_LOG%" del /f /q "%SUPERVISOR_LOG%"
 if /i "%ENGINE%"=="leila" if not defined DRY_RUN echo Leila's window opens: press PLAY there. The files go back once Leila and its game have closed.
-pwsh -NoProfile -NonInteractive -Command "Add-Type -TypeDefinition $env:PQPNAVI_LAUNCH_CS; $q = [char]34; exit [PqpLaunch]::Run($q + $env:ComSpec + $q + ' /d /c ' + $q + $q + $env:PQPNAVI_SELF + $q + ' __supervise >' + $q + $env:SUPERVISOR_LOG + $q + ' 2>&1' + $q, [string]$env:GAME_DESKTOP)"
+pwsh -NoProfile -NonInteractive -Command ". ([scriptblock]::Create($env:PQPNAVI_STATUS_PS)); $q = [char]34; $status = ''; if ($env:GAME_DESKTOP -and -not $env:DRY_RUN) { $body = $env:PQPNAVI_STATUS_PS + '; [PqpLaunch]::Status()'; $status = $q + [Environment]::ProcessPath + $q + ' -NoProfile -NonInteractive -Sta -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body)) }; exit [PqpLaunch]::Run($q + $env:ComSpec + $q + ' /d /c ' + $q + $q + $env:PQPNAVI_SELF + $q + ' __supervise >' + $q + $env:SUPERVISOR_LOG + $q + ' 2>&1' + $q, [string]$env:GAME_DESKTOP, $status)"
 set "RC=%ERRORLEVEL%"
 if exist "%SUPERVISOR_LOG%" type "%SUPERVISOR_LOG%"
 exit /b %RC%
