@@ -24,7 +24,7 @@ impl Settings {
         let mut s = Settings {
             path: path.to_owned(),
             owned_voice: OWNED_VOICE.into(),
-            volume: 50,
+            volume: 65,
             switch_key: VK_F10,
             speed_limit_kmh: crate::guide::DEFAULT_SPEED_LIMIT_KMH,
             highway_speed_limit_kmh: crate::guide::DEFAULT_HIGHWAY_SPEED_LIMIT_KMH,
