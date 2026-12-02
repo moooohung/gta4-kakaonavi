@@ -1338,14 +1338,16 @@ impl Guide {
         }
         let late_below_m = match cue.at_m {
             // A stage cue is also late once it would name no more than the next cue, which comes due soon: below the
-            // shortest distance the voice says beyond that cue's trigger.
+            // shortest distance the voice says beyond that cue's trigger. A voice that says no distance between that
+            // trigger and this stage keeps the plain floor rather than losing the stage outright.
             Some(m) if due + 1 < cues.len() => {
-                let named = navpack::phrase::DISTANCES
+                let floor = (m as f32 * DISTANCE_CUE_FLOOR).max(next_trigger);
+                navpack::phrase::DISTANCES
                     .iter()
-                    .filter(|&&(d, id)| d as f32 > next_trigger && self.book.contains_key(&id))
+                    .filter(|&&(d, id)| d as f32 > next_trigger && d <= m && self.book.contains_key(&id))
                     .map(|&(d, _)| d as f32)
-                    .fold(f32::INFINITY, f32::min);
-                (m as f32 * DISTANCE_CUE_FLOOR).max(named)
+                    .reduce(f32::min)
+                    .map_or(floor, |named| floor.max(named))
             }
             // A place's last cue said with "잠시 후" stays due like a cue at the place, unless the arrival at the
             // destination takes over. A curve warning names no distance, and its node can lie inside the bend.
@@ -1628,7 +1630,9 @@ impl Guide {
         }
 
         candidates.sort_by_key(|c| c.rank);
-        let cut = candidates.first().is_some_and(|c| {
+        // Any due cue may cut: a greeting ranked ahead of a maneuver cue waits for it (`in_the_way`), so it must not
+        // keep that cue from cutting.
+        let cut = candidates.iter().any(|c| {
             let maneuver = c.maneuver();
             match self.playing {
                 Playing::Guidance => false,
