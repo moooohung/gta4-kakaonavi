@@ -82,19 +82,23 @@ set "INSTALLED=%BACKUP%\installed\PqpNavi6.dll"
 
 if "%~1"=="__supervise" goto supervise
 
-rem One launcher at a time: the lock file stays open for writing while a run lasts, and no second launcher can
-rem open it. Child processes inherit the handle, so a launcher killed mid-run keeps the lock until exit.
+rem One test run on this PC at a time, of either game: the lock file stays open for writing while a run lasts, from
+rem the check for other games to the end of the run, and no second launcher can open it. gtaIV\tools\PqpNavi-test.bat
+rem and pqpnavi-test-launch.exe use the same file. Child processes inherit the handle, so a launcher killed mid-run
+rem keeps the lock until they exit.
 if not exist "%STATE%" md "%STATE%"
+set "LOCK_DIR=%ProgramData%\PqpNavi"
+if not exist "%LOCK_DIR%" md "%LOCK_DIR%"
 set "LOCKED="
 2>nul (
-    9>"%STATE%\lock" (
+    9>"%LOCK_DIR%\test-run.lock" (
         set "LOCKED=1"
         call :main
     )
 )
 set "RC=%ERRORLEVEL%"
 if not defined LOCKED (
-    echo Another PqpNavi GTA 6 test run is in progress; nothing was changed.
+    echo Another PqpNavi test run, of GTA IV or GTA 6, is in progress; nothing was changed.
     exit /b 2
 )
 exit /b %RC%
@@ -133,7 +137,7 @@ set "GAME_DESKTOP=PqpNaviTest"
 set "ENGINE_DIR=%GAME_DIR%\mandy"
 set "LAUNCHER=%GAME_DIR%\mandy\scripts\play-d3d12.ps1"
 set "HOST_DIR=%GAME_DIR%\mandy\d3d12\target\diag"
-set "PROCS=leonida.exe"
+set "PROCS=leonida.exe leonida_sm.exe"
 set "PROC_DIRS=%GAME_DIR%\mandy"
 set "SETTINGS="
 set "MANDY_DATA=%LOCALAPPDATA%\Leonida\d3d12"
@@ -154,6 +158,7 @@ exit /b 0
 
 :main
 forfiles /p "%TEMP%" /m PqpNavi-test-*.bat /d -1 /c "cmd /d /c del /f /q @path" >nul 2>&1
+call :wait_others || exit /b 1
 if exist "%PENDING%" call :recover || exit /b 1
 if /i "%MODE%"=="restore" exit /b 0
 if /i not "%ENGINE%"=="mandy" (
@@ -181,7 +186,6 @@ if not defined DRY_RUN if not exist "%TEST_SOURCE%\PqpNavi.test.ini" (
     echo Missing "%TEST_SOURCE%\PqpNavi.test.ini".
     exit /b 1
 )
-call :wait_others || exit /b 1
 
 rem Everything is backed up before the pending mark, and nothing changes before it.
 if exist "%BACKUP%" rd /s /q "%BACKUP%"
@@ -307,10 +311,11 @@ echo Could not apply the test settings; putting the previous files back.
 call :restore
 exit /b 1
 
-rem This PC holds one game at a time: a run waits, holding the lock, while GTA IV or any GTA 6 engine of this game
-rem folder runs (Foxhound and its host, Mandy's host, Leila and the host it unpacks), whichever engine this run uses.
+rem This PC holds one game at a time: before it recovers or starts anything, a run waits, holding the lock, while GTA IV
+rem or any GTA 6 engine of this game folder runs (Foxhound and its host, Mandy's hosts leonida.exe and the Smooth Motion
+rem copy leonida_sm.exe, Leila and the host it unpacks), whichever engine this run uses.
 :wait_others
-pwsh -NoProfile -NonInteractive -Command "$engines = @{ ([IO.Path]::Combine($env:GAME_DIR, 'foxhound')) = 'Foxhound.exe', 'victory.exe'; ([IO.Path]::Combine($env:GAME_DIR, 'mandy')) = @('leonida.exe'); ([IO.Path]::Combine($env:GAME_DIR, 'leila')) = @('leila.exe'); ([IO.Path]::Combine($env:LOCALAPPDATA, 'Leila', 'engine')) = @('victory.exe') }; $said = $false; while ($true) { $busy = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $n = $_.Name; $p = $_.ExecutablePath; $n -in 'GTAIV.exe', 'LaunchGTAIV.exe' -or @($engines.GetEnumerator() | Where-Object { $n -in $_.Value -and (-not $p -or $p.StartsWith([IO.Path]::GetFullPath($_.Key).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) }).Count }); if (-not $busy.Count) { break }; if (-not $said) { 'Another game is running (' + (($busy.Name | Sort-Object -Unique) -join ', ') + '); this run starts once it has closed.'; $said = $true }; Start-Sleep -Seconds 5 }" || (
+pwsh -NoProfile -NonInteractive -Command "$engines = @{ ([IO.Path]::Combine($env:GAME_DIR, 'foxhound')) = 'Foxhound.exe', 'victory.exe'; ([IO.Path]::Combine($env:GAME_DIR, 'mandy')) = 'leonida.exe', 'leonida_sm.exe'; ([IO.Path]::Combine($env:GAME_DIR, 'leila')) = @('leila.exe'); ([IO.Path]::Combine($env:LOCALAPPDATA, 'Leila', 'engine')) = @('victory.exe') }; $said = $false; while ($true) { $busy = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $n = $_.Name; $p = $_.ExecutablePath; $n -in 'GTAIV.exe', 'LaunchGTAIV.exe' -or @($engines.GetEnumerator() | Where-Object { $n -in $_.Value -and (-not $p -or $p.StartsWith([IO.Path]::GetFullPath($_.Key).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) }).Count }); if (-not $busy.Count) { break }; if (-not $said) { 'Another game is running (' + (($busy.Name | Sort-Object -Unique) -join ', ') + '); this run starts once it has closed.'; $said = $true }; Start-Sleep -Seconds 5 }" || (
     echo Could not tell whether another game runs; nothing was changed.
     exit /b 1
 )

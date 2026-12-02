@@ -11,6 +11,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,7 +61,7 @@ fn engine_running() -> io::Result<Option<String>> {
     checked(unsafe { Process32FirstW(list.0, &mut entry) } != 0, "read first process")?;
     loop {
         let image = name(&entry.szExeFile);
-        if ["leonida.exe", "victory.exe", "Foxhound.exe", "Leila.exe", "game_scarlett_master.exe"]
+        if ["leonida.exe", "leonida_sm.exe", "victory.exe", "Foxhound.exe", "Leila.exe", "game_scarlett_master.exe"]
             .iter()
             .any(|p| image.eq_ignore_ascii_case(p))
         {
@@ -70,6 +71,34 @@ fn engine_running() -> io::Result<Option<String>> {
             let error = io::Error::last_os_error();
             return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { Ok(None) } else { Err(error) };
         }
+    }
+}
+
+/// Whether a test runner holds the lock both games' `PqpNavi-test.bat` take for a whole run: cmd keeps the file open
+/// for writing with read sharing only, so opening it for writing fails while it is held.
+fn run_lock_held() -> io::Result<bool> {
+    let dir = std::env::var_os("ProgramData").ok_or_else(|| io::Error::other("ProgramData is not set"))?;
+    let path = wide(Path::new(&dir).join(r"PqpNavi\test-run.lock"));
+    let file = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if file != INVALID_HANDLE_VALUE {
+        drop(Handle(file));
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(e) if e == ERROR_SHARING_VIOLATION as i32 => Ok(true),
+        Some(e) if e == ERROR_FILE_NOT_FOUND as i32 || e == ERROR_PATH_NOT_FOUND as i32 => Ok(false),
+        _ => Err(error),
     }
 }
 
@@ -275,6 +304,11 @@ fn launch(game: &Path) -> io::Result<u32> {
 }
 
 fn run() -> io::Result<u32> {
+    if !run_lock_held()? {
+        return Err(io::Error::other(
+            "no test run lock is held: start GTA IV for a test through PqpNavi-test.bat; GTA IV was not started",
+        ));
+    }
     let game = std::env::current_dir()?.join("GTAIV.exe");
     let log = File::create("_pqpnavi-test/last-focus.log")?;
     let hooks = monitor(log)?;

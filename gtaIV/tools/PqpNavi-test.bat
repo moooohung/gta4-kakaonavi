@@ -24,22 +24,26 @@ set "FILES=commandline.txt plugins\GTAIV.EFLC.FusionFix.cfg plugins\PqpNavi.ini 
 set "FILES=%FILES% AdvancedHookInit.log KoreanPatch.log ScriptHook.log plugins\AdvancedHookInit.log plugins\ScriptHookDotNet.log"
 set "FILES=%FILES% plugins\AudioMap.ini plugins\GTA_IV_DualSense.ini"
 set "REMIX=d3d9.dll a_gta4-rtx.asi update\1__remix_fixes.img update\1__remix_light_tweaks.img"
-set "ENGINES=leonida.exe victory.exe Foxhound.exe Leila.exe game_scarlett_master.exe"
+set "ENGINES=leonida.exe leonida_sm.exe victory.exe Foxhound.exe Leila.exe game_scarlett_master.exe"
 set "LAUNCHER=%~dp0pqpnavi-test-launch.exe"
 
-rem One launcher at a time: the lock file stays open for writing while a run lasts, and no second launcher can
-rem open it. The game inherits the handle, so a launcher killed mid-run keeps the lock until the game exits.
+rem One test run on this PC at a time, of either game: the lock file stays open for writing while a run lasts, from
+rem the check for GTA 6 engines to the end of the run, and no second launcher can open it. gtaVI\tools\PqpNavi-test.bat
+rem uses the same file, and pqpnavi-test-launch.exe starts the game only while it is held. The game inherits the
+rem handle, so a launcher killed mid-run keeps the lock until the game exits.
 if not exist "%STATE%" md "%STATE%"
+set "LOCK_DIR=%ProgramData%\PqpNavi"
+if not exist "%LOCK_DIR%" md "%LOCK_DIR%"
 set "LOCKED="
 2>nul (
-    9>"%STATE%\lock" (
+    9>"%LOCK_DIR%\test-run.lock" (
         set "LOCKED=1"
         call :main %*
     )
 )
 set "RC=%ERRORLEVEL%"
 if not defined LOCKED (
-    echo Another PqpNavi test run is in progress; nothing was changed.
+    echo Another PqpNavi test run, of GTA IV or GTA 6, is in progress; nothing was changed.
     exit /b 2
 )
 exit /b %RC%
