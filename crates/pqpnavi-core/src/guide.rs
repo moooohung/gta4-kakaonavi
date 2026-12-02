@@ -1208,6 +1208,7 @@ impl Guide {
 
     /// The car left the route to `dest`, or its route is being calculated.
     fn off_route(&mut self, dest: V3, pos: V3, now: u32) {
+        self.following_since = None;
         if self.dest.is_none_or(|d| dist2d(d, dest) > SAME_DEST_M) || self.arrived {
             return;
         }
@@ -1406,8 +1407,8 @@ impl Guide {
             self.wrong_way_since = None;
             self.wrong_way_said = false;
         }
-        // Driving along the route as long as it takes to count as driving against it.
-        let following = at.off_m <= LEFT_ROUTE_M && !against && s.speed > WRONG_WAY_MIN_SPEED;
+        // Driving along the route since the reroute, as long as it takes to count as driving against it.
+        let following = self.departed && at.off_m <= LEFT_ROUTE_M && !against && s.speed > WRONG_WAY_MIN_SPEED;
         if !following {
             self.following_since = None;
         } else if now.wrapping_sub(*self.following_since.get_or_insert(now)) >= WRONG_WAY_MS {
