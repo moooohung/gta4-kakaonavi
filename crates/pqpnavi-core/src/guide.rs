@@ -1338,16 +1338,14 @@ impl Guide {
         }
         let late_below_m = match cue.at_m {
             // A stage cue is also late once it would name no more than the next cue, which comes due soon: below the
-            // shortest distance the voice says beyond that cue's trigger. A voice that says no distance between that
-            // trigger and this stage keeps the plain floor rather than losing the stage outright.
+            // shortest distance the voice says beyond that cue's trigger.
             Some(m) if due + 1 < cues.len() => {
-                let floor = (m as f32 * DISTANCE_CUE_FLOOR).max(next_trigger);
-                navpack::phrase::DISTANCES
+                let named = navpack::phrase::DISTANCES
                     .iter()
-                    .filter(|&&(d, id)| d as f32 > next_trigger && d <= m && self.book.contains_key(&id))
+                    .filter(|&&(d, id)| d as f32 > next_trigger && self.book.contains_key(&id))
                     .map(|&(d, _)| d as f32)
-                    .reduce(f32::min)
-                    .map_or(floor, |named| floor.max(named))
+                    .fold(f32::INFINITY, f32::min);
+                (m as f32 * DISTANCE_CUE_FLOOR).max(named)
             }
             // A place's last cue said with "잠시 후" stays due like a cue at the place, unless the arrival at the
             // destination takes over. A curve warning names no distance, and its node can lie inside the bend.
@@ -1630,9 +1628,7 @@ impl Guide {
         }
 
         candidates.sort_by_key(|c| c.rank);
-        // Any due cue may cut: a greeting ranked ahead of a maneuver cue waits for it (`in_the_way`), so it must not
-        // keep that cue from cutting.
-        let cut = candidates.iter().any(|c| {
+        let cuts = |c: &Candidate| {
             let maneuver = c.maneuver();
             match self.playing {
                 Playing::Guidance => false,
@@ -1647,10 +1643,10 @@ impl Guide {
                 Playing::Preview => maneuver || c.rank == Rank::Arrive || c.say.event == Event::Start,
                 Playing::Farewell => maneuver || c.say.event == Event::Start,
             }
-        });
+        };
         // An extra cue was let run on the promise that the cue fits after its audio, so its pause can't hold the cue.
         let greeted = matches!(self.playing, Playing::Extra) && now >= self.speaking_until;
-        let idle = now >= self.busy_until || cut || greeted;
+        let idle = now >= self.busy_until || greeted;
         let maneuvers: Vec<Candidate> = candidates.iter().filter(|c| c.maneuver()).copied().collect();
         let in_the_way = |c: &Candidate| {
             let ms = c.say.duration_ms + GAP_MS;
@@ -1668,8 +1664,9 @@ impl Guide {
                 || (!c.maneuver() && c.rank != Rank::Arrive && maneuvers.iter().any(|m| m.late_after(ms, s.speed)))
         };
         let mut chosen = None;
+        // What plays is cut only for a cue that may cut it, so a cue ranked ahead that may not waits behind that cue.
         for c in candidates {
-            if idle && chosen.is_none() && !in_the_way(&c) {
+            if chosen.is_none() && !in_the_way(&c) && (idle || cuts(&c)) {
                 chosen = Some(c);
             } else if let Some(key) = c.key
                 && c.rank != Rank::AndThen

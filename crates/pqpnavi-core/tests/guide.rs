@@ -1524,6 +1524,21 @@ fn a_turns_stage_cue_cuts_a_long_rain_warning_while_a_greeting_waits() {
     assert!(said.iter().any(|(_, s)| s.event == Event::Start), "{order:?}");
 }
 
+#[test]
+fn a_short_greeting_does_not_take_the_place_of_the_stage_cue_that_cuts_the_rain_warning() {
+    // The rain warning is cut only so the "300m 앞" cue is not late; a greeting ranked ahead of that cue that
+    // would fit before it must not be what plays in its place.
+    let mut voice = book(&[]);
+    voice.insert(phrase::SLIPPERY_ROAD, 20_000);
+    voice.insert(phrase::START, 1_000);
+    let said = drive_off(voice, Weather::Rain, 2_000, |_| 9.0);
+    let order: Vec<_> = said.iter().map(|s| (s.0, s.1.event, s.1.at_m)).collect();
+    let rain = said.iter().position(|(_, s)| s.event == Event::Rain).expect("the rain warning plays");
+    let after = said.get(rain + 1).map(|(_, s)| (s.event, s.at_m));
+    assert_eq!(after, Some((Event::TurnLeft, Some(330))), "{order:?}");
+    assert!(said.iter().any(|(_, s)| s.event == Event::Start), "{order:?}");
+}
+
 fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideConfig) -> Vec<(f32, Say)> {
     let p = &route.points;
     let mut cum = vec![0.0];
