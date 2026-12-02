@@ -546,6 +546,9 @@ pub struct Report {
     pub failures: Vec<String>,
     pub turns_checked: usize,
     pub turns_skipped: usize,
+    /// Each maneuver cue whose junction the car went through on the route: its run, junction, event and how long
+    /// before the car passed the junction it started.
+    pub leads: Vec<(u32, V3, Event, u32)>,
 }
 
 impl Report {
@@ -706,6 +709,7 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
                 node[1],
                 p.time_ms - s.time_ms
             ));
+            r.leads.push((run, node, s.say.event, p.time_ms - s.time_ms));
             // None when the side the car took cannot be told.
             let ok = match (s.say.event, side(&s.say), recorded_roads(route, node)) {
                 (Event::UTurn, ..) => Some(p.turn_deg.abs() >= UTURN_MATCH_DEG),
