@@ -979,6 +979,7 @@ enum Rank {
     Notice,
 }
 
+#[derive(Clone, Copy)]
 struct Candidate {
     rank: Rank,
     say: Say,
@@ -1335,23 +1336,26 @@ impl Guide {
             cue.duration_ms -= self.book[&fx];
             cue.utterance = words;
         }
-        // A place's last cue said with "잠시 후" stays due like a cue at the place, unless a later cue takes over:
-        // the one at the place, or the arrival at the destination. A curve warning names neither, and its node
-        // can lie inside the bend.
-        let taken_over = due + 1 < cues.len() || event == Event::Destination;
         let late_below_m = match cue.at_m {
-            Some(m) if taken_over || !cue.utterance.ids().contains(&navpack::phrase::SOON) => {
-                (m as f32 * DISTANCE_CUE_FLOOR).max(next_trigger)
+            // A stage cue is also late once it would name no more than the next cue, which comes due soon: below the
+            // shortest distance the voice says beyond that cue's trigger.
+            Some(m) if due + 1 < cues.len() => {
+                let named = navpack::phrase::DISTANCES
+                    .iter()
+                    .filter(|&&(d, id)| d as f32 > next_trigger && self.book.contains_key(&id))
+                    .map(|&(d, _)| d as f32)
+                    .fold(f32::INFINITY, f32::min);
+                (m as f32 * DISTANCE_CUE_FLOOR).max(named)
+            }
+            // A place's last cue said with "잠시 후" stays due like a cue at the place, unless the arrival at the
+            // destination takes over. A curve warning names no distance, and its node can lie inside the bend.
+            Some(m) if event == Event::Destination || !cue.utterance.ids().contains(&navpack::phrase::SOON) => {
+                m as f32 * DISTANCE_CUE_FLOOR
             }
             // Too late once the utterance would still play when the car reaches the place.
             _ => speed * cue.duration_ms as f32 / 1000.0,
         };
-        // A stage cue is also late once it would name no more than the next stage, which comes due soon.
-        let late = remaining < late_below_m
-            || (cue.at_m.is_some()
-                && due + 1 < cues.len()
-                && cue.utterance.distance_m().unwrap_or(0) as f32 <= next_trigger);
-        if late {
+        if remaining < late_below_m {
             self.played.insert(key);
             step.dropped.push(cue);
             return None;
@@ -1643,8 +1647,10 @@ impl Guide {
         // An extra cue was let run on the promise that the cue fits after its audio, so its pause can't hold the cue.
         let greeted = matches!(self.playing, Playing::Extra) && now >= self.speaking_until;
         let idle = now >= self.busy_until || cut || greeted;
+        let maneuvers: Vec<Candidate> = candidates.iter().filter(|c| c.maneuver()).copied().collect();
         let in_the_way = |c: &Candidate| {
-            matches!(
+            let ms = c.say.duration_ms + GAP_MS;
+            (matches!(
                 c.rank,
                 Rank::Lane
                     | Rank::ContextNow
@@ -1652,7 +1658,10 @@ impl Guide {
                     | Rank::Continue
                     | Rank::Destination
                     | Rank::Notice
-            ) && self.maneuver_cue_in_m.is_some_and(|m| s.speed * (c.say.duration_ms + GAP_MS) as f32 / 1000.0 > m)
+            ) && self.maneuver_cue_in_m.is_some_and(|m| s.speed * ms as f32 / 1000.0 > m))
+                // A cue about no maneuver, the greeting included, also waits while it would hold a due maneuver
+                // cue until it is late.
+                || (!c.maneuver() && c.rank != Rank::Arrive && maneuvers.iter().any(|m| m.late_after(ms, s.speed)))
         };
         let mut chosen = None;
         for c in candidates {
