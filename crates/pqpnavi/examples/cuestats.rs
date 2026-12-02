@@ -61,7 +61,7 @@ fn main() {
                 ticks.iter().map(|t| &t.snap.route).find(|r| matches!(r, RouteState::Ready(_)))
             {
                 let cum = cumulative(&route.points);
-                let mans = maneuvers(route);
+                let mans = maneuvers(route, |id| voice.contains_key(&id));
                 gaps.extend(mans.windows(2).map(|w| cum[w[1].index] - cum[w[0].index]));
             }
         }
@@ -91,7 +91,7 @@ fn main() {
                 RouteState::Ready(r) => r,
                 _ => continue,
             };
-            let m = maneuvers(route).into_iter().find(|m| dist2d(m.node, node) < 1.0);
+            let m = maneuvers(route, |id| voice.contains_key(&id)).into_iter().find(|m| dist2d(m.node, node) < 1.0);
             println!(
                 "{} run {} {:?} at {:.0},{:.0}: route bends {:+.0}, car turned {car:+.0}",
                 path.file_name().unwrap().to_string_lossy(),

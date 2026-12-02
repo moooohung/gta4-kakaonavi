@@ -183,6 +183,20 @@ fn plan_m(a: PosKey, b: PosKey) -> f32 {
     ((a.0 - b.0) as f32).hypot((a.1 - b.1) as f32) / 8.0
 }
 
+/// Where the segments `a`-`b` and `c`-`d` cross in plan view: the fraction along each.
+pub fn plan_cross(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> Option<(f32, f32)> {
+    let r = [b[0] - a[0], b[1] - a[1]];
+    let s = [d[0] - c[0], d[1] - c[1]];
+    let den = r[0] * s[1] - r[1] * s[0];
+    if den.abs() < 1e-6 {
+        return None;
+    }
+    let q = [c[0] - a[0], c[1] - a[1]];
+    let t = (q[0] * s[1] - q[1] * s[0]) / den;
+    let u = (q[0] * r[1] - q[1] * r[0]) / den;
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some((t, u))
+}
+
 /// The links of a path in travel order, as their `LANES_SIGNAL` byte and the position they lead to.
 pub type PathLinks = [(u8, [f32; 3])];
 
@@ -280,16 +294,7 @@ impl Roads {
                     if !seen.insert(i) || same(a, c) || same(a, d) || same(b, c) || same(b, d) {
                         continue;
                     }
-                    let r = [b[0] - a[0], b[1] - a[1]];
-                    let s = [d[0] - c[0], d[1] - c[1]];
-                    let den = r[0] * s[1] - r[1] * s[0];
-                    if den.abs() < 1e-6 {
-                        continue;
-                    }
-                    let q = [c[0] - a[0], c[1] - a[1]];
-                    let t = (q[0] * s[1] - q[1] * s[0]) / den;
-                    let u = (q[0] * r[1] - q[1] * r[0]) / den;
-                    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                    if let Some((t, u)) = plan_cross(a, b, c, d) {
                         out.push((t, c[2] + (d[2] - c[2]) * u));
                     }
                 }
@@ -633,7 +638,7 @@ mod tests {
     }
 
     fn events(route: &Route) -> Vec<Event> {
-        maneuvers(route).iter().map(|m| m.event).collect()
+        maneuvers(route, |_| true).iter().map(|m| m.event).collect()
     }
 
     /// North to a junction at 0,100 (node 1), then the route's road 10 degrees right (node 2) and another road 40

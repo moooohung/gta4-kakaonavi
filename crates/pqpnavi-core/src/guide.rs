@@ -1,7 +1,8 @@
 //! PqpNavi guidance: a pure state machine that turns snapshots of a route polyline and the car into the voice
 //! cues to speak. Plain data goes in and out, so recorded logs replay it exactly; nothing here knows the game.
 
-use navpack::{Event, Utterance, When, compose};
+use navpack::{Detail, Event, Utterance, When, compose_with};
+pub use navpack::{Fork, Side};
 use std::collections::{HashMap, HashSet};
 
 pub type V3 = [f32; 3];
@@ -13,9 +14,12 @@ const UTURN_MIN_DEG: f32 = 150.0;
 const DIRECTION_SPAN_M: f32 = 15.0;
 /// A distance cue still fits while the remaining distance is at least this share of the distance it names.
 const DISTANCE_CUE_FLOOR: f32 = 0.7;
-/// The at-maneuver cue is timed to end this long before the junction, and starts no closer than `AT_TURN_MIN_M`.
+/// The at-maneuver cue ends at least this long before the junction, and starts no closer than `AT_TURN_MIN_M`.
 const AT_TURN_MARGIN_S: f32 = 1.0;
 const AT_TURN_MIN_M: f32 = 15.0;
+/// The at-maneuver cue starts at least this long before the junction, however short its words: KakaoNavi's last
+/// stage, 150 m in the city and 250 m on fast roads, comes 9 s ahead at 60 and 100 km/h.
+const AT_TURN_LEAD_S: f32 = 9.0;
 const ARRIVE_M: f32 = 30.0;
 /// A route that disappears this close to its destination was reached.
 const ARRIVE_ON_CLEAR_M: f32 = 80.0;
@@ -25,6 +29,9 @@ const SAME_DEST_M: f32 = 5.0;
 const SAME_NODE_M: f32 = 1.0;
 /// A reroute changes the path near the car, so only the route's first points are compared.
 const REROUTE_WINDOW: usize = 8;
+/// A car farther than this from its route has left the road the route follows: two 3.5 m highway lanes, so a
+/// car in any lane of a three-lane road is nearer, wherever across it the game draws the route.
+const LEFT_ROUTE_M: f32 = 7.0;
 const WRONG_WAY_DEG: f32 = 120.0;
 const WRONG_WAY_MS: u32 = 2_000;
 const WRONG_WAY_MIN_SPEED: f32 = 2.0;
@@ -57,6 +64,11 @@ const GRADE_SEPARATION_M: f32 = 4.0;
 /// The route climbs or dips this much around the crossing, so it is the route that goes over or under.
 const RAMP_RISE_M: f32 = 3.0;
 const RAMP_LOOK_M: f32 = 120.0;
+/// Korea's slope warning signs (도로교통법 시행규칙 별표 6, signs 116 and 117) mark grades from 3 % on roads
+/// designed for 100 km/h to 10 % on the slowest; a grade steep for any road is the last.
+const STEEP_GRADE: f32 = 0.10;
+/// A grade is measured over at least this much route, so a node's height rounding does not make one.
+const GRADE_SPAN_M: f32 = 50.0;
 /// Contexts of one kind closer than this are one.
 const CONTEXT_MERGE_M: f32 = 150.0;
 /// The speed (m/s, about 11 km/h) at which a car counts as moved off; getting in can nudge a car below it.
@@ -101,7 +113,8 @@ const CAMERA_SHARE: f64 = 0.35;
 const MOVING_MIN_SPEED: f32 = 2.0;
 /// Lane guidance needs at least this many lanes in the route's direction before the maneuver.
 const LANE_GUIDANCE_MIN_LANES: u8 = 2;
-const FOG_REPEAT_MS: u32 = 600_000;
+/// A weather's warning is said again only this long after the last one.
+const WEATHER_REPEAT_MS: u32 = 600_000;
 const OFF_ROUTE_M: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,6 +148,13 @@ pub struct Landmark {
     pub at: V3,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Toll {
+    pub site: Landmark,
+    /// The fare in won, where the game states one.
+    pub fare_won: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Route {
     pub dest: V3,
@@ -145,13 +165,56 @@ pub struct Route {
     /// Traffic lights or camera sites the route reaches.
     pub signals: Vec<Landmark>,
     /// Toll booth sites the route passes, each once.
-    pub tolls: Vec<Landmark>,
+    pub tolls: Vec<Toll>,
+    /// Railway level crossings the route passes.
+    pub rail_crossings: Vec<Landmark>,
+    /// Rest areas the route passes on the way to its destination.
+    pub rest_areas: Vec<Landmark>,
     /// The roads at the route's junction groups, where the map knows them.
     pub junctions: Junctions,
     /// The maneuvers the game itself lists, where it has such a list; they replace the turns read from the
     /// route's junctions and shape. An empty list means the game names no maneuver. Highway entries and exits
     /// still come from the route's fast stretches.
     pub turns: Option<Vec<GivenTurn>>,
+    /// The lanes the game names for maneuvers, where it names them.
+    pub lane_numbers: Vec<GivenLane>,
+    /// The forks before tunnels, overpasses and underpasses the game's map knows. Each is the maneuver at its
+    /// point, in place of the one read from the route's junctions or the game's turn list.
+    pub forks: Vec<GivenFork>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Structure {
+    Tunnel,
+    Overpass,
+    Underpass,
+}
+
+impl Structure {
+    fn event(self) -> Event {
+        match self {
+            Structure::Tunnel => Event::Tunnel,
+            Structure::Overpass => Event::Overpass,
+            Structure::Underpass => Event::Underpass,
+        }
+    }
+}
+
+/// The road the route takes where the road forks before a tunnel, overpass or underpass, at route point
+/// `index` or the junction group that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GivenFork {
+    pub index: usize,
+    pub structure: Structure,
+    pub fork: Fork,
+}
+
+/// The lane to drive in, counted from the left from 1, for the maneuver at route point `index` or at the
+/// junction group that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GivenLane {
+    pub index: usize,
+    pub lane: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,12 +223,6 @@ pub enum TurnKind {
     Keep,
     Exit,
     UTurn,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Left,
-    Right,
 }
 
 /// A maneuver at route point `index` from the game's own turn list. Indices past the route's points are
@@ -288,6 +345,17 @@ impl Route {
     fn tunnel(&self, i: usize) -> bool {
         self.road(i).tunnel
     }
+
+    /// The lane the game names for the maneuver at point `index`.
+    fn given_lane(&self, index: usize) -> Option<u8> {
+        let groups = junction_groups(self);
+        self.lane_numbers.iter().find(|l| same_place(&groups, l.index, index)).map(|l| l.lane)
+    }
+}
+
+/// Route points `a` and `b` are one place: the same point, or in one of the junction groups `groups`.
+fn same_place(groups: &[Vec<usize>], a: usize, b: usize) -> bool {
+    a == b || groups.iter().any(|g| g.contains(&a) && g.contains(&b))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -310,9 +378,29 @@ pub struct Snapshot {
     pub heading_deg: f32,
     pub speed: f32,
     pub route: RouteState,
-    pub foggy: bool,
+    pub weather: Weather,
     /// The street of the road node nearest the car is a highway; the speed limit off the route.
     pub highway: bool,
+}
+
+/// The weather, as far as driving in it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Weather {
+    #[default]
+    Clear,
+    /// Rain or drizzle: the road is wet.
+    Rain,
+    Fog,
+}
+
+impl Weather {
+    fn warning(self) -> Option<Event> {
+        match self {
+            Weather::Clear => None,
+            Weather::Rain => Some(Event::Rain),
+            Weather::Fog => Some(Event::Fog),
+        }
+    }
 }
 
 /// Speed limits in m/s, by whether the street is a highway. The game posts none, so they are settings.
@@ -451,6 +539,7 @@ pub struct Point {
     pub lanes: u8,
     /// The place lies this far along the route past point `index`.
     pub ahead_m: f32,
+    pub detail: Detail,
 }
 
 pub fn dist2d(a: V3, b: V3) -> f32 {
@@ -617,24 +706,32 @@ fn group_turn(route: &Route, group: &[usize]) -> f32 {
     }
 }
 
-/// The route's maneuvers in route order: the game's own turns where it lists them, else turns at junctions;
-/// and joining or leaving a highway.
-pub fn maneuvers(route: &Route) -> Vec<Point> {
+/// A voice with the phrases `has` names can say the cue of fork `f`.
+fn says_fork(f: &GivenFork, has: &impl Fn(u16) -> bool) -> bool {
+    compose_with(f.structure.event(), When::Now, Detail::Fork(f.fork), has).is_some()
+}
+
+/// The route's maneuvers in route order, for a voice with the phrases `has` names: the game's own turns where it
+/// lists them, else turns at junctions; joining or leaving a highway; and the forks before tunnels, overpasses
+/// and underpasses the voice can say, in place of the maneuver at their place.
+pub fn maneuvers(route: &Route, has: impl Fn(u16) -> bool) -> Vec<Point> {
     let p = &route.points;
     let cum = cumulative(p);
     let groups = junction_groups(route);
+    let at = |index: usize, event, turn_deg, lanes| Point {
+        index,
+        node: p[index],
+        event,
+        turn_deg,
+        lanes,
+        ahead_m: 0.0,
+        detail: Detail::None,
+    };
     let mut out: Vec<Point> = match &route.turns {
         Some(turns) => turns
             .iter()
             .filter(|t| t.index < p.len())
-            .map(|t| Point {
-                index: t.index,
-                node: p[t.index],
-                event: t.event(),
-                turn_deg: turn_at(route, t.index, DIRECTION_SPAN_M),
-                lanes: route.road(t.index).lanes,
-                ahead_m: 0.0,
-            })
+            .map(|t| at(t.index, t.event(), turn_at(route, t.index, DIRECTION_SPAN_M), route.road(t.index).lanes))
             .collect(),
         None => groups
             .iter()
@@ -652,14 +749,7 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
                     Some(roads) => classify_junction(roads),
                     None => classify(turn),
                 }?;
-                Some(Point {
-                    index: k,
-                    node: p[k],
-                    event,
-                    turn_deg: turn,
-                    lanes: route.road(group[0]).lanes,
-                    ahead_m: 0.0,
-                })
+                Some(at(k, event, turn, route.road(group[0]).lanes))
             })
             .collect(),
     };
@@ -670,8 +760,7 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
                 Some(_) => out.retain(|m| m.index != s),
                 None => out.retain(|m| !(m.index <= s && cum[s] - cum[m.index] <= RAMP_M)),
             }
-            let lanes = route.road(s).lanes;
-            out.push(Point { index: s, node: p[s], event: Event::HighwayEnter, turn_deg: 0.0, lanes, ahead_m: 0.0 });
+            out.push(at(s, Event::HighwayEnter, 0.0, route.road(s).lanes));
         }
         // The route leaves at the last junction on the highway (the exit ramp's diverge). A highway that just
         // ends at a junction has no exit; the turn there is announced as it is.
@@ -689,15 +778,23 @@ pub fn maneuvers(route: &Route) -> Vec<Point> {
                 (None, None) => turn > 0.0,
             };
             let event = if left { Event::ExitLeft } else { Event::ExitRight };
-            out.push(Point { index: j, node: p[j], event, turn_deg: turn, lanes: route.road(j).lanes, ahead_m: 0.0 });
+            out.push(at(j, event, turn, route.road(j).lanes));
         }
+    }
+    for f in route.forks.iter().filter(|f| f.index < p.len() && says_fork(f, &has)) {
+        out.retain(|m| !same_place(&groups, m.index, f.index));
+        let turn = turn_at(route, f.index, DIRECTION_SPAN_M);
+        out.push(Point {
+            detail: Detail::Fork(f.fork),
+            ..at(f.index, f.structure.event(), turn, route.road(f.index).lanes)
+        });
     }
     out.sort_by_key(|m| m.index);
     out
 }
 
-/// Road contexts on the route in route order: sharp curves, tunnels, overpasses, underpasses, red-light
-/// cameras and toll booths.
+/// Road contexts on the route in route order: sharp curves, tunnels, overpasses, underpasses, steep grades,
+/// red-light cameras, toll booths, railway level crossings and rest areas.
 pub fn contexts(route: &Route) -> Vec<Point> {
     contexts_with(route, CameraMode::SignalsByCell)
 }
@@ -707,7 +804,15 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
     let p = &route.points;
     let cum = cumulative(p);
     let mut out = Vec::new();
-    let point = |index: usize, event| Point { index, node: p[index], event, turn_deg: 0.0, lanes: 0, ahead_m: 0.0 };
+    let point = |index: usize, event| Point {
+        index,
+        node: p[index],
+        event,
+        turn_deg: 0.0,
+        lanes: 0,
+        ahead_m: 0.0,
+        detail: Detail::None,
+    };
     // A landmark at the point of its segment level with it.
     let place = |l: &Landmark, event| {
         let (ab, ap) = (delta(p[l.seg], p[l.seg + 1]), delta(p[l.seg], l.at));
@@ -720,11 +825,23 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
             out.push(place(s, Event::RedLightCamera));
         }
     }
-    for t in route.tolls.iter().filter(on_route) {
-        out.push(place(t, Event::Toll));
+    for t in route.tolls.iter().filter(|t| on_route(&&t.site)) {
+        out.push(Point { detail: t.fare_won.map_or(Detail::None, Detail::Fare), ..place(&t.site, Event::Toll) });
     }
+    for r in route.rail_crossings.iter().filter(on_route) {
+        out.push(place(r, Event::RailCrossing));
+    }
+    let along = |c: &Point| cum[c.index] + c.ahead_m;
+    let mut rest: Vec<Point> = route.rest_areas.iter().filter(on_route).map(|r| place(r, Event::RestArea)).collect();
+    if let Some(last) = rest.iter_mut().max_by(|a, b| along(a).total_cmp(&along(b))) {
+        last.event = Event::LastRestArea;
+    }
+    out.extend(rest);
 
-    let junction_near = |k: usize| (0..p.len()).any(|j| route.junction(j) && (cum[j] - cum[k]).abs() < CURVE_CLEAR_M);
+    // A bend at a junction, or at a turn the game lists, is that maneuver, not a curve.
+    let turn_points = route.turns.iter().flatten().map(|t| t.index).filter(|&j| j < p.len());
+    let maneuver_points: Vec<usize> = (0..p.len()).filter(|&j| route.junction(j)).chain(turn_points).collect();
+    let junction_near = |k: usize| maneuver_points.iter().any(|&j| (cum[j] - cum[k]).abs() < CURVE_CLEAR_M);
     for k in 1..p.len().saturating_sub(1) {
         let turn = turn_at(route, k, CURVE_SPAN_M);
         if turn.abs() >= SHARP_CURVE_DEG && !junction_near(k) {
@@ -734,6 +851,16 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
     for (s, _) in runs(route, &cum, TUNNEL_MIN_M, |i| route.tunnel(i)) {
         if s > 0 {
             out.push(point(s, Event::Tunnel));
+        }
+    }
+    // The grade from each point to the first point at least `GRADE_SPAN_M` on.
+    let steep = |k: usize| {
+        let j = cum.partition_point(|&c| c < cum[k] + GRADE_SPAN_M);
+        j < p.len() && (p[j][2] - p[k][2]).abs() >= STEEP_GRADE * (cum[j] - cum[k])
+    };
+    for (s, _) in runs(route, &cum, 0.0, steep) {
+        if s > 0 {
+            out.push(point(s, Event::SteepGrade));
         }
     }
     let z_at = |along: f32| -> Option<f32> {
@@ -771,7 +898,6 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
             out.push(point(start, event));
         }
     }
-    let along = |c: &Point| cum[c.index] + c.ahead_m;
     out.sort_by(|a, b| along(a).total_cmp(&along(b)));
     let mut merged: Vec<Point> = Vec::new();
     for c in out {
@@ -786,7 +912,7 @@ pub fn contexts_with(route: &Route, camera_mode: CameraMode) -> Vec<Point> {
 
 /// Distance before a maneuver at which its at-maneuver cue starts.
 fn at_turn_m(speed: f32, duration_ms: u32) -> f32 {
-    (speed * (duration_ms as f32 / 1000.0 + AT_TURN_MARGIN_S)).max(AT_TURN_MIN_M)
+    (speed * (duration_ms as f32 / 1000.0 + AT_TURN_MARGIN_S).max(AT_TURN_LEAD_S)).max(AT_TURN_MIN_M)
 }
 
 struct Progress {
@@ -811,8 +937,11 @@ fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
     best
 }
 
-fn rerouted(old: &[V3], new: &[V3]) -> bool {
+/// The game rerouted the car at `pos`: it had left route `old`, and `new` takes another path near it. A game
+/// also moves a route's first points as the car drives along it, which is no reroute.
+fn rerouted(old: &[V3], new: &[V3], pos: V3) -> bool {
     !old.is_empty()
+        && progress(old, &cumulative(old), pos).off_m > LEFT_ROUTE_M
         && new.iter().skip(1).take(REROUTE_WINDOW).any(|p| !old.iter().any(|o| dist2d(*o, *p) < SAME_NODE_M))
 }
 
@@ -858,6 +987,11 @@ impl Candidate {
         Candidate { rank, say, key, late_below_m: 0.0 }
     }
 
+    /// A cue about a maneuver: at a junction, its distance stages, "이어서", or the wrong-way U-turn.
+    fn maneuver(&self) -> bool {
+        matches!(self.rank, Rank::AtManeuver | Rank::AndThen | Rank::Distance) || self.say.event == Event::UTurn
+    }
+
     /// Waiting `wait_ms` at `speed` would bring the car past the point where this cue is late.
     fn late_after(&self, wait_ms: u32, speed: f32) -> bool {
         self.say.remaining_m.is_some_and(|r| r - speed * wait_ms as f32 / 1000.0 < self.late_below_m)
@@ -869,13 +1003,15 @@ struct Announcement {
     since: u32,
 }
 
-/// Character voices greet and say goodbye at length; the guidance that comes due meanwhile cuts them short.
+/// Character voices greet, recompute and say goodbye at length; the guidance that comes due meanwhile cuts them
+/// short.
 #[derive(Clone, Copy, PartialEq)]
 enum Playing {
-    /// Plays to the end.
+    /// A maneuver cue: plays to the end.
     Guidance,
-    /// The start cue: the arrival cuts it, and so does a maneuver cue that could not wait for its end.
-    Greeting,
+    /// Any other cue (start, recompute, contexts, notices): the arrival cuts it, and so does a maneuver cue that
+    /// could not wait for its end.
+    Extra,
     /// A voice preview: also the start cue of a new route cuts it.
     Preview,
     /// The arrival cue: the next route's start or maneuver cue cuts it.
@@ -904,20 +1040,23 @@ pub struct Guide {
     arrived: bool,
     played: HashSet<Key>,
     announcement: Option<Announcement>,
-    /// Fog and speeding warnings.
+    /// Weather and speeding warnings.
     notices: Vec<Announcement>,
     wrong_way_since: Option<u32>,
     wrong_way_said: bool,
     waiting: Vec<(Key, Say)>,
     pair: Option<Pair>,
     follow_up: Option<(Key, Say, u32)>,
-    /// The maneuver the last "이어서" cue announced, and when it started.
-    and_then_said: Option<(V3, u32)>,
+    /// The forks into tunnels, overpasses and underpasses the route showed, by node: their cues announce the
+    /// structure, so it gets no cue of its own.
+    forks_into: Vec<(V3, Event)>,
     /// The next maneuver seen last step, to notice when the car passed it.
     next_maneuver: Option<Key>,
     continue_since: Option<u32>,
-    was_foggy: bool,
-    fog_said: Option<u32>,
+    /// The weather at the last step, clear on foot.
+    weather_was: Weather,
+    /// When each weather was last warned of.
+    weather_said: Vec<(Weather, u32)>,
     speeding_since: Option<u32>,
     speeding_said: Option<u32>,
     /// The car has moved off since the player got in.
@@ -955,11 +1094,11 @@ impl Guide {
             waiting: Vec::new(),
             pair: None,
             follow_up: None,
-            and_then_said: None,
+            forks_into: Vec::new(),
             next_maneuver: None,
             continue_since: None,
-            was_foggy: false,
-            fog_said: None,
+            weather_was: Weather::Clear,
+            weather_said: Vec::new(),
             speeding_since: None,
             speeding_said: None,
             moved_off: false,
@@ -990,7 +1129,7 @@ impl Guide {
         self.wrong_way_said = false;
         self.pair = None;
         self.follow_up = None;
-        self.and_then_said = None;
+        self.forks_into.clear();
         self.next_maneuver = None;
         self.continue_since = None;
         self.speeding_since = None;
@@ -998,7 +1137,11 @@ impl Guide {
 
     /// What the voice says for `event` `when`, and how long that takes; None when it cannot say it.
     fn utter(&self, event: Event, when: When) -> Option<(Utterance, u32)> {
-        let u = compose(event, when, |id| self.book.contains_key(&id))?;
+        self.utter_with(event, when, Detail::None)
+    }
+
+    fn utter_with(&self, event: Event, when: When, detail: Detail) -> Option<(Utterance, u32)> {
+        let u = compose_with(event, when, detail, |id| self.book.contains_key(&id))?;
         Some((u, u.ids().iter().map(|id| self.book[id]).sum()))
     }
 
@@ -1071,25 +1214,34 @@ impl Guide {
         }
     }
 
-    fn track(&mut self, route: &Route, now: u32) {
+    /// A new route leads the car to its maneuvers anew, so they are announced again; the destination's and the
+    /// road's cues stand.
+    fn forget_maneuver_cues(&mut self) {
+        self.played.retain(|k| k.event.and_then().is_none() && k.event.and_then_of().is_none());
+    }
+
+    fn track(&mut self, route: &Route, pos: V3, now: u32) {
         if self.dest.is_none_or(|d| dist2d(d, route.dest) > SAME_DEST_M) {
             self.forget_route();
             self.played.clear();
             self.dest = Some(route.dest);
             self.announce(Event::Start, now);
             self.continue_since = Some(now);
-        } else if !self.recalculating && !self.arrived && rerouted(&self.last_points, &route.points) {
-            self.recompute(now);
+        } else if !self.arrived && rerouted(&self.last_points, &route.points, pos) {
+            if !self.recalculating {
+                self.recompute(now);
+            }
+            self.forget_maneuver_cues();
         }
         self.recalculating = false;
         self.last_points.clone_from(&route.points);
     }
 
-    /// The cues of `event` at the place `remaining` metres ahead, with the distance at which each comes due: one
-    /// per distance stage, then (with `at_place`) one right before the place, timed by its length.
+    /// The cues of `event` with `detail` at the place `remaining` metres ahead, with the distance at which each
+    /// comes due, in that order: one per distance stage, then (with `at_place`) one right before the place.
     fn cues(
         &self,
-        event: Event,
+        (event, detail): (Event, Detail),
         stages: &[u32],
         at_place: bool,
         remaining: f32,
@@ -1104,23 +1256,29 @@ impl Guide {
             node: Some(node),
             utterance,
         };
-        let mut cues: Vec<(f32, Say)> = stages
+        let place = at_place
+            .then(|| self.utter_with(event, When::Now, detail))
+            .flatten()
+            .map(|u| (at_turn_m(speed, u.1), say(None, u)));
+        let floor = place.as_ref().map_or(0.0, |p| p.0);
+        let mut stage_cues: Vec<(f32, Say)> = stages
             .iter()
-            .filter_map(|&m| Some((m as f32, say(Some(m), self.utter(event, When::Stage(remaining))?))))
+            .filter(|&&m| m as f32 > floor)
+            .filter_map(|&m| Some((m as f32, say(Some(m), self.utter_with(event, When::Stage(remaining), detail)?))))
             .collect();
-        if at_place && let Some(u) = self.utter(event, When::Now) {
-            cues.push((at_turn_m(speed, u.1), say(None, u)));
-        }
-        cues.sort_by(|a, b| b.0.total_cmp(&a.0));
-        // A fast car reaches the stages in quick succession; a stage the next kept cue would follow too soon is
-        // skipped, so the earliest warning and the cue at the place remain.
+        stage_cues.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // A fast car reaches the stages in quick succession; a stage that would follow the stage before it or
+        // precede the cue at the place too closely is skipped, so the earliest warning and that cue remain.
+        let gap = speed * MIN_CUE_GAP_S;
         let mut kept: Vec<(f32, Say)> = Vec::new();
-        for cue in cues.into_iter().rev() {
-            if kept.last().is_none_or(|k| cue.0 - k.0 >= speed * MIN_CUE_GAP_S) {
+        for cue in stage_cues {
+            let spaced =
+                kept.last().is_none_or(|k| k.0 - cue.0 >= gap) && place.as_ref().is_none_or(|p| cue.0 - p.0 >= gap);
+            if kept.is_empty() || spaced {
                 kept.push(cue);
             }
         }
-        kept.reverse();
+        kept.extend(place);
         kept
     }
 
@@ -1129,7 +1287,7 @@ impl Guide {
     #[allow(clippy::too_many_arguments)]
     fn due(
         &mut self,
-        event: Event,
+        (event, detail): (Event, Detail),
         (stages, at_place): (&[u32], bool),
         remaining: f32,
         speed: f32,
@@ -1137,7 +1295,7 @@ impl Guide {
         ranks: (Rank, Rank),
         step: &mut Step,
     ) -> Option<Candidate> {
-        let cues = self.cues(event, stages, at_place, remaining, speed, node);
+        let cues = self.cues((event, detail), stages, at_place, remaining, speed, node);
         // A cue waiting for the speaker stays due when the car slows and its trigger distance shrinks.
         let crossed: Vec<usize> = (0..cues.len())
             .filter(|&i| {
@@ -1182,23 +1340,25 @@ impl Guide {
         Some(Candidate { rank, say: cue, key: Some(key), late_below_m })
     }
 
-    /// "왼쪽/오른쪽 차로로 주행하세요" for maneuver `m`, `remaining` metres ahead, when its road has lanes to choose
-    /// from: once, from its last distance stage until its cue at the junction.
-    fn lane_cue(&self, m: &Point, stages: &[u32], remaining: f32) -> Option<Candidate> {
+    /// The lane cue of maneuver `m` on `route`, `remaining` metres ahead: the lane the game names for it ("2차로로
+    /// 주행하세요"), else "왼쪽/오른쪽 차로로 주행하세요" when its road has lanes to choose from. Once, from its
+    /// last distance stage until its cue at the junction.
+    fn lane_cue(&self, route: &Route, m: &Point, stages: &[u32], remaining: f32) -> Option<Candidate> {
         let event = match m.event {
             Event::TurnLeft | Event::KeepLeft | Event::ExitLeft => Event::LaneLeft,
             Event::TurnRight | Event::KeepRight | Event::ExitRight => Event::LaneRight,
             _ => return None,
         };
         let key = Key::new(m.node, event, None);
+        let lane = route.given_lane(m.index);
         let due = remaining <= *stages.last()? as f32
-            && m.lanes >= LANE_GUIDANCE_MIN_LANES
+            && (lane.is_some() || m.lanes >= LANE_GUIDANCE_MIN_LANES)
             && !self.played.contains(&key)
             && !self.played.contains(&Key::new(m.node, m.event, None));
         if !due {
             return None;
         }
-        let (utterance, duration_ms) = self.utter(event, When::Now)?;
+        let (utterance, duration_ms) = self.utter_with(event, When::Now, lane.map_or(Detail::None, Detail::Lane))?;
         let say = Say { event, at_m: None, duration_ms, remaining_m: Some(remaining), node: Some(m.node), utterance };
         Some(Candidate::new(Rank::Lane, say, Some(key)))
     }
@@ -1244,7 +1404,10 @@ impl Guide {
         if self.arrived {
             return out;
         }
-        let mans = maneuvers(route);
+        // A fork cue the voice cannot say leaves the maneuver at the fork, and the structure's own cue, as they were.
+        let has = |id: u16| self.book.contains_key(&id);
+        let forks: Vec<GivenFork> = route.forks.iter().filter(|f| says_fork(f, &has)).copied().collect();
+        let mans = maneuvers(route, has);
         let ahead: Vec<&Point> = mans.iter().filter(|m| m.index > at.seg).collect();
         let next_key = ahead.first().map(|m| Key::new(m.node, m.event, None));
         if self.next_maneuver.is_some() && self.next_maneuver != next_key {
@@ -1278,21 +1441,16 @@ impl Guide {
         }
 
         if let (Some(m), Some(rem)) = (ahead.first(), next_m) {
-            // "이어서" just named this maneuver; its own cue would follow too soon.
-            if self.and_then_said.is_some_and(|(node, t)| {
-                dist2d(node, m.node) < SAME_NODE_M && now.wrapping_sub(t) < (MIN_CUE_GAP_S * 1000.0) as u32
-            }) {
-                self.played.insert(Key::new(m.node, m.event, None));
-            }
             let stages = self.maneuver_stages(route, m.event, m.index);
-            out.extend(self.due(m.event, stages, rem, s.speed, m.node, (Rank::AtManeuver, Rank::Distance), step));
+            let cue = (m.event, m.detail);
+            out.extend(self.due(cue, stages, rem, s.speed, m.node, (Rank::AtManeuver, Rank::Distance), step));
             self.maneuver_cue_in_m = self
-                .cues(m.event, stages.0, stages.1, rem, s.speed, m.node)
+                .cues(cue, stages.0, stages.1, rem, s.speed, m.node)
                 .into_iter()
                 .filter(|(trigger, c)| *trigger < rem && !self.played.contains(&Key::new(m.node, m.event, c.at_m)))
                 .map(|(trigger, _)| rem - trigger)
                 .reduce(f32::min);
-            out.extend(self.lane_cue(m, stages.0, rem));
+            out.extend(self.lane_cue(route, m, stages.0, rem));
             // The maneuver following closely gets "이어서" after the cue of the next one; a voice without that cue
             // announces it with its own cues, which come due while the car is still before the first. Later ones
             // wait until they are next.
@@ -1305,7 +1463,7 @@ impl Guide {
                 } else {
                     let stages = self.maneuver_stages(route, n.event, n.index);
                     out.extend(self.due(
-                        n.event,
+                        (n.event, n.detail),
                         stages,
                         n_rem,
                         s.speed,
@@ -1316,18 +1474,30 @@ impl Guide {
                 }
             }
         }
+        for f in forks.iter().filter(|f| f.index < p.len() && matches!(f.fork, Fork::Into(_))) {
+            let fork = (p[f.index], f.structure.event());
+            if !self.forks_into.contains(&fork) {
+                self.forks_into.push(fork);
+            }
+        }
         for c in contexts_with(route, self.camera_mode) {
             let rem = cum[c.index] + c.ahead_m - at.along_m;
-            if rem <= 0.0 || (c.event == Event::RedLightCamera && s.speed < MOVING_MIN_SPEED) {
+            let entered = self.forks_into.iter().any(|&(n, e)| e == c.event && dist2d(n, c.node) < CONTEXT_MERGE_M);
+            if rem <= 0.0 || entered || (c.event == Event::RedLightCamera && s.speed < MOVING_MIN_SPEED) {
                 continue;
             }
             let stages = match c.event {
                 Event::SharpCurve => (self.stages.curve, false),
-                Event::RedLightCamera | Event::Toll => (self.stages.context, false),
+                Event::Toll => (self.stages.context, c.detail != Detail::None),
+                Event::RedLightCamera
+                | Event::SteepGrade
+                | Event::RailCrossing
+                | Event::RestArea
+                | Event::LastRestArea => (self.stages.context, false),
                 _ => (self.stages.context, true),
             };
             out.extend(self.due(
-                c.event,
+                (c.event, c.detail),
                 stages,
                 rem,
                 s.speed,
@@ -1338,7 +1508,7 @@ impl Guide {
         }
         let stages = self.maneuver_stages(route, Event::Destination, end);
         out.extend(self.due(
-            Event::Destination,
+            (Event::Destination, Detail::None),
             stages,
             dest_remaining,
             s.speed,
@@ -1378,17 +1548,21 @@ impl Guide {
                     }
                 }
                 RouteState::Ready(route) => {
-                    self.track(route, now);
+                    self.track(route, s.pos, now);
                     candidates = self.route_candidates(route, s, &mut step);
                 }
             }
-            if s.foggy && !self.was_foggy && self.fog_said.is_none_or(|t| now.wrapping_sub(t) >= FOG_REPEAT_MS) {
-                self.fog_said = Some(now);
-                self.notice(Event::Fog, now);
+            if let Some(event) = s.weather.warning()
+                && s.weather != self.weather_was
+                && self.weather_said.iter().all(|&(w, t)| w != s.weather || now.wrapping_sub(t) >= WEATHER_REPEAT_MS)
+            {
+                self.weather_said.retain(|&(w, _)| w != s.weather);
+                self.weather_said.push((s.weather, now));
+                self.notice(event, now);
             }
             self.check_speed(s);
         }
-        self.was_foggy = s.foggy && s.driving;
+        self.weather_was = if s.driving { s.weather } else { Weather::Clear };
 
         if let Some(a) = self.announcement.take() {
             // The start greeting belongs to the route, not to a moment, so it waits out cues that came first.
@@ -1424,20 +1598,23 @@ impl Guide {
 
         candidates.sort_by_key(|c| c.rank);
         let cut = candidates.first().is_some_and(|c| {
-            let maneuver = matches!(c.rank, Rank::AtManeuver | Rank::Distance);
+            let maneuver = c.maneuver();
             match self.playing {
                 Playing::Guidance => false,
-                // The greeting plays on unless waiting for its end would make the maneuver cue late.
-                Playing::Greeting => {
-                    (maneuver && c.late_after(self.speaking_until.saturating_sub(now), s.speed))
+                // An extra cue plays on unless waiting for its end would make the maneuver cue late; a wrong-way
+                // warning is about the moment, so it never waits.
+                Playing::Extra => {
+                    (maneuver
+                        && (c.say.remaining_m.is_none()
+                            || c.late_after(self.speaking_until.saturating_sub(now), s.speed)))
                         || c.rank == Rank::Arrive
                 }
                 Playing::Preview => maneuver || c.rank == Rank::Arrive || c.say.event == Event::Start,
                 Playing::Farewell => maneuver || c.say.event == Event::Start,
             }
         });
-        // The greeting was let run on the promise that the cue fits after its audio, so its pause can't hold the cue.
-        let greeted = matches!(self.playing, Playing::Greeting) && now >= self.speaking_until;
+        // An extra cue was let run on the promise that the cue fits after its audio, so its pause can't hold the cue.
+        let greeted = matches!(self.playing, Playing::Extra) && now >= self.speaking_until;
         let idle = now >= self.busy_until || cut || greeted;
         let in_the_way = |c: &Candidate| {
             matches!(
@@ -1466,7 +1643,6 @@ impl Guide {
                 self.played.insert(key);
                 if c.rank == Rank::AndThen {
                     self.follow_up = None;
-                    self.and_then_said = c.say.node.map(|n| (n, now));
                 }
                 if c.rank == Rank::Continue {
                     self.continue_since = None;
@@ -1498,9 +1674,9 @@ impl Guide {
         self.speaking_until = now + c.say.duration_ms;
         self.busy_until = self.speaking_until + GAP_MS;
         self.playing = match c.say.event {
-            Event::Start => Playing::Greeting,
             Event::Arrive => Playing::Farewell,
-            _ => Playing::Guidance,
+            _ if c.maneuver() => Playing::Guidance,
+            _ => Playing::Extra,
         };
         step.say = Some(c.say);
         step

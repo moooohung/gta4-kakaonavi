@@ -4,9 +4,9 @@
 
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
-    CameraMode, Crossing, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions, Landmark, Limits, Phrasebook,
-    RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, TurnKind, V3, has_camera, highway_by_name, is_highway,
-    is_highway_with, maneuvers,
+    CameraMode, Crossing, Fork, GivenFork, GivenLane, GivenTurn, Guide, GuideConfig, JunctionGeometry, Junctions,
+    Landmark, Limits, Phrasebook, RoadPoint, Route, RouteState, Say, Side, Snapshot, Stages, Structure, Toll, TurnKind,
+    V3, Weather, has_camera, highway_by_name, is_highway, is_highway_with, maneuvers,
 };
 
 const STEP_M: f32 = 20.0;
@@ -17,10 +17,11 @@ const PHRASE_MS: u32 = 800;
 fn book_ms(ms: u32, missing: &[u16]) -> Phrasebook {
     (100..=110)
         .chain(200..=203)
-        .chain(300..=340)
-        .chain([400])
+        .chain(300..=353)
+        .chain(400..=449)
         .chain(900..=907)
-        .chain([1001, 1003, 1090, 2101, 2102, 2106, 9001])
+        .chain([1001, 1003, 1005, 1010, 1013, 1090, 2101, 2102, 2106, 9001, 9005, 9006])
+        .chain(2200..=2209)
         .filter(|id| !missing.contains(id))
         .map(|id| (id, ms))
         .collect()
@@ -85,7 +86,8 @@ fn build(legs: &[Leg]) -> Route {
 
 struct Drive {
     speed: f32,
-    foggy_after_m: Option<f32>,
+    /// The weather turns to this once the car is this far along.
+    weather_after: Option<(Weather, f32)>,
     /// The road node nearest the car is on a highway.
     highway: bool,
 }
@@ -93,7 +95,7 @@ struct Drive {
 const CITY: Drive = at(12.0);
 
 const fn at(speed: f32) -> Drive {
-    Drive { speed, foggy_after_m: None, highway: false }
+    Drive { speed, weather_after: None, highway: false }
 }
 
 fn limits() -> Limits {
@@ -109,6 +111,34 @@ fn from_point(landmarks: &[Landmark], k: usize) -> Vec<Landmark> {
 fn turns_from(route: &Route, k: usize) -> Option<Vec<GivenTurn>> {
     let turns = route.turns.as_ref()?;
     Some(turns.iter().filter(|t| t.index >= k).map(|t| GivenTurn { index: t.index - k, ..*t }).collect())
+}
+
+/// The route as the game shows it once the car passed point `k`.
+fn trimmed(route: &Route, k: usize) -> Route {
+    Route {
+        dest: route.dest,
+        points: route.points[k..].to_vec(),
+        roads: route.roads[k..].to_vec(),
+        crossings: route.crossings.iter().filter(|c| c.seg >= k).map(|c| Crossing { seg: c.seg - k, ..*c }).collect(),
+        signals: from_point(&route.signals, k),
+        tolls: route
+            .tolls
+            .iter()
+            .filter(|t| t.site.seg >= k)
+            .map(|t| Toll { site: Landmark { seg: t.site.seg - k, ..t.site }, ..*t })
+            .collect(),
+        rail_crossings: from_point(&route.rail_crossings, k),
+        rest_areas: from_point(&route.rest_areas, k),
+        turns: turns_from(route, k),
+        lane_numbers: route
+            .lane_numbers
+            .iter()
+            .filter(|l| l.index >= k)
+            .map(|l| GivenLane { index: l.index - k, ..*l })
+            .collect(),
+        forks: route.forks.iter().filter(|f| f.index >= k).map(|f| GivenFork { index: f.index - k, ..*f }).collect(),
+        ..Route::default()
+    }
 }
 
 /// What the guide said while a car drove the whole route, with how far along the route the car was then.
@@ -128,29 +158,14 @@ fn drive(route: &Route, book: &Phrasebook, d: Drive) -> Vec<(f32, Say)> {
         let t = (a - cum[k]) / (cum[k + 1] - cum[k]);
         let pos: V3 = [p[k][0] + (p[k + 1][0] - p[k][0]) * t, p[k][1] + (p[k + 1][1] - p[k][1]) * t, p[k][2]];
         let heading_deg = (-(p[k + 1][0] - p[k][0])).atan2(p[k + 1][1] - p[k][1]).to_degrees();
-        let trimmed = Route {
-            dest: route.dest,
-            points: p[k..].to_vec(),
-            roads: route.roads[k..].to_vec(),
-            crossings: route
-                .crossings
-                .iter()
-                .filter(|c| c.seg >= k)
-                .map(|c| Crossing { seg: c.seg - k, ..*c })
-                .collect(),
-            signals: from_point(&route.signals, k),
-            tolls: from_point(&route.tolls, k),
-            turns: turns_from(route, k),
-            ..Route::default()
-        };
         let snap = Snapshot {
             time_ms: time,
             driving: true,
             pos,
             heading_deg,
             speed: d.speed,
-            route: if a < total { RouteState::Ready(trimmed) } else { RouteState::None },
-            foggy: d.foggy_after_m.is_some_and(|m| a >= m),
+            route: if a < total { RouteState::Ready(trimmed(route, k)) } else { RouteState::None },
+            weather: d.weather_after.filter(|&(_, m)| a >= m).map_or(Weather::Clear, |(w, _)| w),
             highway: d.highway,
         };
         if let Some(s) = guide.step(&snap).say {
@@ -228,26 +243,26 @@ fn each_listed_kind_and_side_becomes_its_cue() {
         given(40, TurnKind::UTurn, Side::Left),
         given(99, TurnKind::Turn, Side::Left),
     ]);
-    let events: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let events: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(events, [Event::TurnRight, Event::KeepLeft, Event::ExitRight, Event::UTurn]);
 }
 
 #[test]
 fn highway_entries_and_exits_still_come_from_the_fast_stretches_with_a_game_turn_list() {
     let mut route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), turn(-40.0, 300.0)]);
-    let shape: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let shape: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(shape, [Event::HighwayEnter, Event::ExitRight]);
     route.turns = Some(Vec::new());
-    let listed: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let listed: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(listed, shape);
 }
 
 #[test]
 fn a_highway_exit_takes_the_side_of_the_game_turn_at_it() {
     let mut route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), turn(-40.0, 300.0)]);
-    let exit = maneuvers(&route).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
+    let exit = maneuvers(&route, |_| true).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
     route.turns = Some(vec![given(exit, TurnKind::Turn, Side::Left)]);
-    let events: Vec<(usize, Event)> = maneuvers(&route).iter().map(|m| (m.index, m.event)).collect();
+    let events: Vec<(usize, Event)> = maneuvers(&route, |_| true).iter().map(|m| (m.index, m.event)).collect();
     assert!(events.contains(&(exit, Event::ExitLeft)), "{events:?}");
     assert!(!events.iter().any(|(_, e)| *e == Event::ExitRight), "{events:?}");
 }
@@ -255,9 +270,9 @@ fn a_highway_exit_takes_the_side_of_the_game_turn_at_it() {
 #[test]
 fn a_highway_exit_takes_the_side_of_the_game_turn_nearest_it_not_a_later_one() {
     let mut route = build(&[leg(0.0, 400.0), fast(leg(0.0, 800.0)), fast(turn(-40.0, 100.0)), leg(-40.0, 300.0)]);
-    let exit = maneuvers(&route).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
+    let exit = maneuvers(&route, |_| true).iter().find(|m| m.event == Event::ExitRight).unwrap().index;
     route.turns = Some(vec![given(exit + 2, TurnKind::Turn, Side::Right), given(exit, TurnKind::Turn, Side::Left)]);
-    let events: Vec<(usize, Event)> = maneuvers(&route).iter().map(|m| (m.index, m.event)).collect();
+    let events: Vec<(usize, Event)> = maneuvers(&route, |_| true).iter().map(|m| (m.index, m.event)).collect();
     assert!(events.contains(&(exit, Event::ExitLeft)), "{events:?}");
     assert!(!events.iter().any(|(_, e)| *e == Event::ExitRight), "{events:?}");
 }
@@ -265,10 +280,10 @@ fn a_highway_exit_takes_the_side_of_the_game_turn_nearest_it_not_a_later_one() {
 #[test]
 fn a_highway_entry_replaces_only_the_game_turn_at_its_ramp() {
     let mut route = build(&[leg(0.0, 400.0), lanes(fast(leg(0.0, 800.0)), 2)]);
-    let enter = maneuvers(&route).iter().find(|m| m.event == Event::HighwayEnter).unwrap().index;
+    let enter = maneuvers(&route, |_| true).iter().find(|m| m.event == Event::HighwayEnter).unwrap().index;
     route.roads[enter - 2].lanes = 2;
     route.turns = Some(vec![given(enter - 2, TurnKind::Turn, Side::Right), given(enter, TurnKind::Turn, Side::Left)]);
-    let points = maneuvers(&route);
+    let points = maneuvers(&route, |_| true);
     let events: Vec<(usize, Event)> = points.iter().map(|m| (m.index, m.event)).collect();
     assert_eq!(events, [(enter - 2, Event::TurnRight), (enter, Event::HighwayEnter)]);
     assert_eq!(points[0].lanes, 2);
@@ -281,13 +296,13 @@ fn a_crossing_the_gps_draws_as_a_zigzag_is_one_maneuver_the_way_the_road_goes() 
         &[[940.0, 0.0], [1001.2, 113.6], [1086.1, 247.1], [1098.0, 247.1], [1099.2, 321.9], [1100.0, 400.0]],
         &[2, 3],
     );
-    let events: Vec<Event> = maneuvers(&bear_left).iter().map(|m| m.event).collect();
+    let events: Vec<Event> = maneuvers(&bear_left, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(events, [Event::KeepLeft]);
     let left_then_right = logged_route(
         &[[966.0, -200.0], [966.0, -84.9], [966.0, -7.1], [941.9, 14.4], [949.0, 16.2], [993.5, 95.9], [1020.0, 150.0]],
         &[2, 3, 4],
     );
-    let events: Vec<Event> = maneuvers(&left_then_right).iter().map(|m| m.event).collect();
+    let events: Vec<Event> = maneuvers(&left_then_right, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(events, [Event::KeepLeft, Event::TurnRight]);
 }
 
@@ -301,7 +316,7 @@ fn at_junction(bend: f32, roads: Option<(f32, &[f32])>) -> Vec<Event> {
         let roads = JunctionGeometry::new(unit(0.0), unit(selected), others.iter().map(|&d| unit(d)).collect());
         route.junctions = Junctions::for_route(&route, vec![(1, roads.unwrap())]).unwrap();
     }
-    maneuvers(&route).iter().map(|m| m.event).collect()
+    maneuvers(&route, |_| true).iter().map(|m| m.event).collect()
 }
 
 #[test]
@@ -343,11 +358,11 @@ fn a_junction_whose_roads_are_unknown_is_judged_by_the_route_bend() {
 fn a_highway_exit_is_on_the_side_of_the_road_that_continues_the_highway() {
     // The exit bends 10 degrees left, the highway 30 degrees left: the exit leaves on the right.
     let mut route = build(&[fast(leg(0.0, 400.0)), turn(10.0, 200.0)]);
-    let exit: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let exit: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(exit, [Event::ExitLeft]);
     let roads = JunctionGeometry::new(unit(0.0), unit(10.0), vec![unit(30.0)]).unwrap();
     route.junctions = Junctions::for_route(&route, vec![(20, roads)]).unwrap();
-    let exit: Vec<Event> = maneuvers(&route).iter().map(|m| m.event).collect();
+    let exit: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
     assert_eq!(exit, [Event::ExitRight]);
 }
 
@@ -379,7 +394,7 @@ fn fast_car_skips_the_stages_that_would_follow_the_next_cue_within_12_s() {
 #[test]
 fn turn_on_a_fast_road_gets_the_fast_stages() {
     let route = build(&[fast(leg(0.0, 1_600.0)), fast(turn(-90.0, 200.0))]);
-    let said = drive(&route, &book(&[]), at(18.0));
+    let said = drive(&route, &book(&[]), CITY);
     let turns: Vec<Option<u32>> =
         said.iter().filter(|(_, s)| s.event == Event::TurnRight).map(|(_, s)| s.at_m).collect();
     assert_eq!(turns, [Some(1_100), Some(550), Some(330), None]);
@@ -431,6 +446,19 @@ fn close_second_turn_is_announced_with_and_then() {
     assert_eq!(e[i - 1].0, Event::TurnLeft, "{e:?}");
     assert_eq!(said[i].1.utterance.ids(), [100, 301]);
     assert!(said[i].0 < 600.0, "and-then cue after the first turn: {e:?}");
+}
+
+#[test]
+fn close_second_turn_gets_its_own_cue_once_the_car_is_past_the_first() {
+    // From GTA 6 runs: "이어서" followed the first turn's own cue, and past that turn the second was never
+    // announced again.
+    let route = build(&[leg(0.0, 150.0), turn(90.0, 60.0), turn(0.0, 400.0)]);
+    let said = drive(&route, &book(&[]), CITY);
+    let e = events(&said);
+    let and_then = said.iter().find(|(_, s)| s.event == Event::AndThenTurnRight).expect("no and-then cue").0;
+    assert!(said.iter().any(|(a, s)| s.event == Event::TurnLeft && s.at_m.is_none() && *a < and_then), "{e:?}");
+    let own = said.iter().find(|(a, s)| *a > 150.0 && s.event == Event::TurnRight && s.at_m.is_none());
+    assert!(own.is_some_and(|(a, _)| *a < 210.0), "{e:?}");
 }
 
 #[test]
@@ -492,6 +520,54 @@ fn short_tunnel_flag_run_is_ignored() {
     assert!(!drive(&route, &book(&[]), CITY).iter().any(|(_, s)| s.event == Event::Tunnel));
 }
 
+fn fork(index: usize, structure: Structure, fork: Fork) -> Vec<GivenFork> {
+    vec![GivenFork { index, structure, fork }]
+}
+
+#[test]
+fn a_fork_into_a_tunnel_is_its_maneuver_named_with_its_side() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(15.0, 300.0)]);
+    route.forks = fork(70, Structure::Tunnel, Fork::Into(Side::Left));
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::Tunnel), [vec![104, 342], vec![102, 342], vec![101, 342]]);
+}
+
+#[test]
+fn a_fork_beside_an_overpass_replaces_the_keep_at_its_junction() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(-35.0, 300.0)]);
+    assert_eq!(phrases(&drive(&route, &book(&[]), CITY), Event::KeepRight).len(), 3);
+    route.forks = fork(70, Structure::Overpass, Fork::Beside(Side::Right));
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::Overpass), [vec![104, 349], vec![102, 349], vec![101, 349]]);
+    assert!(phrases(&said, Event::KeepRight).is_empty(), "{:?}", events(&said));
+}
+
+#[test]
+fn a_fork_the_voice_cannot_say_leaves_the_keep_at_its_junction() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(-35.0, 300.0)]);
+    route.forks = fork(70, Structure::Overpass, Fork::Beside(Side::Right));
+    let said = drive(&route, &book(&[349]), CITY);
+    assert_eq!(phrases(&said, Event::KeepRight), [vec![104, 304], vec![102, 304], vec![101, 304]]);
+    assert!(phrases(&said, Event::Overpass).is_empty(), "{:?}", events(&said));
+}
+
+#[test]
+fn the_maneuvers_listed_for_a_voice_keep_the_turn_at_a_fork_it_cannot_say() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(-35.0, 300.0)]);
+    route.forks = fork(70, Structure::Overpass, Fork::Beside(Side::Right));
+    let events: Vec<Event> = maneuvers(&route, |id| id != 349).iter().map(|m| m.event).collect();
+    assert_eq!(events, [Event::KeepRight]);
+}
+
+#[test]
+fn the_tunnel_a_fork_leads_into_gets_no_cue_of_its_own() {
+    let underground = tunnel(Leg { z: -20.0, ..leg(-15.0, 300.0) });
+    let mut route = build(&[leg(0.0, 1_400.0), turn(-15.0, 100.0), underground, leg(-15.0, 300.0)]);
+    route.forks = fork(70, Structure::Tunnel, Fork::Into(Side::Right));
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::Tunnel), [vec![104, 344], vec![102, 344], vec![101, 344]]);
+}
+
 fn grade_separated(route_z: f32, other_z: f32) -> Route {
     let ramp = |z| Leg { z, ..leg(0.0, 100.0) };
     let mut route = build(&[leg(0.0, 400.0), ramp(route_z * 0.5), ramp(route_z), ramp(route_z * 0.5), leg(0.0, 400.0)]);
@@ -519,6 +595,35 @@ fn overpass_and_underpass_follow_which_road_is_on_top() {
     assert!(level.iter().all(|(_, s)| !matches!(s.event, Event::Overpass | Event::Underpass)), "{:?}", events(&level));
 }
 
+/// 500 m on the level, then `rise` metres up (down when negative) over 200 m, then level again.
+fn hill(rise: f32) -> Route {
+    let mut legs = vec![leg(0.0, 500.0)];
+    legs.extend((1..=10).map(|i| Leg { z: rise * i as f32 / 10.0, ..leg(0.0, 20.0) }));
+    legs.push(Leg { z: rise, ..leg(0.0, 500.0) });
+    build(&legs)
+}
+
+#[test]
+fn a_grade_of_10_percent_or_more_is_warned_once_before_it_up_or_down() {
+    for rise in [24.0, -24.0] {
+        let said = drive(&hill(rise), &book(&[]), CITY);
+        let grades: Vec<&(f32, Say)> = said.iter().filter(|(_, s)| s.event == Event::SteepGrade).collect();
+        assert_eq!(grades.len(), 1, "{:?}", events(&said));
+        let (along, say) = grades[0];
+        assert_eq!(say.utterance.ids(), [102, phrase::STEEP_GRADE]);
+        assert!((500.0 - along - 330.0).abs() < 5.0, "warned {:.0} m before the grade", 500.0 - along);
+    }
+}
+
+#[test]
+fn a_gentler_grade_or_a_voice_without_the_phrase_gets_no_grade_cue() {
+    let grades = |route: &Route, book: &Phrasebook| {
+        drive(route, book, CITY).iter().filter(|(_, s)| s.event == Event::SteepGrade).count()
+    };
+    assert_eq!(grades(&hill(16.0), &book(&[])), 0);
+    assert_eq!(grades(&hill(24.0), &book(&[phrase::STEEP_GRADE])), 0);
+}
+
 #[test]
 fn sharp_bend_without_junction_is_a_sharp_curve() {
     let route = build(&[leg(0.0, 500.0), leg(90.0, 400.0)]);
@@ -535,12 +640,49 @@ fn gentle_bend_is_no_sharp_curve() {
 }
 
 #[test]
-fn fog_setting_in_is_announced_once() {
+fn fog_or_rain_setting_in_is_announced_once() {
     let route = build(&[leg(0.0, 1_500.0)]);
-    let said = drive(&route, &book(&[]), Drive { foggy_after_m: Some(300.0), ..at(12.0) });
-    let fog: Vec<f32> = said.iter().filter(|(_, s)| s.event == Event::Fog).map(|(a, _)| *a).collect();
-    assert_eq!(fog.len(), 1, "{fog:?}");
-    assert!(fog[0] >= 300.0);
+    for (weather, event, phrase) in
+        [(Weather::Fog, Event::Fog, phrase::FOG), (Weather::Rain, Event::Rain, phrase::SLIPPERY_ROAD)]
+    {
+        let said = drive(&route, &book(&[]), Drive { weather_after: Some((weather, 300.0)), ..at(12.0) });
+        let warned: Vec<f32> = said.iter().filter(|(_, s)| s.event == event).map(|(a, _)| *a).collect();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0] >= 300.0);
+        assert_eq!(phrases(&said, event), [vec![phrase]]);
+    }
+}
+
+/// When (s after the start) the guide warned of the weather while a car without a route drove through
+/// `weather(s)` for `seconds`.
+fn weather_warnings(seconds: u32, weather: impl Fn(u32) -> Weather) -> Vec<(u32, Event)> {
+    let mut guide = Guide::new(book(&[]), limits());
+    (0..seconds * 1_000)
+        .step_by(TICK_MS as usize)
+        .filter_map(|t| {
+            let snap = Snapshot {
+                time_ms: 1_000 + t,
+                driving: true,
+                pos: [0.0; 3],
+                heading_deg: 0.0,
+                speed: 10.0,
+                route: RouteState::None,
+                weather: weather(t / 1_000),
+                highway: false,
+            };
+            guide.step(&snap).say.filter(|s| matches!(s.event, Event::Fog | Event::Rain)).map(|s| (t / 1_000, s.event))
+        })
+        .collect()
+}
+
+#[test]
+fn each_weather_is_warned_of_again_only_10_minutes_after_its_last_warning() {
+    let said = weather_warnings(700, |s| match s {
+        10..20 | 40..50 | 650.. => Weather::Rain,
+        60..70 => Weather::Fog,
+        _ => Weather::Clear,
+    });
+    assert_eq!(said, [(10, Event::Rain), (60, Event::Fog), (650, Event::Rain)]);
 }
 
 /// When (ms after the start) the guide warned of speeding while a car without a route drove for 10 s at
@@ -558,7 +700,7 @@ fn speeding_warnings(street: &str, book: &Phrasebook, speed: impl Fn(u32) -> f32
                 heading_deg: 0.0,
                 speed: speed(t),
                 route: RouteState::None,
-                foggy: false,
+                weather: Weather::Clear,
                 highway: is_highway(street),
             };
             guide.step(&snap).say.filter(|s| s.event == Event::Speeding).map(|s| {
@@ -619,7 +761,7 @@ fn safe_starts(ticks: &[(bool, f32, bool)]) -> Vec<u32> {
                 heading_deg: 0.0,
                 speed,
                 route: if routed { RouteState::Ready(route.clone()) } else { RouteState::None },
-                foggy: false,
+                weather: Weather::Clear,
                 highway: false,
             };
             guide.step(&snap).say.filter(|s| s.event == Event::SafeStart).map(|s| {
@@ -735,7 +877,7 @@ fn standing_car_gets_no_camera_warning() {
             heading_deg: 0.0,
             speed: 0.0,
             route: RouteState::Ready(route.clone()),
-            foggy: false,
+            weather: Weather::Clear,
             highway: false,
         };
         guide.step(&snap).say.is_some_and(|s| s.event == Event::RedLightCamera)
@@ -751,8 +893,45 @@ fn toll_route(north: bool) -> Route {
         false => shifted(build(&[leg(180.0, 1_400.0)]), 0.0, 1_400.0),
     };
     let seg = route.points.iter().position(|p| (p[1] - 700.0).abs() < 1.0).unwrap();
-    route.tolls.push(Landmark { seg, at: [-12.0, 700.0, 0.0] });
+    route.tolls.push(Toll { site: Landmark { seg, at: [-12.0, 700.0, 0.0] }, fare_won: None });
     route
+}
+
+#[test]
+fn a_toll_with_a_fare_the_voice_can_say_gets_it_at_the_booth() {
+    let mut route = toll_route(true);
+    route.tolls[0].fare_won = Some(2_500);
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::Toll), [vec![102, phrase::TOLL], vec![401, 432, 425, 402]]);
+    route.tolls[0].fare_won = Some(12_500);
+    assert_eq!(phrases(&drive(&route, &book(&[]), CITY), Event::Toll), [vec![102, phrase::TOLL]]);
+}
+
+#[test]
+fn a_rail_crossing_of_two_tracks_is_warned_once_with_its_distance() {
+    let mut route = build(&[leg(0.0, 1_400.0)]);
+    route.rail_crossings =
+        vec![Landmark { seg: 35, at: [0.0, 710.0, 0.0] }, Landmark { seg: 35, at: [0.0, 714.0, 0.0] }];
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(phrases(&said, Event::RailCrossing), [vec![102, phrase::RAIL_CROSSING]]);
+    assert!(phrases(&drive(&route, &book(&[phrase::RAIL_CROSSING]), CITY), Event::RailCrossing).is_empty());
+}
+
+#[test]
+fn the_last_rest_area_on_the_route_is_named_the_last() {
+    let mut route = build(&[leg(0.0, 2_000.0)]);
+    route.rest_areas =
+        vec![Landmark { seg: 75, at: [-15.0, 1_510.0, 0.0] }, Landmark { seg: 30, at: [-15.0, 610.0, 0.0] }];
+    let said = drive(&route, &book(&[]), CITY);
+    let rest: Vec<(Event, Vec<u16>)> = said
+        .iter()
+        .filter(|(_, s)| matches!(s.event, Event::RestArea | Event::LastRestArea))
+        .map(|(_, s)| (s.event, s.utterance.ids().to_vec()))
+        .collect();
+    assert_eq!(
+        rest,
+        [(Event::RestArea, vec![102, phrase::REST_AREA]), (Event::LastRestArea, vec![102, phrase::LAST_REST_AREA])]
+    );
 }
 
 #[test]
@@ -817,6 +996,49 @@ fn single_lane_road_or_voice_without_the_phrase_gets_no_lane_cue() {
     assert_eq!(lane_cues(&two, &book(&[phrase::RIGHT_LANES])), 0);
 }
 
+fn lane_cues(said: &[(f32, Say)]) -> Vec<(Event, Vec<u16>)> {
+    said.iter()
+        .filter(|(_, s)| matches!(s.event, Event::LaneLeft | Event::LaneRight))
+        .map(|(_, s)| (s.event, s.utterance.ids().to_vec()))
+        .collect()
+}
+
+#[test]
+fn a_lane_the_game_names_is_the_maneuvers_one_lane_cue() {
+    let mut route = build(&[lanes(leg(0.0, 1_400.0), 3), turn(-90.0, 200.0)]);
+    route.lane_numbers = vec![GivenLane { index: 70, lane: 3 }];
+    let said = drive(&route, &book(&[]), CITY);
+    assert_eq!(lane_cues(&said), [(Event::LaneRight, vec![2202])]);
+    let around: Vec<(Event, Option<u32>)> =
+        events(&said).into_iter().filter(|(e, _)| matches!(e, Event::TurnRight | Event::LaneRight)).collect();
+    assert_eq!(around[2..], [(Event::LaneRight, None), (Event::TurnRight, None)]);
+}
+
+#[test]
+fn a_named_lane_is_said_where_the_lane_count_is_unknown() {
+    let mut route = build(&[leg(0.0, 1_400.0), turn(90.0, 200.0)]);
+    route.lane_numbers = vec![GivenLane { index: 70, lane: 1 }];
+    assert_eq!(lane_cues(&drive(&route, &book(&[]), CITY)), [(Event::LaneLeft, vec![2200])]);
+}
+
+#[test]
+fn a_named_lane_belongs_to_the_maneuver_at_its_junction_group_only() {
+    // The GPS draws the crossing as two junction nodes 20 m apart; the lane is named at the first.
+    let mut route = build(&[leg(0.0, 1_380.0), turn(0.0, 20.0), turn(-90.0, 200.0)]);
+    route.lane_numbers = vec![GivenLane { index: 69, lane: 2 }, GivenLane { index: 40, lane: 1 }];
+    assert_eq!(lane_cues(&drive(&route, &book(&[]), CITY)), [(Event::LaneRight, vec![2201])]);
+}
+
+#[test]
+fn a_named_lane_the_voice_cannot_say_gets_no_lane_cue() {
+    // The game names the leftmost lane for a right turn; "오른쪽 차로" would send the car the other way.
+    let mut route = build(&[lanes(leg(0.0, 1_400.0), 3), turn(-90.0, 200.0)]);
+    route.lane_numbers = vec![GivenLane { index: 70, lane: 1 }];
+    let said = drive(&route, &book(&[2200]), CITY);
+    assert_eq!(lane_cues(&said), []);
+    assert_eq!(phrases(&said, Event::TurnRight), [vec![104, 301], vec![102, 301], vec![101, 301]]);
+}
+
 #[test]
 fn long_greeting_yields_to_a_turn_cue() {
     let route = build(&[leg(0.0, 200.0), turn(90.0, 300.0)]);
@@ -845,7 +1067,7 @@ fn greeting_drive(remaining_m: f32, greeting_ms: u32, speed: impl Fn(u32) -> f32
             heading_deg: 0.0,
             speed: speed(t),
             route: RouteState::Ready(ahead),
-            foggy: false,
+            weather: Weather::Clear,
             highway: false,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
@@ -889,12 +1111,211 @@ fn a_greeting_never_costs_the_turn_its_last_cue() {
 
 #[test]
 fn destination_cue_waits_for_a_turn_cue_about_to_come_due() {
-    // The 550 m destination stage comes due 60 m before the turn, too close to finish before its turn cue.
-    let route = build(&[leg(0.0, 600.0), turn(90.0, 490.0)]);
+    // The turn cue comes due 130 m before the turn; the 550 m destination stage 30 m earlier, too close to finish
+    // before it.
+    let route = build(&[leg(0.0, 600.0), turn(90.0, 390.0)]);
     let said = drive(&route, &book_ms(1_300, &[]), at(14.5));
     let around_turn: Vec<(Event, Option<u32>)> =
-        said.iter().filter(|(a, _)| (500.0..620.0).contains(a)).map(|(_, s)| (s.event, s.at_m)).collect();
+        said.iter().filter(|(a, _)| (400.0..620.0).contains(a)).map(|(_, s)| (s.event, s.at_m)).collect();
     assert_eq!(around_turn, [(Event::TurnLeft, None), (Event::Destination, Some(550))]);
+}
+
+#[test]
+fn the_cue_at_a_turn_starts_9_s_ahead_however_short_its_words() {
+    // GTA 6 runs spoke a bare 0.97 s "turn right" 1.7 to 1.9 s before the turn.
+    let route = build(&[leg(0.0, 1_400.0), turn(-90.0, 200.0)]);
+    let mut voice = book(&[phrase::SOON]);
+    voice.insert(phrase::TURN_RIGHT, 966);
+    for speed in [12.0, 18.6] {
+        let said = drive(&route, &voice, at(speed));
+        let (_, at_turn) = said.iter().find(|(_, s)| s.event == Event::TurnRight && s.at_m.is_none()).unwrap();
+        let lead_s = at_turn.remaining_m.unwrap() / speed;
+        assert!((8.89..=9.0).contains(&lead_s), "{speed} m/s: {lead_s:.2} s");
+    }
+}
+
+#[test]
+fn a_turn_the_game_lists_gets_no_sharp_curve_cue() {
+    let mut route = build(&[leg(0.0, 600.0), leg(-90.0, 300.0)]);
+    let curves = |r: &Route| drive(r, &book(&[]), CITY).iter().filter(|(_, s)| s.event == Event::SharpCurve).count();
+    assert_eq!(curves(&route), 1);
+    route.turns = Some(vec![given(30, TurnKind::Turn, Side::Right)]);
+    assert_eq!(curves(&route), 0);
+}
+
+/// A route straight north to (0, 200), with the car standing at its start for `ms` ms facing south, in a voice
+/// whose start cue is `start_ms` long: the times since the drive began and events said.
+fn facing_away(start_ms: u32, ms: u32) -> Vec<(u32, Event)> {
+    let route = Route {
+        dest: [0.0, 200.0, 0.0],
+        points: vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 200.0, 0.0]],
+        roads: vec![RoadPoint::default(); 3],
+        ..Route::default()
+    };
+    let mut voice = book_ms(1_000, &[]);
+    voice.insert(phrase::START, start_ms);
+    let mut guide = Guide::new(voice, limits());
+    let mut said = Vec::new();
+    for t in (0..ms).step_by(TICK_MS as usize) {
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, 0.0, 0.0],
+            heading_deg: 180.0,
+            speed: 5.0,
+            route: RouteState::Ready(route.clone()),
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
+    }
+    said
+}
+
+#[test]
+fn a_wrong_way_warning_cuts_a_long_start_cue() {
+    // From a GTA 6 run: a 13.2 s start cue played on while the car drove away from the route, and its U-turn
+    // cue went stale.
+    let said = facing_away(13_200, 10_000);
+    assert_eq!(said[0], (0, Event::Start));
+    assert!(said.iter().any(|&(t, e)| e == Event::UTurn && t < 3_000), "{said:?}");
+}
+
+#[test]
+fn a_route_the_game_moves_onto_the_next_lane_is_no_reroute() {
+    // From a GTA 6 run: on a highway the game moved the route's first points 2 to 3 m and the guide said
+    // "경로를 재탐색합니다" with the car still on it.
+    let route = build(&[leg(0.0, 1_000.0), turn(90.0, 300.0)]);
+    let mut next_lane = route.clone();
+    next_lane.points.iter_mut().for_each(|p| p[0] += 3.0);
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..30_000).step_by(TICK_MS as usize) {
+        let k = (along / STEP_M) as usize;
+        let shown = if t < 15_000 { &route } else { &next_lane };
+        let ahead = Route { points: shown.points[k..].to_vec(), roads: shown.roads[k..].to_vec(), ..shown.clone() };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, along, 0.0],
+            heading_deg: 0.0,
+            speed: 12.0,
+            route: RouteState::Ready(ahead),
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| s.event));
+        along += 12.0 * TICK_MS as f32 / 1000.0;
+    }
+    assert!(!said.contains(&Event::Recompute), "{said:?}");
+}
+
+#[test]
+fn a_turn_announced_before_a_detour_is_announced_again_after_the_reroute() {
+    // From a GTA 6 run: past the cue of a turn the car left the route, the game rerouted it back, and the turn
+    // got no cue on the way back to it. A second turn follows closely, so "이어서" names it.
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 60.0), turn(0.0, 300.0)]);
+    let back = 17;
+    let mut detour = trimmed(&route, back);
+    detour.points.splice(0..0, [[15.0, 330.0, 0.0], [7.0, 335.0, 0.0]]);
+    detour.roads.splice(0..0, [RoadPoint::default(); 2]);
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..60_000).step_by(TICK_MS as usize) {
+        let off = (30_000..33_000).contains(&t);
+        let (pos, shown) = match off {
+            true => ([15.0, 330.0, 0.0], detour.clone()),
+            false => ([0.0, along, 0.0], trimmed(&route, (along / STEP_M) as usize)),
+        };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos,
+            heading_deg: 0.0,
+            speed: 12.0,
+            route: RouteState::Ready(shown),
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
+        if !off && along < 330.0 || t >= 33_000 {
+            along += 12.0 * TICK_MS as f32 / 1000.0;
+        }
+    }
+    assert!(said.iter().any(|s| s.1 == Event::Recompute), "{said:?}");
+    for event in [Event::TurnLeft, Event::AndThenTurnRight] {
+        assert!(said.iter().any(|s| s.1 == event && s.2.is_none() && s.0 < 30_000), "{said:?}");
+        assert!(said.iter().any(|s| s.1 == event && s.2.is_none() && s.0 >= 30_000), "{said:?}");
+    }
+}
+
+#[test]
+fn a_turn_cue_is_not_repeated_when_the_game_recalculates_the_same_road() {
+    // The game may return the road with its first points moved onto the next lane.
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 300.0)]);
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..40_000).step_by(TICK_MS as usize) {
+        let mut ahead = trimmed(&route, (along / STEP_M) as usize);
+        if t >= 27_000 {
+            ahead.points[1..3].iter_mut().for_each(|p| p[0] += 3.0);
+        }
+        let shown = match t {
+            26_000..27_000 => RouteState::Calculating { dest: route.dest },
+            _ => RouteState::Ready(ahead),
+        };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, along, 0.0],
+            heading_deg: 0.0,
+            speed: 12.0,
+            route: shown,
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
+        along = (along + 12.0 * TICK_MS as f32 / 1000.0).min(330.0);
+    }
+    let turn_cues = said.iter().filter(|s| s.1 == Event::TurnLeft && s.2.is_none()).count();
+    assert_eq!(turn_cues, 1, "{said:?}");
+}
+
+#[test]
+fn a_turn_cue_cuts_a_long_recompute_cue() {
+    // From a GTA 6 run: a 9.9 s recompute cue played to its end while three left-turn cues went late.
+    let route = build(&[leg(0.0, 120.0), turn(90.0, 300.0)]);
+    let mut aside = route.clone();
+    aside.points[..route.points.len() - 1].iter_mut().for_each(|p| p[0] += 10.0);
+    let mut voice = book(&[]);
+    voice.insert(phrase::RECOMPUTE, 9_900);
+    let mut guide = Guide::new(voice, limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..14_000).step_by(TICK_MS as usize) {
+        let speed = if t < 2_000 { 0.0 } else { 12.0 };
+        let k = (along / STEP_M) as usize;
+        let shown = if t < 2_000 { &aside } else { &route };
+        let ahead = Route { points: shown.points[k..].to_vec(), roads: shown.roads[k..].to_vec(), ..shown.clone() };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, along, 0.0],
+            heading_deg: 0.0,
+            speed,
+            route: RouteState::Ready(ahead),
+            weather: Weather::Clear,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
+        along += speed * TICK_MS as f32 / 1000.0;
+    }
+    let recompute = said.iter().find(|s| s.1 == Event::Recompute).expect("recompute cue").0;
+    let turn = said.iter().find(|s| s.1 == Event::TurnLeft && s.2.is_none()).expect("turn cue").0;
+    assert!(turn < recompute + 9_900, "{said:?}");
 }
 
 #[test]
@@ -917,7 +1338,7 @@ fn start_cue_survives_a_wrong_way_warning_the_voice_cannot_say() {
             heading_deg: 180.0,
             speed: 5.0,
             route: RouteState::Ready(route.clone()),
-            foggy: false,
+            weather: Weather::Clear,
             highway: false,
         };
         said.extend(guide.step(&snap).say.map(|s| s.event));
@@ -941,29 +1362,14 @@ fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideCo
         let t = (a - cum[k]) / (cum[k + 1] - cum[k]);
         let pos: V3 = [p[k][0] + (p[k + 1][0] - p[k][0]) * t, p[k][1] + (p[k + 1][1] - p[k][1]) * t, p[k][2]];
         let heading_deg = (-(p[k + 1][0] - p[k][0])).atan2(p[k + 1][1] - p[k][1]).to_degrees();
-        let trimmed = Route {
-            dest: route.dest,
-            points: p[k..].to_vec(),
-            roads: route.roads[k..].to_vec(),
-            crossings: route
-                .crossings
-                .iter()
-                .filter(|c| c.seg >= k)
-                .map(|c| Crossing { seg: c.seg - k, ..*c })
-                .collect(),
-            signals: from_point(&route.signals, k),
-            tolls: from_point(&route.tolls, k),
-            turns: turns_from(route, k),
-            ..Route::default()
-        };
         let snap = Snapshot {
             time_ms: time,
             driving: true,
             pos,
             heading_deg,
             speed: d.speed,
-            route: if a < total { RouteState::Ready(trimmed) } else { RouteState::None },
-            foggy: d.foggy_after_m.is_some_and(|m| a >= m),
+            route: if a < total { RouteState::Ready(trimmed(route, k)) } else { RouteState::None },
+            weather: d.weather_after.filter(|&(_, m)| a >= m).map_or(Weather::Clear, |(w, _)| w),
             highway: d.highway,
         };
         if let Some(s) = guide.step(&snap).say {
@@ -985,7 +1391,7 @@ fn custom_stages_fire_longer_distance_cues_without_overstating_remaining() {
         camera_mode: CameraMode::ExplicitOnly,
     };
     let route = build(&[fast(leg(0.0, 2_500.0)), turn(90.0, 400.0)]);
-    let said: Vec<Say> = drive_with_config(&route, &book(&[]), at(18.0), config).into_iter().map(|(_, s)| s).collect();
+    let said: Vec<Say> = drive_with_config(&route, &book(&[]), CITY, config).into_iter().map(|(_, s)| s).collect();
     let turn_stages: Vec<Option<u32>> = said.iter().filter(|s| s.event == Event::ExitLeft).map(|s| s.at_m).collect();
     assert_eq!(turn_stages, [Some(2_100), Some(1_100), Some(650), Some(330), None]);
     for s in &said {
