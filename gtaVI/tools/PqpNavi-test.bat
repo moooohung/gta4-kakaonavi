@@ -23,9 +23,9 @@ rem writes PqpNavi.log beside itself: the test files go to the host's folder.
 rem   foxhound  foxhound\Foxhound.exe --play: the saved launcher.ini settings and the shader and pipeline caches built
 rem             with them. Host foxhound\victory.exe. Saves %LOCALAPPDATA%\victory\data; settings
 rem             %LOCALAPPDATA%\foxhound\launcher.ini and controls.txt, %LOCALAPPDATA%\victory\victory-settings.txt.
-rem   mandy     mandy\scripts\play-d3d12.ps1 -Game <game folder> -SeriesS -NoFrameGen: builds
+rem   mandy     mandy\scripts\play-d3d12.ps1 -Game <game folder> -Resolution 1080 -NoFrameGen: builds
 rem             mandy\d3d12\target\diag\leonida.exe, the host, when it is missing, translates the shaders and runs the
-rem             title with its lightest profile; PQPNAVI_MANDY_ARGS adds this PC's switches (-Adapter 4090 where
+rem             title with its Series X profile at 1080 lines; PQPNAVI_MANDY_ARGS adds this PC's switches (-Adapter 4090 where
 rem             Windows' default card is a virtual one). Saves and the title's settings
 rem             %LOCALAPPDATA%\Leonida\d3d12\data.
 rem   leila     leila\leila.exe opens its window, and PLAY there starts its engine, which it unpacks as
@@ -253,10 +253,11 @@ popd
 exit /b 0
 
 rem Mandy's own start; the script returns when the game ends. Its data folder is named, so it is the one backed up. A
-rem test drive needs no picture quality, and Mandy's default Series X profile with frame generation took 29-34 GB of a
-rem 32 GB PC before the card was removed; Series S without frame generation is its lightest load.
+rem test drive keeps the Series X profile the user plays, so the pipelines it records are the ones play uses, at a
+rem fixed 1080-line render height and without frame generation: the profile's default output with frame generation
+rem took 29-34 GB of a 32 GB PC before the card was removed.
 :play_mandy
-powershell -NoProfile -ExecutionPolicy Bypass -File "%LAUNCHER%" -Game "%GAME_DIR%" -Data "%MANDY_DATA%" -SeriesS -NoFrameGen %PQPNAVI_MANDY_ARGS%
+powershell -NoProfile -ExecutionPolicy Bypass -File "%LAUNCHER%" -Game "%GAME_DIR%" -Data "%MANDY_DATA%" -Resolution 1080 -NoFrameGen %PQPNAVI_MANDY_ARGS%
 set "RUN_RC=%ERRORLEVEL%"
 exit /b 0
 
