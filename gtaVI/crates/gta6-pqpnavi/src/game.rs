@@ -94,9 +94,12 @@ fn launch(token: Option<&str>, pending: Option<&str>) -> Launch {
 /// player appears it makes its probe moves, or takes the car over into the game's Auto Drive whenever the user
 /// leaves it idle (autodrive.rs); the game's own turn data logged raw; a course driven through the game's
 /// script commands (course.rs); and when after the player is first seen in a car the pad pauses the game for 8 s,
-/// even while a course holds the pad off.
+/// even while a course holds the pad off. `probe_every_ms=0` turns the probe off, and `navi=0` leaves the guide
+/// unstarted and ends the worker once the pad is done, so a run with the pad alone can be set against one with the
+/// guide as normal play runs it.
 struct TestIni {
     probe_every_ms: Option<u32>,
+    navi: bool,
     clock_scan: bool,
     trace: bool,
     voices: Option<PathBuf>,
@@ -111,6 +114,7 @@ struct TestIni {
 impl TestIni {
     const OFF: TestIni = TestIni {
         probe_every_ms: None,
+        navi: true,
         clock_scan: false,
         trace: false,
         voices: None,
@@ -128,7 +132,11 @@ impl TestIni {
             text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()))
         };
         TestIni {
-            probe_every_ms: Some(get("probe_every_ms").and_then(|v| v.parse().ok()).unwrap_or(5_000)),
+            probe_every_ms: match get("probe_every_ms").and_then(|v| v.parse().ok()) {
+                Some(0) => None,
+                every => Some(every.unwrap_or(5_000)),
+            },
+            navi: get("navi") != Some("0"),
             clock_scan: get("clock_scan") == Some("1"),
             trace: get("trace") != Some("0"),
             voices: get("voices").map(PathBuf::from),
@@ -198,6 +206,10 @@ pub fn run(module: usize) {
     let mut saves = (launched == Launch::Test).then(autosave::Watch::default);
     let (mut pause_after, mut pause_from) = (test.pause_after_ms, None::<u32>);
     while !STOP.load(Ordering::Relaxed) {
+        if !test.navi && pad == PadPhase::Done && pause_from.is_none() {
+            log!("navi=0: the pad is done; the worker ends");
+            return;
+        }
         std::thread::sleep(TICK);
         let now = clock.elapsed().as_millis() as u32;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -228,6 +240,9 @@ pub fn run(module: usize) {
             }
             if let Some(t) = &mut turns {
                 t.tick(&img, now);
+            }
+            if !test.navi {
+                return;
             }
             let Some(player) = world::player(&img) else { return };
             if player.vehicle.is_some()
