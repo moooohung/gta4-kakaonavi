@@ -56,6 +56,7 @@ struct Drive {
     heading: f32,
     limit: SpeedLimit,
     weather: Weather,
+    paused: bool,
 }
 
 impl Drive {
@@ -68,6 +69,7 @@ impl Drive {
             heading: 0.0,
             limit: SpeedLimit::City,
             weather: Weather::Clear,
+            paused: false,
         }
     }
 
@@ -82,6 +84,7 @@ impl Drive {
             weather: self.weather,
             limit: self.limit,
             key,
+            paused: self.paused,
         };
         self.log += &frame_line(&f);
         self.log.push('\n');
@@ -92,6 +95,13 @@ impl Drive {
         for _ in 0..ms / TICK_MS {
             self.line(false, 0.0);
         }
+    }
+
+    /// The game paused for `ms`, the car where it stopped.
+    fn pause(&mut self, ms: u32) {
+        self.paused = true;
+        self.wait(ms);
+        self.paused = false;
     }
 
     fn press(&mut self) {
@@ -227,6 +237,38 @@ fn highway_exit_cues_count_down_in_order_from_start_to_arrival() {
         // One place's cues start at least 12 s apart (a tick of slack for when the guide looked).
         assert!(exit.windows(2).all(|w| w[1].0 - w[0].0 >= 12_000 - TICK_MS), "{exit:?}");
     }
+}
+
+#[test]
+fn a_pause_holds_the_guide_and_on_resume_it_goes_on_as_if_no_time_had_passed() {
+    let drive = |pause_ms: u32| {
+        let (points, roads, dest) = highway_route();
+        let exit = roads.iter().position(|r| r.junction).unwrap();
+        let mut d = Drive::new(points[0]);
+        d.get_in(0x0101, true);
+        d.route(&points, &roads, dest, false);
+        // Paused while the GPS fix is still being said, with the route start due once its words end.
+        let paused = (d.t, d.t + pause_ms);
+        d.pause(pause_ms);
+        d.go(&points[..=exit], kmh(100.0));
+        d.go(&points[exit..], kmh(50.0));
+        d.wait(3_000);
+        (d.replay(), paused)
+    };
+    let (plain, _) = drive(0);
+    let (held, (from, to)) = drive(60_000);
+    let in_pause: Vec<_> = held.said.iter().chain(&held.dropped).filter(|(t, _)| (from..to).contains(t)).collect();
+    assert!(in_pause.is_empty(), "said while paused: {in_pause:?}");
+    let resumed = |r: &Replayed, shift: u32| -> Vec<(u32, Event, Option<u32>)> {
+        r.said
+            .iter()
+            .chain(&r.dropped)
+            .map(|(t, s)| (if *t >= from { t - shift } else { *t }, s.event, s.at_m))
+            .collect()
+    };
+    let plain = resumed(&plain, 0);
+    assert!(plain.iter().any(|c| c.1 == Event::Start && c.0 >= from), "{plain:?}");
+    assert_eq!(resumed(&held, 60_000), plain);
 }
 
 #[test]
@@ -479,6 +521,18 @@ fn informational_cues_leave_the_tunnel_stages_and_the_speeding_warning_their_tur
     let dropped: Vec<Event> = r.dropped.iter().map(|(_, s)| s.event).collect();
     assert!(!dropped.contains(&Event::Tunnel) && !dropped.contains(&Event::Speeding), "{dropped:?}");
     assert!(events(&r.said).contains(&Event::Speeding), "{:?}", events(&r.said));
+}
+
+#[test]
+fn the_route_start_due_while_the_game_was_paused_is_said_after_it_resumes() {
+    // From the Mandy run c3-speed-pause-k4: the game paused at gt 61964 while the GPS fix was being said, its route
+    // came meanwhile, and it resumed at gt 70333.
+    let log =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/gta6-c3-pause-k4.log")).unwrap();
+    let start = |log: &str| replay_log(log).said.iter().find(|(_, s)| s.event == Event::Start).map(|(t, _)| *t);
+    assert!(start(&log).is_some_and(|t| t >= 70_333), "{:?}", start(&log));
+    let unpaused = log.replace(" pause=1 ", " pause=0 ");
+    assert!(start(&unpaused).is_some_and(|t| t < 70_333), "{:?}", start(&unpaused));
 }
 
 /// The rows of `nodes.tsv` (a dump of the game's `nodes*.bin`) along the street 7ab93050 the way its traffic goes,

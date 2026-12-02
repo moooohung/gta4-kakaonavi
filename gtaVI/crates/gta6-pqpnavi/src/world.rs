@@ -2,7 +2,7 @@
 //! never calls into the game.
 
 use crate::mem::{self, Image};
-use crate::offsets::{path as p, ped, vehicle as veh, weather as w};
+use crate::offsets::{path as p, pause as pz, ped, vehicle as veh, weather as w};
 use pqpnavi_core::guide::{self, V3};
 
 #[derive(Clone, Debug)]
@@ -195,6 +195,25 @@ pub fn player(img: &Image) -> Option<Player> {
 /// Heading in degrees, 0 facing +y and growing counter-clockwise, of a forward vector.
 pub fn heading_deg(forward: V3) -> f32 {
     (-forward[0]).atan2(forward[1]).to_degrees()
+}
+
+/// The game's pause bytes (`offsets::pause`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pause {
+    pub timer: [u8; 2],
+    pub requests: u8,
+}
+
+impl Pause {
+    /// Paused as the game's own updates tell it: any of the bytes set.
+    pub fn paused(self) -> bool {
+        self.timer != [0, 0] || self.requests != 0
+    }
+}
+
+pub fn pause(img: &Image) -> Option<Pause> {
+    let byte = |rva| mem::read::<u8>(img.at(rva));
+    Some(Pause { timer: [byte(pz::TIMER[0])?, byte(pz::TIMER[1])?], requests: byte(pz::REQUESTS)? })
 }
 
 #[derive(Clone, Copy, Debug)]

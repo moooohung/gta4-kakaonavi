@@ -119,6 +119,7 @@ pub fn parse(text: &str) -> Result<Vec<Frame>, String> {
                         // Logs before posted limits have `hw=`, the nearest node on a freeway.
                         limit: field(line, "lim").map_or(Some(SpeedLimit::setting(flag("hw"))), limit_of)?,
                         key: flag("key"),
+                        paused: flag("pause"),
                     })
                 };
                 frames.extend(tick());

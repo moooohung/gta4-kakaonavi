@@ -17,7 +17,8 @@
 | 프록시 DLL 진입점 (`xinput1_4.dll` 또는 `winmm.dll`) | `[확인됨]` | `게임 파일` / PE import | GTA IV의 ASI 로더 대신 `xinput1_4.dll`(또는 `winmm.dll`) 프록시 DLL을 `victory.exe` 와 같은 폴더(엔진 폴더로 옮긴 뒤에는 `foxhound\`, 7.7장)에 배치하면 `victory.exe` 기동 시 자동 로드된다. 단, 본 DLL이 `game_scarlett_master.exe` 모듈 베이스를 동적으로 조회해야 한다. |
 | 전통적 GTA V / RDR2 64-bit 네이티브 해시 테이블 | `[없음]` | `natives` / `game_scarlett_master.exe` | 기존 RAGE/GTA5/RDR2 64-bit 네이티브 해시 10종(GPS·차량·날씨·플레이어 관련) 전부 미발견. 네이티브 등록 테이블/스크립트 문자열이 스트립·변형되어 있으므로 메모리 직접 읽기(read-only 포인터 추적) + 최소 설정 오버라이드를 사용한다. |
 | 해시 함수 `atStringHash` (`0x4fc2180`) | `[확인됨]` | `메모리` RVA `0x4fc2180` | `0x165d0f4` 등에서 호출되는 표준 seed-0 JOAAT 해시. |
-| 일시정지 / 메뉴 이벤트 바인딩 | `[추정]` | `메모리` RVA `0x4d64125` (`"onPause"`), `0x4d6412b` (`"onResume"`) | `"onPause"` 문자열 참조는 UI 콜백 등록(`0x4d64110`)에 존재. 프레임 루프 틱 중 실제 Pause 플래그 주소는 런타임 프로브로 확정 필요. |
+| 일시정지 / 메뉴 이벤트 바인딩 | `[추정]` | `메모리` RVA `0x4d64125` (`"onPause"`), `0x4d6412b` (`"onResume"`) | `"onPause"` 문자열 참조는 UI 콜백 등록(`0x4d64110`)에 존재. |
+| 일시정지 상태 | `[확인됨]` (7.9장) | `[0x7446278]`, `[0xABBE2E0]`, `[0xABBE2E1]` (`u8`) | `_GET_PAUSE_STATE_FLAGS`(`0x720E1FEEB8C2F549`, 핸들러 `0x3E86BE0` → `0x3EB0870`)가 읽는 바이트다. 일시정지 메뉴를 열면 `[0x7446278]` 이 `01` 이 되고 닫으면 `00` 이 된다. |
 
 ---
 
@@ -74,7 +75,7 @@
 | 엔티티 GUID & 탑승 차량 `CVehicle*` | `[확인됨]` | `[ped + 0x9C]` (`u32 guid`), `0x4dd7540(guid)` / `0x4dd7510(guid)` (`0xABBEEE8` comp `0x47`), `0x24de530` | `[comp + 0x10] & 0x20` = 탑승 중 플래그, `[comp + 0x898]` = `CVehicle*`. `0x24de530`에서 `CVehicle::IsOfType` (`0xF820AAA9` = `joaat("cvehicle")`) 확인. |
 | 엔티티 / 차량 월드 위치 (`x, y, z`) | `[확인됨]` (정적, 7.3장) / 런타임 재확인 `[대기]` | `[entity + 0x70]` (`f32 x, y, z` + `w` 자리 `i16` 두 개), `0x640C2`, `0x104E52`, 상수 `0x6159C90` = `(32, 32, 0, 0)` | `+0x70..+0x7B` 는 32 m 칸 안의 지역 좌표다. `+0x7C` (`i16`) 가 칸의 x 번호, `+0x7E` (`i16`) 가 y 번호다. 월드 위치 = `(x + 32·cx, y + 32·cy, z)`. `z` 에는 칸이 없다. 7.2장의 32 m 되감기는 이 지역 좌표만 읽은 결과였다. |
 | 차량 방향 (전방 벡터 / 헤딩) | `[확인됨]` (CPed 7.1장, CVehicle 7.2장) | `[entity + 0x40..+0x6F]` (RAGE `mat34V` 기준 `+0x50` forward 또는 `+0x40` right/`+0x50` forward) | `+0x70`이 `mat34V`의 `col3`(위치)이므로 `+0x40, +0x50, +0x60`이 기저 벡터일 가능성 높음. 런타임에서 차량 회전 시 `(right, forward, up)` 축 검증 필수. |
-| 차량 속도 벡터 / 스칼라 속력 | `[추정]` | `0x4dd12a0` -> `0x4dd1420` (컴포넌트 `0x40000`, `[0xABBDFE4]`, `[0xABBDFF0]`, `[0xABBE000]`) | 물리 콜라이더/컴포넌트 내부 오프셋 또는 위치 차분 기반 속도(fallback) 확인 필요. 1차 프로브에서 `[0xABBE000]` 경로와 `pos` 차분(또는 `CVehicle` 물리 속도 오프셋) 대조 검증. |
+| 차량 스칼라 속력 | `[확인됨]` (7.9장) | `GET_ENTITY_SPEED` (`0x5ACC207E04945AEF`, 핸들러 `0x3C0A900`) | 커넥터가 스크립트 스레드 작업으로 플레이어 ped 에 부른다. ped 가 차에 있으면 차의 속력이다(`0x2084A20` → `0xA9D6A0` → `0x350210`). 값이 2초보다 오래되면 위치 차분으로 돌아간다. 메모리에서 바로 읽는 길(`0x4E40A00` 의 물리 몸체 속도)은 실행에서 읽히지 않아 쓰지 않는다. |
 | 플레이어 소유 차 (개인 차량) 판별 | `[부분 확인 / 추정]` | GXT `"Jason's current personal vehicle"`, `"Lucia's current personal vehicle"` (`[확인됨]`); 메모리 `0x26df540`, `0x4e238f0`, `0x4da28f0`, `0x4eb37f0` | `0x4e238f0(guid)`: `ecx = guid & 0x1FFFF`, `byte[[0x7C331C8] + ecx] & 2` (`0x4da28f0`: `& 3 == 2`). 또한 `0x26df540`에서 `0x4f3a1d0(guid)` (`+0x14C0 != -1`) 및 `0x4eb37f0`(`+0x44` 핸들 배열 -> `[0xABB6918]`)가 개인 차량 슬롯 관리와 연관. 실제 Jason/Lucia 개인 차량과 탈취 차량 사이에서 `bit 1`(`& 2`) 분별 여부를 런타임 검증. |
 
 ---
@@ -681,3 +682,38 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 | `c5` | keep_right 4개와 턴 3개 → highway_enter(421 m), keep_right 2개(차로 4, 1), exit_right(1,613 m, 차로 2), keep_right, 턴 3개 | 2(턴 위) → 0 |
 
 고속도로 구간은 `c1` 이 점 44~116(891 m), `c5` 가 28~124(1,192 m)다. 주행 로그로 확인한 클래스 0 구간(7.7)과 같다. `c5` 의 고속도로 간 연결로(클래스 0, 1차로, 22.3 m/s)도 고속도로 구간에 든다.
+
+### 7.9 게임 자체 속력과 일시정지 상태 (2026-12-02)
+
+`c4b-uturn-h2` 에서 차 위치가 0.8초 멈춰 읽히자 위치 차분 속력이 0 이 되고, 멀어지는 차의 기동 안내 막음이 풀려 틀린 keep_right 가 나왔다(7.7). 일시정지는 창 포커스로만 알았다. 이번에 커넥터는 둘 다 게임에서 읽는다.
+
+**출처**: `GET_ENTITY_SPEED` 의 이름·id(`0x5ACC207E04945AEF`)·핸들러 RVA(`0x3C0A900`)는 GTA VI NativeDB from ScriptHook VI(CC BY 4.0)다. 일시정지 바이트는 ragetools/openrage `natives-gta6-merged.json` 의 `_GET_PAUSE_STATE_FLAGS`(`0x720E1FEEB8C2F549`, MIT)가 가리킨다. 코드는 가져오지 않았다.
+
+**정적 확인** (`gta6-recon disasm`, 이 빌드):
+
+- `0x3C0A900`: 다른 핸들러와 같은 모양이다. 음수 인자 수면 id 를 `+0x59` 의 `mov rcx, imm64` 로 쓴다. 인자 0·1 칸(16바이트 참조)을 `0x2084A20` 에 넘기고 `xmm0` 을 반환 칸에 쓴다. `0x2084A20` 은 참조를 엔티티로 풀고(`0x7BA630`), `0xA9D6A0` → `0x350210(entity, false)` 로 차에 탄 ped(`[+0x30] == 3`)면 그 차를 쓴다. 그 엔티티의 물리 컴포넌트(`0x50BB780([+0x9C])`, 형식 표 `0xABBF3B0` 의 `+0x66` 칸)에서 `0x4E40A00` 이 준 속도 벡터의 길이를 돌려준다. 길이 제곱이 `[0x6159BFC]` 보다 작으면 0 이다. 그래서 커넥터는 플레이어 ped 에 부르면 차의 속력을 얻는다.
+- `0x3E86BE0` → `0x3EB0870`: `0x523C910`(`movzx eax,[0xABBE2E1]`), `0x523C900`(`mov al,[0xABBE2E0]`), `0x4F7B6A0`(`[0x7446278] != 0`)을 모아 비트로 돌려준다. `[0x7446278]` 은 수준별 일시정지 요청 비트다(`0x2226990` 이 OR, `0x22269A0` 이 AND NOT). 타이머 갱신 `0x22264D0` 이 이 요청을 세고, `[0xABBE2E1]` 을 `[0x7446279]` 에서 옮기고, `[0x744627A]`/`[0x744627B]` 요청으로 `[0xABBE2E0]` 을 켜고 끈다. `[0xABBE2E0]` 은 `.text` 에서 400곳 넘게, `[0xABBE2E1]` 도 그만큼 비교된다. 날씨 갱신도 이 셋 중 하나가 서면 프레임을 건너뛴다(`gta6-natives.md` §3.2 "비 수준").
+
+**커넥터** (`main` 의 이 커밋):
+
+- 속력 (`natives.rs` `GET_ENTITY_SPEED`, `player_speed`; `game.rs` `car_speed`): `Navi::start` 가 `natives::install` 로 스크립트 스레드 훅을 건다. 매 틱 `player_speed` 가 `GET_PLAYER_PED(local)` 와 `GET_ENTITY_SPEED` 를 부르는 작업을 하나 올린다. 앞 작업이 아직 안 돌았으면 더 올리지 않는다. 틱은 기다리지 않고 마지막 값과 그 나이를 쓴다. 나이가 2초(`SPEED_GAP_MS`) 이하면 그 값이 안내의 속력이고, 아니면(훅 설치 실패, 스크립트 호출이 멎음) 위치 차분이다. 바뀔 때 `SPEED gt=… from=game|pos` 가 남는다. `T` 줄의 `spd` 는 안내가 받은 속력, `pspd` 는 위치 차분이다.
+- 일시정지 (`offsets.rs` `pause`, `world.rs` `pause`, `navi.rs` `Brain::tick`): 매 틱 세 바이트를 읽는다. 하나라도 0 이 아니면 일시정지다. 바뀔 때 `PAUSE gt=… paused=… timer=…,… requests=…` 가 남는다. 일시정지 동안 스피커 gain 은 0 이고, `Frame.paused` 를 받은 `Brain` 은 가이드를 돌리지 않는다. 가이드 시계에서 일시정지한 시간을 뺀다. 그래서 재개하면 멈춘 그 시점부터 이어 간다(기다리던 안내도 그때 나온다). `T` 줄에 `pause=` 가 붙고 재생(`replay.rs`)이 이를 읽는다.
+- 메모리에서 바로 읽는 길도 시도했다. `0x4E40A00` 의 몸체(`[[comp+8]&~0xF]+0x38`)에서 `+0x1A & 0x20` 이 꺼져 있으면 `[[+0x28]+0x80]` 를 속도로 읽는 방식이다. `c3-speed-pause-k2` 에서는 한 틱도 읽히지 않았다(`SPEED from=pos` 뿐). 그래서 넣지 않았다.
+
+**시험**: `game.rs` `the_game_speed_holds_while_the_car_place_reads_frozen_and_positions_speak_only_without_a_reading`(아래 k2 의 값), `natives.rs` `a_reading_waits_for_its_one_queued_read_and_keeps_the_last_value_read`, `tests/replay.rs` `a_pause_holds_the_guide_and_on_resume_it_goes_on_as_if_no_time_had_passed`. 마지막 시험은 GPS 연결 안내 중 60초 일시정지한 주행과 일시정지 없는 주행을 비교한다. 일시정지 동안 말한 것이 없고, 재개 뒤 안내가 시각만 60초 밀린 채 같아야 한다. 일시정지 때 `Brain` 이 가이드를 돌리면(일시정지 동안 start 와 continue_straight 가 나옴), 또 시계를 멈추지 않으면 실패하는 것을 확인했다. `the_route_start_due_while_the_game_was_paused_is_said_after_it_resumes` 는 아래 k4 의 차에 탄 뒤 16초(`tests/data/gta6-c3-pause-k4.log`, `T`·`ROUTE` 줄)를 재생한다. 시작 안내가 재개(gt 70333) 뒤 gt 71247 에 나와야 하고, `pause=1` 을 지운 같은 로그에서는 일시정지 중인 gt 62872 에 나온다.
+
+**Mandy 실행** (`PqpNavi-test.bat mandy`, 코스 3 `c3-right-turns.ini` + `pause_after_ms`, `PQPNAVI_MANDY_ARGS=-Adapter 4090`): 시험 패드는 플레이어가 처음 차에 탄 뒤(k1~k3 은 플레이어가 나타난 뒤) `pause_after_ms` 가 지나면 1초 연결만 한 다음, 0.3초 Start(일시정지) → 8초 뒤 0.3초 Start(재개) 를 누른다. 코스가 패드를 놓고 있는 동안에도 누른다.
+
+| 실행 | DLL | 결과 |
+| :--- | :--- | :--- |
+| `c3-speed-pause-k1` | `E1DD63946D29DE5D` (속력은 아직 위치 차분, `GET_ENTITY_SPEED` 는 `nspd=` 로만 기록) | 패드가 연결되자마자 누른 첫 Start 는 메뉴를 열지 않았다. 8초 뒤 Start 가 메뉴를 열었다(gt 118489 `requests=01`). 그 뒤 패드가 놓여 게임은 끝까지 일시정지였다. 이 때문에 연결 1초를 넣었다 |
+| `c3-speed-pause-k2` | `06A0DFA12F0E65A3` (속력은 위의 직접 읽기, `nspd=`) | Start gt 80577 `requests=01` → 재개 gt 88951 `00`. `GET_ENTITY_SPEED` 는 1,658틱 중 모든 틱에 값이 있었다. 차가 3 m/s 넘게 달릴 때 나이는 중앙 86 ms, p90 644 ms, 최대 1,265 ms, 위치 차분과의 차는 중앙 0.76, p90 2.20 m/s 였다. 위치가 멈춰 읽힌 곳이 셋 있었다. gt 97411~97612 에서 위치 차분은 13.38 → 6.72 → 4.36 m/s 로 떨어졌고, `GET_ENTITY_SPEED` 는 14.41 m/s(나이 70 → 271 ms)를 지켰다. gt 66395 도 같다(위치 1.27, 게임 7.33). gt 110668 은 차가 서는 중이었다. 위치는 0.03 이었고, 게임 값 2.76 은 1.2초 묵어 있었다(스크립트 호출이 뜸해짐) |
+| `c3-speed-pause-k3` | `90AFC00710245E2E` (이 커밋의 속력 경로, 일시정지는 플레이어가 나타난 뒤 기준) | 일시정지 gt 63165 `requests=01` → 재개 gt 71417 `00`. 차에 타기 전이라 걸린 안내는 없었다. `SPEED from=game` 은 차에 탄 1초 뒤(gt 100484)부터다. 게임이 14초 멎은 때(gt 184115~198224, 위치 고정, 코스 작업도 멎음)에 속력은 8.66 m/s 를 2초 지킨 뒤 위치 차분 0 으로 돌아갔다. gt 205487 의 멎음은 이 실행을 끝내려고 게임을 닫은 때다 |
+| `c3-speed-pause-k4` | `E01FB39B12C431C9` (이 커밋, `main` `582175b` 위, Mandy upstream `21843cef0` 빌드) | `pause_after_ms=0`: 차에 처음 탄 때(gt 60760, GPS 연결 안내 시작, 5,041 ms) 부터 1초 뒤 Start. 일시정지 gt 61964 `requests=01` → 재개 gt 70333 `00`. 경로는 일시정지 중 gt 62.5초쯤 계산됐다(코스 `route computed` +33.3초). 그래서 시작 안내는 GPS 연결 안내가 끝나는 때(gt 65801)에 나올 차례였다. 일시정지 동안 `CUE`·`DROP` 은 없었다. 재개 틱에 멀어진 단계들이 버려졌고(`DROP gt=70333`), 시작 안내는 gt 74188 에 나왔다. 65801 + 일시정지 8,369 ms = 74170 이니, 가이드는 멈춘 곳에서 이어 갔다. 코스는 도착 11.7 m·경로 유지 PASS 였다(안내 판정 FAIL: 기동 4개 중 2개의 마지막 안내가 4초 전보다 늦음, 틀린 안내 0). 차가 3 m/s 넘게 달린 1,768틱에서 게임 속력과 위치 차분의 차는 중앙 0.50, p90 1.40 m/s 였다. 위치가 멈춰 읽힌 곳은 0.1초짜리 셋뿐이었다(gt 75407 위치 5.95, 게임 7.90 m/s) |
+
+로딩 때(코스가 플레이어를 옮긴 뒤 등) `requests=02` 가 1~3초 켜졌다(k2 gt 49616~52332, k3 gt 49672~52294). 이때도 안내는 멈춘다.
+
+**남은 것**: 게임이 2초보다 오래 멎으면(일시정지 바이트는 꺼진 채) 속력은 위치 차분 0 으로 돌아간다. 차가 서는 동안 스크립트 호출이 뜸하면 마지막 게임 값이 최대 2초 남는다(k2 gt 110668, 2.76 m/s). 이 값은 `WRONG_WAY_MIN_SPEED`(2.0) 를 조금 넘을 수 있다. 그러면 멀어지는 차의 안내 막음이 그만큼 더 간다.
+
+**로그** (`E:\nabi\gta6-disasm\runs\suite`, SHA-256 앞 16자리, 줄 수): `c3-speed-pause-k1.log` `69DE0CEE8B679597` 2,439, `c3-speed-pause-k2.log` `CA6EA3A9A35AC2CB` 3,325, `c3-speed-pause-k3.log` `99DD04F1DCD4E369` 2,512, `c3-speed-pause-k4.log` `D90D460762AC6B22` 9,371.
+

@@ -144,6 +144,17 @@ pub mod weather {
     pub const RAIN_LEVEL: usize = 0xAB4_6204;
 }
 
+/// The bytes the game's pause check 0x3EB0870 (`_GET_PAUSE_STATE_FLAGS`, ragetools/openrage, MIT) reads; the
+/// weather update and hundreds of other updates skip their frame while any is set (docs/gta6-natives.md 3.2).
+pub mod pause {
+    /// The timer update 0x22264D0 sets the first from the requests `[0x744627A]`/`[0x744627B]` and copies the
+    /// second from `[0x7446279]`; getters 0x523C900 and 0x523C910.
+    pub const TIMER: [usize; 2] = [0xABB_E2E0, 0xABB_E2E1];
+    /// Pause requests by level, a bit each, that 0x22264D0 counts (0x2226990 sets one, 0x22269A0 clears it);
+    /// 0x4F7B6A0 tests the whole byte.
+    pub const REQUESTS: usize = 0x744_6278;
+}
+
 pub mod path {
     /// `CPathFind*` (0x1DC4D0).
     pub const FIND: usize = 0xA9E_88C0;

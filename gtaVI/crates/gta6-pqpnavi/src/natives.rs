@@ -7,7 +7,7 @@ use crate::world;
 use pqpnavi_core::guide::{V3, dist2d};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
     WAIT_OBJECT_0,
@@ -140,6 +140,12 @@ pub const GET_NEXT_WEATHER_TYPE_HASH_NAME: Command =
 /// `()` -> f32: the rain level `[weather::RAIN_LEVEL]`, through `RAIN_LEVEL_GETTER`.
 pub const GET_RAIN_LEVEL: Command =
     Command { name: "GET_RAIN_LEVEL", rva: 0x3E8_7050, id: 0x3ECF_DDB4_6CE4_A0B3, id_at: 0x49 };
+/// `(entity reference)` -> f32 m/s; 0x2084A20 resolves the entity, takes its vehicle when it is a ped in one
+/// (0xA9D6A0 -> 0x350210 with the bool false), and returns the length of the velocity 0x4E40A00 gives for its
+/// physics body (`[entity+0x9C]` through 0x50BB780), 0 below `[0x6159BFC]` squared. Name and id: GTA VI NativeDB
+/// from ScriptHook VI, CC BY 4.0.
+pub const GET_ENTITY_SPEED: Command =
+    Command { name: "GET_ENTITY_SPEED", rva: 0x3C0_A900, id: 0x5ACC_207E_0494_5AEF, id_at: 0x59 };
 
 /// The driving style the title's own drive tasks default to.
 pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
@@ -147,7 +153,8 @@ pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
 pub const SEAT_DRIVER: i32 = -1;
 pub const SEAT_ANY_FREE: i32 = -2;
 
-const COMMANDS: [Command; 27] = [
+const COMMANDS: [Command; 28] = [
+    GET_ENTITY_SPEED,
     SET_WEATHER_TYPE,
     CLEAR_WEATHER_TYPE_PERSIST,
     GET_PREV_WEATHER_TYPE_HASH_NAME,
@@ -487,15 +494,11 @@ pub fn run<T: Send + 'static>(
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(AtomicU8::new(QUEUED));
     let claim = Arc::clone(&state);
-    {
-        let mut queue = JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        queue.push(Box::new(move |t| {
-            if claim.compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                let _ = tx.send(job(t));
-            }
-        }));
-        PENDING.store(true, Ordering::Release);
-    }
+    post(Box::new(move |t| {
+        if claim.compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let _ = tx.send(job(t));
+        }
+    }));
     match rx.recv_timeout(timeout) {
         Ok(result) => Ok(result),
         Err(_) if state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
@@ -503,6 +506,52 @@ pub fn run<T: Send + 'static>(
         }
         Err(_) => rx.recv_timeout(timeout).map_err(|_| RunError::Unfinished { timeout }),
     }
+}
+
+fn post(job: Job) {
+    let mut queue = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push(job);
+    PENDING.store(true, Ordering::Release);
+}
+
+/// A value read on a script thread without waiting for it: each `take` queues the next read unless the last one
+/// queued has not run yet, and returns the latest value read and how long ago.
+struct Reading<T> {
+    queued: AtomicBool,
+    latest: Mutex<Option<(T, Instant)>>,
+}
+
+impl<T: Copy + Send + 'static> Reading<T> {
+    const fn new() -> Reading<T> {
+        Reading { queued: AtomicBool::new(false), latest: Mutex::new(None) }
+    }
+
+    /// `read` gives None when the value cannot be read; the latest value then stays.
+    fn take(&'static self, read: fn(&OnScriptThread) -> Option<T>) -> Option<(T, Duration)> {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            post(Box::new(move |t| {
+                if let Some(v) = read(t) {
+                    *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, Instant::now()));
+                }
+                self.queued.store(false, Ordering::Release);
+            }));
+        }
+        let latest = *self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        latest.map(|(v, at)| (v, at.elapsed()))
+    }
+}
+
+static PLAYER_SPEED: Reading<f32> = Reading::new();
+
+/// `GET_ENTITY_SPEED` of the local player's ped, which is its vehicle's while it sits in one: the latest reading
+/// in m/s and its age, None before the first. Jobs run only once `install` succeeded, and only when a script asks
+/// for the player ped: while the car drove in `c3-speed-pause-k2` the reading was 86 ms old at the median and
+/// 1.3 s at most, while it stood up to 6 s (evidence 7.9).
+pub fn player_speed() -> Option<(f32, Duration)> {
+    PLAYER_SPEED.take(|t| {
+        let ped = t.local_player_ped();
+        (ped != ScriptRef::default()).then(|| t.entity_speed(ped)).filter(|s| s.is_finite())
+    })
 }
 
 fn f32_slot(v: f32) -> u64 {
@@ -688,6 +737,10 @@ impl OnScriptThread {
 
     pub fn rain_level(&self) -> f32 {
         f32::from_bits(self.call(GET_RAIN_LEVEL, &mut [])[0] as u32)
+    }
+
+    pub fn entity_speed(&self, entity: ScriptRef) -> f32 {
+        f32::from_bits(self.call(GET_ENTITY_SPEED, &mut [entity.0[0], entity.0[1]])[0] as u32)
     }
 
     pub fn set_blocking_of_non_temporary_events(&self, ped: ScriptRef, block: bool) {
@@ -1427,6 +1480,31 @@ mod tests {
         release_tx.send(()).unwrap();
         script_thread.join().unwrap();
         assert_eq!(result, Err(RunError::Unfinished { timeout }));
+    }
+
+    #[test]
+    fn a_reading_waits_for_its_one_queued_read_and_keeps_the_last_value_read() {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        static READING: Reading<u32> = Reading::new();
+        static READS: AtomicU64 = AtomicU64::new(0);
+        static READABLE: AtomicBool = AtomicBool::new(true);
+        fn read(_: &OnScriptThread) -> Option<u32> {
+            READS.fetch_add(1, Ordering::SeqCst);
+            READABLE.load(Ordering::SeqCst).then_some(7)
+        }
+        assert_eq!(READING.take(read), None);
+        // Asked every tick while no script call came: still one read.
+        assert_eq!(READING.take(read), None);
+        drain();
+        assert_eq!(READS.load(Ordering::SeqCst), 1);
+        assert_eq!(READING.take(read).map(|r| r.0), Some(7));
+        READABLE.store(false, Ordering::SeqCst);
+        drain();
+        assert_eq!(READS.load(Ordering::SeqCst), 2);
+        let (value, age) = READING.take(read).unwrap();
+        assert_eq!(value, 7, "a failed read replaced the last value");
+        assert!(age < Duration::from_secs(5));
+        drain();
     }
 
     #[test]

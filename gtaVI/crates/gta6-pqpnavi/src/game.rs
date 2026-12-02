@@ -12,7 +12,7 @@ use crate::navi::{Brain, Car, Frame, frame_line, route_line};
 use crate::offsets::gps::SLOT_COUNT;
 use crate::testpad;
 use crate::world::{self, Player};
-use crate::{input, probe, profile, roads};
+use crate::{input, natives, probe, profile, roads};
 use pqpnavi_core::guide::{Phrasebook, RoadPoint, V3, Weather, cue_text, dist2d};
 use pqpnavi_core::log;
 use pqpnavi_core::settings::Settings;
@@ -30,6 +30,12 @@ const SPEED_WINDOW_MS: u32 = 400;
 const SPEED_GAP_MS: u32 = 2_000;
 /// Route nodes in regions not yet streamed in are read again at most this often.
 const ROADS_REFRESH_MS: u32 = 5_000;
+
+/// The pause probe: the pad connected and released first (the first Start of a pad that connected with it held
+/// did not open the menu, evidence 7.9), then the probe moves' pause and resume (testpad.rs), then released a
+/// moment so the resume press is taken.
+const PAUSE_PROBE_CONNECT_MS: u32 = 1_000;
+const PAUSE_PROBE_MS: u32 = PAUSE_PROBE_CONNECT_MS + 8_600;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -86,8 +92,9 @@ fn launch(token: Option<&str>, pending: Option<&str>) -> Launch {
 /// `PqpNavi.test.ini`, read only in a game the runner started: probe dumps, the search for the game's clock, a
 /// trace of every tick, the voices folder, the test pad that gets past the first screen, and when after the
 /// player appears it makes its probe moves, or takes the car over into the game's Auto Drive whenever the user
-/// leaves it idle (autodrive.rs); the game's own turn data logged raw; and a course driven through the game's
-/// script commands (course.rs).
+/// leaves it idle (autodrive.rs); the game's own turn data logged raw; a course driven through the game's
+/// script commands (course.rs); and when after the player is first seen in a car the pad pauses the game for 8 s,
+/// even while a course holds the pad off.
 struct TestIni {
     probe_every_ms: Option<u32>,
     clock_scan: bool,
@@ -95,6 +102,7 @@ struct TestIni {
     voices: Option<PathBuf>,
     pass_first_screen: bool,
     pad_probe_after_ms: Option<u32>,
+    pause_after_ms: Option<u32>,
     autodrive: bool,
     turns: bool,
     course: Option<Course>,
@@ -108,6 +116,7 @@ impl TestIni {
         voices: None,
         pass_first_screen: false,
         pad_probe_after_ms: None,
+        pause_after_ms: None,
         autodrive: false,
         turns: false,
         course: None,
@@ -125,6 +134,7 @@ impl TestIni {
             voices: get("voices").map(PathBuf::from),
             pass_first_screen: get("pass_first_screen") != Some("0"),
             pad_probe_after_ms: get("pad_probe_after_ms").and_then(|v| v.parse().ok()),
+            pause_after_ms: get("pause_after_ms").and_then(|v| v.parse().ok()),
             autodrive: get("autodrive") == Some("1"),
             turns: get("turns") == Some("1"),
             course: Course::parse(get).unwrap_or_else(|e| {
@@ -186,6 +196,7 @@ pub fn run(module: usize) {
     let mut turns = test.turns.then(probe::TurnLog::default);
     let mut course = test.course.filter(|_| course::install(&img));
     let mut saves = (launched == Launch::Test).then(autosave::Watch::default);
+    let (mut pause_after, mut pause_from) = (test.pause_after_ms, None::<u32>);
     while !STOP.load(Ordering::Relaxed) {
         std::thread::sleep(TICK);
         let now = clock.elapsed().as_millis() as u32;
@@ -193,8 +204,24 @@ pub fn run(module: usize) {
             if let Some(s) = &mut saves {
                 s.tick(&img, now);
             }
-            if pad != PadPhase::Done {
-                pad = test_pad(&img, pad, &mut drive, now);
+            match pause_from.and_then(|from| now.checked_sub(from)) {
+                Some(t) if t < PAUSE_PROBE_MS => {
+                    let (name, held) = t
+                        .checked_sub(PAUSE_PROBE_CONNECT_MS)
+                        .and_then(testpad::probe_moves)
+                        .unwrap_or((None, testpad::RELEASED));
+                    if let Some(n) = name {
+                        log!("TESTPAD gt={now} move={n}");
+                    }
+                    testpad::set(Some(held));
+                }
+                Some(_) => {
+                    testpad::set(None);
+                    pause_from = None;
+                    log!("TESTPAD gt={now} pause probe done; pad disconnected");
+                }
+                None if pad != PadPhase::Done => pad = test_pad(&img, pad, &mut drive, now),
+                None => {}
             }
             if let Some(p) = &mut probe {
                 p.tick(&img, now);
@@ -203,11 +230,16 @@ pub fn run(module: usize) {
                 t.tick(&img, now);
             }
             let Some(player) = world::player(&img) else { return };
+            if player.vehicle.is_some()
+                && let Some(after) = pause_after.take()
+            {
+                pause_from = Some(now + after);
+            }
             if let Some(c) = course.take() {
                 course::start(img.clone(), c, &STOP);
             }
             navi.get_or_insert_with(|| {
-                Navi::start(&dir.join("PqpNavi.ini"), &voices, test.trace, launched == Launch::Test)
+                Navi::start(&img, &dir.join("PqpNavi.ini"), &voices, test.trace, launched == Launch::Test)
             })
             .tick(&img, &player, now);
         }));
@@ -324,7 +356,37 @@ fn key_down(vk: i32) -> bool {
     (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
 }
 
-/// The car's speed from its recent positions (the speed field in `CVehicle` is not located yet).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpeedFrom {
+    Game,
+    Positions,
+}
+
+impl SpeedFrom {
+    fn word(self) -> &'static str {
+        match self {
+            SpeedFrom::Game => "game",
+            SpeedFrom::Positions => "pos",
+        }
+    }
+}
+
+/// How old the game's own speed reading may be and still be the car's speed. The reading is taken in a script
+/// call (natives.rs), so it stops when the game stops: through a stall like the 0.8 s one of `c4b-uturn-h2` the
+/// last reading is the speed the car had. Scripts also stop asking for the player ped for 10 s and more while the
+/// car stands (evidence 7.7); past this age the speed comes from the car's positions.
+const GAME_SPEED_MAX_AGE: Duration = Duration::from_millis(SPEED_GAP_MS as u64);
+
+/// The car's speed: the game's `GET_ENTITY_SPEED` reading (m/s, and its age) while it is fresh enough, else
+/// `moved`, the speed from the car's positions.
+fn car_speed(game: Option<(f32, Duration)>, moved: f32) -> (f32, SpeedFrom) {
+    match game {
+        Some((speed, age)) if age <= GAME_SPEED_MAX_AGE => (speed, SpeedFrom::Game),
+        _ => (moved, SpeedFrom::Positions),
+    }
+}
+
+/// The car's speed from its recent positions, for when the game's own reading is missing or stale.
 #[derive(Default)]
 struct Motion {
     samples: VecDeque<(u32, V3)>,
@@ -395,12 +457,19 @@ struct Navi {
     /// The guide is heard: the game window is in front, or this is a test run, which runs behind the user's work.
     focused: bool,
     speak_unfocused: bool,
+    /// The game's pause bytes as last read; None while unreadable.
+    pause: Option<world::Pause>,
     trace: bool,
     car_seen: Option<(u32, Option<bool>)>,
+    speed_from: Option<SpeedFrom>,
 }
 
 impl Navi {
-    fn start(ini: &Path, voices_dir: &Path, trace: bool, speak_unfocused: bool) -> Navi {
+    fn start(img: &Image, ini: &Path, voices_dir: &Path, trace: bool, speak_unfocused: bool) -> Navi {
+        match natives::install(img) {
+            Ok(()) => log!("NATIVES installed; the car's speed is the game's GET_ENTITY_SPEED"),
+            Err(e) => log!("NATIVES not installed ({e}); the car's speed comes from its positions"),
+        }
         let speaker = Speaker::open().inspect_err(|e| log!("audio: no output device: {e}")).ok();
         let settings = Settings::load(ini);
         let installed = voice::list(voices_dir);
@@ -422,13 +491,19 @@ impl Navi {
             picked: None,
             focused: true,
             speak_unfocused,
+            pause: None,
             trace,
             car_seen: None,
+            speed_from: None,
         }
     }
 
+    fn paused(&self) -> bool {
+        self.pause.is_some_and(world::Pause::paused)
+    }
+
     fn gain(&self) -> f32 {
-        if self.focused { self.settings.gain() } else { 0.0 }
+        if self.focused && !self.paused() { self.settings.gain() } else { 0.0 }
     }
 
     fn play(&self, voice: &str, u: &navpack::Utterance) {
@@ -440,12 +515,27 @@ impl Navi {
     fn tick(&mut self, img: &Image, player: &Player, now: u32) {
         let focused = game_focused();
         let heard = focused || self.speak_unfocused;
-        if heard != self.focused {
-            self.focused = heard;
+        let pause = world::pause(img);
+        if heard != self.focused || pause != self.pause {
+            if heard != self.focused {
+                log!("FOCUS gt={now} focused={heard}");
+            }
+            if pause != self.pause {
+                match pause {
+                    Some(p) => log!(
+                        "PAUSE gt={now} paused={} timer={:02X},{:02X} requests={:02X}",
+                        p.paused() as u8,
+                        p.timer[0],
+                        p.timer[1],
+                        p.requests
+                    ),
+                    None => log!("PAUSE gt={now} unreadable"),
+                }
+            }
+            (self.focused, self.pause) = (heard, pause);
             if let Some(s) = &self.speaker {
                 s.set_volume(self.gain());
             }
-            log!("FOCUS gt={now} focused={heard}");
         }
         let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal));
         if seen != self.car_seen {
@@ -460,11 +550,19 @@ impl Navi {
 
         let pos = player.vehicle.as_ref().map_or(player.pos, |v| v.pos);
         let car = player.vehicle.as_ref().map(|v| Car { guid: v.guid, personal: v.personal });
-        let (heading_deg, speed) = match &player.vehicle {
-            Some(v) => (world::heading_deg(v.axes[1]), self.motion.speed(now, pos)),
+        let (heading_deg, speed, moved) = match &player.vehicle {
+            Some(v) => {
+                let moved = self.motion.speed(now, pos);
+                let (speed, from) = car_speed(natives::player_speed(), moved);
+                if self.speed_from != Some(from) {
+                    log!("SPEED gt={now} from={}", from.word());
+                    self.speed_from = Some(from);
+                }
+                (world::heading_deg(v.axes[1]), speed, moved)
+            }
             None => {
                 self.motion = Motion::default();
-                (0.0, 0.0)
+                (0.0, 0.0, 0.0)
             }
         };
 
@@ -527,9 +625,10 @@ impl Navi {
             weather: world::weather(img).map_or(Weather::Clear, |w| w.kind()),
             limit: roads::limit_at(img, pos),
             key: focused && key_down(self.settings.switch_key),
+            paused: self.paused(),
         };
         if self.trace {
-            log!("{}", frame_line(&frame));
+            log!("{} pspd={moved:.2}", frame_line(&frame));
         }
 
         let (voices, installed, effects) = (&mut self.voices, &self.installed, &self.effects);
@@ -594,6 +693,15 @@ mod tests {
             assert!(!pad_gated(phase, false), "no course, yet the pad is held off");
         }
         assert!(!pad_gated(first_screen, true), "the first screen could never be passed with a course set");
+    }
+
+    #[test]
+    fn the_game_speed_holds_while_the_car_place_reads_frozen_and_positions_speak_only_without_a_reading() {
+        // c3-speed-pause-k2 gt 97612: the place read the same for 0.2 s, the positions gave 6.72 m/s, and the
+        // game's reading, 271 ms old, 14.41 m/s.
+        assert_eq!(car_speed(Some((14.41, Duration::from_millis(271))), 6.72), (14.41, SpeedFrom::Game));
+        assert_eq!(car_speed(Some((14.41, Duration::from_millis(2_500))), 4.1), (4.1, SpeedFrom::Positions));
+        assert_eq!(car_speed(None, 4.1), (4.1, SpeedFrom::Positions));
     }
 
     #[test]

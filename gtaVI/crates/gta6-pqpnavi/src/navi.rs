@@ -34,6 +34,8 @@ pub struct Frame {
     pub limit: SpeedLimit,
     /// The voice switch key is down.
     pub key: bool,
+    /// The game is paused.
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +71,10 @@ pub struct Brain {
     voice: Option<String>,
     key_was_down: bool,
     random: fn(usize) -> usize,
+    /// While the game is paused the guide holds: it is not stepped, and its clock leaves the paused time out, so
+    /// on resume it goes on where it stopped.
+    paused_since: Option<u32>,
+    paused_ms: u32,
 }
 
 /// Loads a voice's phrasebook (with the shared effects); None when it does not load.
@@ -87,6 +93,8 @@ impl Brain {
             voice: None,
             key_was_down: false,
             random,
+            paused_since: None,
+            paused_ms: 0,
         }
     }
 
@@ -154,6 +162,15 @@ impl Brain {
 
     pub fn tick(&mut self, f: &Frame, load: &mut Load) -> Out {
         let mut out = Out::default();
+        if f.paused {
+            self.paused_since.get_or_insert(f.time_ms);
+            self.key_was_down = f.key;
+            return out;
+        }
+        if let Some(since) = self.paused_since.take() {
+            self.paused_ms = self.paused_ms.wrapping_add(f.time_ms.wrapping_sub(since));
+        }
+        let now = f.time_ms.wrapping_sub(self.paused_ms);
         if let Some(car) = f.car.filter(|c| c.personal == Some(true)) {
             self.cars.note_owned(car.guid);
         }
@@ -176,11 +193,11 @@ impl Brain {
             }
         }
         if f.key && !self.key_was_down {
-            self.next_voice(f.time_ms, load, &mut out);
+            self.next_voice(now, load, &mut out);
         }
         self.key_was_down = f.key;
         let step = self.guide.step(&Snapshot {
-            time_ms: f.time_ms,
+            time_ms: now,
             driving: f.car.is_some(),
             pos: f.pos,
             heading_deg: f.heading_deg,
@@ -256,7 +273,7 @@ pub fn frame_line(f: &Frame) -> String {
     };
     let car = f.car.map_or("0".to_owned(), |c| format!("{:08X} own={}", c.guid, own(&c)));
     format!(
-        "T gt={} car={car} pos={} hdg={:.1} spd={:.2} fog={} rain={} lim={} key={}",
+        "T gt={} car={car} pos={} hdg={:.1} spd={:.2} fog={} rain={} lim={} key={} pause={}",
         f.time_ms,
         v3_text(f.pos),
         f.heading_deg,
@@ -264,7 +281,8 @@ pub fn frame_line(f: &Frame) -> String {
         (f.weather == Weather::Fog) as u8,
         (f.weather == Weather::Rain) as u8,
         limit_text(f.limit),
-        f.key as u8
+        f.key as u8,
+        f.paused as u8
     )
 }
 
