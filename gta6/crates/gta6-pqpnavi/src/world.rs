@@ -204,6 +204,8 @@ pub struct Weather {
     pub lerp: f32,
     /// Fog and rain of the prev and the next entry.
     pub entries: [[f32; 2]; 2],
+    /// The game's rain level `[RAIN_LEVEL]`, above 0 while rain falls.
+    pub rain_level: f32,
 }
 
 impl Weather {
@@ -242,6 +244,7 @@ pub fn weather(img: &Image) -> Option<Weather> {
         next: mem::read(entry(next))?,
         lerp,
         entries: [params(prev)?, params(next)?],
+        rain_level: mem::read(img.at(w::RAIN_LEVEL))?,
     })
 }
 
@@ -413,7 +416,9 @@ mod tests {
     #[test]
     fn fog_and_rain_come_from_the_entry_the_game_reads_in_either_direction_of_a_change() {
         use guide::Weather::{Clear, Fog, Rain};
-        let kind = |from: [f32; 2], to: [f32; 2], lerp| Weather { prev: 0, next: 0, lerp, entries: [from, to] }.kind();
+        let kind = |from: [f32; 2], to: [f32; 2], lerp| {
+            Weather { prev: 0, next: 0, lerp, entries: [from, to], rain_level: 0.0 }.kind()
+        };
         let (clear, rain) = ([0.0, 0.0], [0.0, 0.01]);
         assert_eq!(kind(clear, rain, 0.5), Clear);
         assert_eq!(kind(clear, rain, 0.51), Rain);

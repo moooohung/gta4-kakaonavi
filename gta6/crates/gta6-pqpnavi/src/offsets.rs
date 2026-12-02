@@ -138,6 +138,10 @@ pub mod weather {
     /// 0.5), else `[PREV]`: fog above `FOGGY` (the same 0.5) is fog, else rain above `RAINY` (`vxorps`, 0.0) is rain.
     pub const SELECT_NEXT: f32 = 0.5;
     pub const RAINY: f32 = 0.0;
+    /// f32, what `GET_RAIN_LEVEL` returns. The weather update 0xB0C990 sets it every frame through 0x2371230 from
+    /// the rain GPU effect: 0 unless the effect's density multiplier times its density is above 0, so it follows
+    /// the precipitation modifiers' `gpu_fx_density`/`gpu_fx_heaviness`, not the weather entry's `RAIN`.
+    pub const RAIN_LEVEL: usize = 0xAB4_6204;
 }
 
 pub mod path {

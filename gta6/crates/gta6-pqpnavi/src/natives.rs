@@ -137,6 +137,9 @@ pub const GET_PREV_WEATHER_TYPE_HASH_NAME: Command =
 /// `()` -> u32: the hash of weather table entry `NEXT` (0x3EB0CF0).
 pub const GET_NEXT_WEATHER_TYPE_HASH_NAME: Command =
     Command { name: "GET_NEXT_WEATHER_TYPE_HASH_NAME", rva: 0x3E8_6810, id: 0x09D5_557C_AEFD_E2C9, id_at: 0x3F };
+/// `()` -> f32: the rain level `[weather::RAIN_LEVEL]`, through `RAIN_LEVEL_GETTER`.
+pub const GET_RAIN_LEVEL: Command =
+    Command { name: "GET_RAIN_LEVEL", rva: 0x3E8_7050, id: 0x3ECF_DDB4_6CE4_A0B3, id_at: 0x49 };
 
 /// The driving style the title's own drive tasks default to.
 pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
@@ -144,11 +147,12 @@ pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
 pub const SEAT_DRIVER: i32 = -1;
 pub const SEAT_ANY_FREE: i32 = -2;
 
-const COMMANDS: [Command; 26] = [
+const COMMANDS: [Command; 27] = [
     SET_WEATHER_TYPE,
     CLEAR_WEATHER_TYPE_PERSIST,
     GET_PREV_WEATHER_TYPE_HASH_NAME,
     GET_NEXT_WEATHER_TYPE_HASH_NAME,
+    GET_RAIN_LEVEL,
     SET_PED_CAN_BE_DRAGGED_OUT,
     SET_EVERYONE_IGNORE_PLAYER,
     SET_POLICE_IGNORE_PLAYER,
@@ -422,6 +426,7 @@ pub fn install(image: &Image) -> Result<(), String> {
             for c in COMMANDS {
                 verify(image, c)?;
             }
+            verify_code(image, RAIN_LEVEL_GETTER)?;
             let site = image.at(HOOK.rva);
             let mut prologue = [0u8; 14];
             if !mem::read_bytes(site, &mut prologue) || prologue != HOOK_PROLOGUE {
@@ -681,6 +686,10 @@ impl OnScriptThread {
         ]
     }
 
+    pub fn rain_level(&self) -> f32 {
+        f32::from_bits(self.call(GET_RAIN_LEVEL, &mut [])[0] as u32)
+    }
+
     pub fn set_blocking_of_non_temporary_events(&self, ped: ScriptRef, block: bool) {
         self.call(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &mut [ped.0[0], ped.0[1], u64::from(block)]);
     }
@@ -803,6 +812,11 @@ const CREATE_VEHICLE_REQUEST: Code = Code {
 /// `(entity*, ScriptRef* out, 2)`: the script reference handlers return for an entity.
 const MAKE_SCRIPT_REF: Code =
     Code { name: "MakeScriptRef", rva: 0x2A_6520, prologue: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38] };
+
+/// `GET_RAIN_LEVEL`'s getter, `vmovss xmm0,[rip+0x79BC0DC]; ret`: the displacement pins `weather::RAIN_LEVEL`,
+/// which `world::weather` reads without calling the game.
+const RAIN_LEVEL_GETTER: Code =
+    Code { name: "GetRainLevel", rva: 0x318_A120, prologue: &[0xC5, 0xFA, 0x10, 0x05, 0xDC, 0xC0, 0x9B, 0x07, 0xC3] };
 
 fn verify_code(image: &Image, c: Code) -> Result<(), String> {
     let mut found = vec![0u8; c.prologue.len()];
