@@ -44,6 +44,8 @@ pub struct Course {
     pub drive: bool,
     /// The drive task's cruise speed, m/s.
     pub speed: f32,
+    /// The drive tasks' driving-style bit set.
+    pub style: u32,
     /// The model name of the car to spawn for the drive, instead of the car the player last drove.
     pub spawn: Option<String>,
     /// Where the car is spawned and its heading in degrees; else on the road nearest the player.
@@ -131,7 +133,8 @@ fn numbers<const N: usize>(text: &str) -> Option<[f32; N]> {
 
 impl Course {
     /// The course in `PqpNavi.test.ini`, read through `get`: `teleport=car` or `teleport=x,y,z[,heading]`,
-    /// `waypoint=x,y,z`, `drive=0|1` (1 needs a waypoint), `drive_speed=m/s`, `spawn=<model name>` (needs
+    /// `waypoint=x,y,z`, `drive=0|1` (1 needs a waypoint), `drive_speed=m/s`, `drive_style=<bit set>` (decimal or
+    /// `0x` hex; the title's own default without it), `spawn=<model name>` (needs
     /// `drive=1`; not with `teleport=car`), `spawn_at=x,y,z,heading` (needs `spawn`; not with `teleport`),
     /// `weather=<weather type name>`. None when it has none of these; an error for any value that is not one of
     /// these, numbers included that are not finite.
@@ -162,6 +165,14 @@ impl Course {
             Some(v) => {
                 finite(v).filter(|s| *s > 0.0).ok_or_else(|| format!("drive_speed={v}: not a finite speed above 0"))?
             }
+        };
+        let style = match get("drive_style") {
+            None => DEFAULT_DRIVING_STYLE,
+            Some(v) => match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            }
+            .ok_or_else(|| format!("drive_style={v}: not a 32-bit number, decimal or 0x hex"))?,
         };
         let spawn = match get("spawn") {
             None => None,
@@ -198,6 +209,7 @@ impl Course {
             waypoint,
             drive,
             speed,
+            style,
             spawn,
             spawn_at,
             weather,
@@ -1028,7 +1040,7 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
         dist2d(route.points[0], car_now),
         off_route(&route.points, car_now).map_or("?".to_owned(), |d| format!("{d:.1}"))
     );
-    drive(img, clock, (ped, car, guid), car_now, to, course.speed)
+    drive(img, clock, (ped, car, guid), car_now, to, (course.speed, course.style))
 }
 
 /// GPS slot 0's route to `to` as it stands, in driving order.
@@ -1042,12 +1054,13 @@ fn route_to(img: &Image, to: V3) -> Option<Slot> {
 /// arrives, stalls twice, the player stops driving it or `DRIVE_LIMIT` passes, aiming the task anew as the car
 /// goes, measuring each second how far it keeps from that route as it stands then, and logging when the game
 /// computes the route anew. Logs the arrival and on-route verdicts; true when both pass. `who` is the ped and car
-/// references and the car's guid; `from` is where the car stands.
-fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3, to: V3, speed: f32) -> bool {
+/// references and the car's guid; `from` is where the car stands; `how` the cruise speed (m/s) and driving style.
+fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3, to: V3, how: (f32, u32)) -> bool {
     let (ped, car, guid) = who;
+    let (speed, style) = how;
     let drive_to = |target: V3| {
         let task = move |t: &OnScriptThread| {
-            t.task_vehicle_drive_to_coord(ped, car, target, speed, DEFAULT_DRIVING_STYLE, ARRIVE_M);
+            t.task_vehicle_drive_to_coord(ped, car, target, speed, style, ARRIVE_M);
         };
         clock.job("drive", task)
     };
@@ -1060,7 +1073,7 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
         Err(e) => Err(format!("the drive task failed: {e}")),
         Ok(()) => {
             log!(
-                "COURSE {} called: TASK_VEHICLE_DRIVE_TO_COORD to {} at {speed} m/s, {:.0} m from the car, along the route to {}",
+                "COURSE {} called: TASK_VEHICLE_DRIVE_TO_COORD to {} at {speed} m/s, style {style:#X}, {:.0} m from the car, along the route to {}",
                 clock.at(),
                 v3(aimed),
                 dist2d(aimed, from),
@@ -1160,7 +1173,7 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
                 wandered = true;
                 samples.clear();
                 let wander = move |t: &OnScriptThread| {
-                    t.task_vehicle_drive_wander(ped, car, speed, DEFAULT_DRIVING_STYLE);
+                    t.task_vehicle_drive_wander(ped, car, speed, style);
                 };
                 match clock.job("wander", wander) {
                     Ok(()) => log!(
@@ -1223,11 +1236,17 @@ mod tests {
                 waypoint: Some([-2410.9, -5637.8, 2.4]),
                 drive: true,
                 speed: 12.0,
+                style: DEFAULT_DRIVING_STYLE,
                 spawn: None,
                 spawn_at: None,
                 weather: None,
             }))
         );
+        for (ini, style) in
+            [("drive_style=0x100007", 0x10_0007), ("drive_style=0X104083", 0x10_4083), ("drive_style=786469", 786_469)]
+        {
+            assert_eq!(parse(&format!("waypoint=1,2,3\ndrive=1\n{ini}")).map(|c| c.map(|c| c.style)), Ok(Some(style)));
+        }
         assert_eq!(
             parse("spawn=yosemite\nwaypoint=1,2,3\ndrive=1").map(|c| c.and_then(|c| c.spawn)),
             Ok(Some("yosemite".to_owned()))
@@ -1268,6 +1287,11 @@ mod tests {
             "waypoint=1,2,3\ndrive_speed=0",
             "waypoint=1,2,3\ndrive_speed=inf",
             "waypoint=1,2,3\ndrive_speed=NaN",
+            "waypoint=1,2,3\ndrive=1\ndrive_style=",
+            "waypoint=1,2,3\ndrive=1\ndrive_style=0x",
+            "waypoint=1,2,3\ndrive=1\ndrive_style=-1",
+            "waypoint=1,2,3\ndrive=1\ndrive_style=0x100000000",
+            "waypoint=1,2,3\ndrive=1\ndrive_style=fast",
             "waypoint=1,2,3\ndrive=1\nspawn=",
             "waypoint=1,2,3\ndrive=1\nspawn=yose mite",
             "waypoint=1,2,3\ndrive=1\nspawn=../x",
