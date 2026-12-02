@@ -417,31 +417,47 @@ fn side_taken(roads: &JunctionGeometry, event: Event, pass: &Pass) -> Option<f32
 
 fn direction(event: Event) -> Option<f32> {
     match event {
-        Event::TurnLeft | Event::KeepLeft | Event::ExitLeft => Some(1.0),
-        Event::TurnRight | Event::KeepRight | Event::ExitRight => Some(-1.0),
+        Event::TurnLeft | Event::KeepLeft | Event::ExitLeft | Event::StraightLeft => Some(1.0),
+        Event::TurnRight | Event::KeepRight | Event::ExitRight | Event::StraightRight => Some(-1.0),
         _ => None,
     }
 }
 
-fn is_maneuver(event: Event) -> bool {
-    direction(event).is_some() || event == Event::UTurn
+/// The side (+1 left, -1 right) a cue sends the car to: its event's, or the road its fork phrase names where the
+/// road forks before a tunnel, overpass or underpass.
+fn side(say: &Say) -> Option<f32> {
+    use navpack::phrase::{AND_THEN, OVERPASS_FORK, TUNNEL_FORK, UNDERPASS_FORK};
+    let fork = |id: u16| {
+        let at = [TUNNEL_FORK, OVERPASS_FORK, UNDERPASS_FORK].iter().find_map(|f| f.iter().position(|&p| p == id))?;
+        Some(if at < 2 { 1.0 } else { -1.0 })
+    };
+    direction(say.event).or_else(|| say.utterance.phrases().take_while(|&id| id != AND_THEN).find_map(fork))
+}
+
+fn is_maneuver(say: &Say) -> bool {
+    side(say).is_some() || say.event == Event::UTurn
 }
 
 /// The cues `said` names, each on its own: a cue, and the maneuver it names after its own ("이어서") as a cue at
-/// that maneuver's place said at the same time.
+/// that maneuver's place said at the same time, with the words that name it.
 fn named(said: &[Said]) -> Vec<Said> {
     said.iter()
         .flat_map(|s| {
-            let then = s.say.then.map(|n| Said {
-                say: Say {
-                    event: n.event,
-                    at_m: None,
-                    remaining_m: Some(n.remaining_m),
-                    node: Some(n.node),
-                    then: None,
-                    ..s.say
-                },
-                ..*s
+            let then = s.say.then.map(|n| {
+                let words: Vec<u16> =
+                    s.say.utterance.phrases().skip_while(|&id| id != navpack::phrase::AND_THEN).skip(1).collect();
+                Said {
+                    say: Say {
+                        event: n.event,
+                        at_m: None,
+                        remaining_m: Some(n.remaining_m),
+                        node: Some(n.node),
+                        then: None,
+                        utterance: Utterance::from_ids(&words),
+                        ..s.say
+                    },
+                    ..*s
+                }
             });
             [Some(*s), then].into_iter().flatten()
         })
@@ -506,13 +522,13 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
     let mut r = Report::default();
 
     for w in said.windows(2) {
-        let (first, next) = (w[0].say.event, w[1].say.event);
-        let guidance = |e: Event| is_maneuver(e) || e == Event::HighwayEnter;
+        let (first, next) = (&w[0].say, &w[1].say);
+        let guidance = |s: &Say| is_maneuver(s) || s.event == Event::HighwayEnter;
         // A maneuver cue plays to its end; the guide cuts any other cue for one, and the arrival for a new route.
-        let cuts_greeting = match first {
-            Event::Arrive => guidance(next) || next == Event::Start,
+        let cuts_greeting = match first.event {
+            Event::Arrive => guidance(next) || next.event == Event::Start,
             _ if guidance(first) => false,
-            _ => guidance(next) || next == Event::Arrive,
+            _ => guidance(next) || next.event == Event::Arrive,
         };
         let cut_by_preview = session.previews.iter().any(|&t| t >= w[0].time_ms && t <= w[1].time_ms);
         if w[1].time_ms < w[0].time_ms + w[0].say.duration_ms && !cuts_greeting && !cut_by_preview {
@@ -547,8 +563,7 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
         {
             let starts: Vec<&&Said> = run_said.iter().filter(|s| s.say.event == Event::Start).collect();
             // The start cue gives way to guidance that is due as soon as the route appears, or is left out.
-            let busy_at_once =
-                run_said.iter().any(|s| is_maneuver(s.say.event) && s.time_ms <= first.snap.time_ms + 8_000);
+            let busy_at_once = run_said.iter().any(|s| is_maneuver(&s.say) && s.time_ms <= first.snap.time_ms + 8_000);
             let ok = match starts.as_slice() {
                 [] => busy_at_once,
                 [s] => s.time_ms <= first.snap.time_ms + 8_000 || busy_at_once,
@@ -580,8 +595,10 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
         }
 
         for s in &run_said {
+            // A fork cue into a tunnel, overpass or underpass is the maneuver at the fork.
+            let context = is_context(s.say.event) && !is_maneuver(&s.say);
             // A context's last stage cue said with "잠시 후" stays due below its window.
-            let open_below = is_context(s.say.event) && s.say.utterance.ids().contains(&navpack::phrase::SOON);
+            let open_below = context && s.say.utterance.ids().contains(&navpack::phrase::SOON);
             if let (Some(m), Some(rem)) = (s.say.at_m, s.say.remaining_m)
                 && (rem > m as f32 + 1.0 || (rem < m as f32 * 0.7 - 1.0 && !open_below))
             {
@@ -592,7 +609,7 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
             {
                 r.fail(format!("{}: says {named} m with {rem:.0} m left", fmt_say(s)));
             }
-            if let Some(node) = s.say.node.filter(|_| is_context(s.say.event)) {
+            if let Some(node) = s.say.node.filter(|_| context) {
                 let from = ticks.iter().position(|t| t.snap.time_ms >= s.time_ms).unwrap_or(ticks.len());
                 match pass(&ticks, from, node) {
                     None => r.lines.push(format!("    car never reached {:.1},{:.1}", node[0], node[1])),
@@ -611,7 +628,7 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
                 }
                 continue;
             }
-            let Some(node) = s.say.node.filter(|_| is_maneuver(s.say.event)) else { continue };
+            let Some(node) = s.say.node.filter(|_| is_maneuver(&s.say)) else { continue };
             let Some(route) = route_at(&ticks, s.time_ms) else { continue };
             let (_, before_m, mut after_m) = turn_group(route, node);
             if s.say.event == Event::UTurn {
@@ -639,7 +656,7 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
                 p.time_ms - s.time_ms
             ));
             // None when the side the car took cannot be told.
-            let ok = match (s.say.event, direction(s.say.event), recorded_roads(route, node)) {
+            let ok = match (s.say.event, side(&s.say), recorded_roads(route, node)) {
                 (Event::UTurn, ..) => Some(p.turn_deg.abs() >= UTURN_MATCH_DEG),
                 // The way the car turned, or the way it ended up facing after a loop ramp.
                 (Event::TurnLeft | Event::TurnRight, Some(sign), _) => {
@@ -737,7 +754,7 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
             let announced = run_said.iter().any(|s| {
                 s.time_ms <= p.time_ms
                     && s.say.node.is_some_and(|n| group.iter().any(|g| dist2d(n, *g) < 3.0))
-                    && (direction(s.say.event).is_some_and(|d| [turn, wrap(turn)].iter().any(|t| d * t > 0.0))
+                    && (side(&s.say).is_some_and(|d| [turn, wrap(turn)].iter().any(|t| d * t > 0.0))
                         || (s.say.event == Event::UTurn && turn.abs() >= UTURN_MATCH_DEG))
             });
             if !announced {

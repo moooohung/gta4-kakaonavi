@@ -641,8 +641,8 @@ mod tests {
         Slot { state: 3, points: POINTS.to_vec(), flags: vec![2; 3], ..Slot::default() }
     }
 
-    /// North to a junction at 0,100, then the route's road 10 degrees right and another road 40 degrees right,
-    /// with or without the area of the other road loaded.
+    /// North to a junction at 0,100, then the route's road 10 degrees right and another road 40 degrees right (so
+    /// the route keeps straight on the left branch), with or without the area of the other road loaded.
     fn fork(loaded: bool) -> Roads {
         let points = [[0.0, 0.0], [0.0, 100.0], [8.682, 149.240], [32.139, 138.302]];
         let mut nodes = network(&points, &[(0, 1, 0x02, 0x02), (1, 2, 0x02, 0x02), (1, 3, 0x02, 0x02)]);
@@ -668,7 +668,7 @@ mod tests {
         route.update(&fork_slot(), 1, 1_000, || fork(false), &english());
         assert_eq!(events(&fork_slot(), &route.roads), []);
         route.update(&fork_slot(), 1, 1_000 + ROADS_REFRESH_MS, || fork(true), &english());
-        assert_eq!(events(&fork_slot(), &route.roads), [Event::KeepLeft]);
+        assert_eq!(events(&fork_slot(), &route.roads), [Event::StraightLeft]);
         route.update(&fork_slot(), 1, 60_000, unread, &english());
     }
 
@@ -678,7 +678,7 @@ mod tests {
         route.update(&fork_slot(), 1, 1_000, || fork(true), &english());
         let lines = RouteLog::default().lines(&[fork_slot()], Some(0), &route.roads);
         let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
-        assert_eq!(events(&logged.slot, &logged.roads), [Event::KeepLeft]);
+        assert_eq!(events(&logged.slot, &logged.roads), [Event::StraightLeft]);
         assert_eq!(logged.roads.junctions, route.roads.junctions);
     }
 
@@ -702,6 +702,6 @@ mod tests {
         route.update(&fork_slot(), 1, 1_000 + ROADS_REFRESH_MS, || fork(true), &english());
         let lines = log.lines(&[fork_slot()], Some(0), &route.roads);
         let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
-        assert_eq!(events(&logged.slot, &logged.roads), [Event::KeepLeft]);
+        assert_eq!(events(&logged.slot, &logged.roads), [Event::StraightLeft]);
     }
 }

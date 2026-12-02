@@ -9,7 +9,7 @@
 //! - 0x8E57C0 queues a phrase (14 entries of token, delay, flag) on the GPS speech entity; tokens index the
 //!   name table at 0x1032FE8. It only copies the phrase into the entity, and both callers ignore its result.
 
-use crate::mem;
+use crate::{marks, mem};
 use pqpnavi_core::guide::{
     Crossing, Junctions, Landmark, RoadPoint, Route, RouteState, SpeedLimit, Toll, V3, dist2d, is_highway,
 };
@@ -113,7 +113,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &SlotRoads) -> RouteState {
                     }
                 })
                 .collect();
-            RouteState::Ready(Route {
+            let route = Route {
                 dest: s.dest,
                 points: s.points.clone(),
                 roads: points,
@@ -124,7 +124,8 @@ pub fn route_state(slot: Option<&Slot>, roads: &SlotRoads) -> RouteState {
                 rail_crossings: roads.rails.clone(),
                 junctions: roads.junctions.clone(),
                 ..Route::default()
-            })
+            };
+            RouteState::Ready(Route { given: marks::given(&route), ..route })
         }
         Some(s) => RouteState::Calculating { dest: s.dest },
         None => RouteState::None,

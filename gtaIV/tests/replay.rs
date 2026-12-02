@@ -141,6 +141,38 @@ fn sparse_voice_says_bare_maneuvers_at_the_turn_and_skips_what_it_cannot_say() {
     assert!(said.iter().filter(|s| s.say.at_m.is_some()).all(|s| s.say.utterance.distance_m().is_some()));
 }
 
+/// The fork phrases the recorded drives' road data proves, each with the crossing it is said for:
+/// - "왼쪽 직진입니다" at Munsee Ave (session-1796193929, a crossing of two nodes 11 m apart from 999.0,102.5): a
+///   road splits off 55° to the right and the route carries on at 2°.
+/// - "왼쪽 지하차도로 진입하세요" at 1128.4,-335.2 (sessions 1796112557 and 1796113736, run 4): the route bends 30°
+///   left there, and its branch dips from 17.2 m to 8.8 m under a road at 19.5 m 110 m on, with no junction
+///   between. Run 1 drives the same crossing the other way and stays level, so it gets no fork phrase.
+const FORKS: [(u16, [f32; 2]); 2] = [(333, [999.0, 102.5]), (350, [1128.4, -335.2])];
+
+#[test]
+fn fork_phrases_are_said_where_the_roads_prove_the_fork_and_nowhere_else() {
+    let said = all_said(Path::new(env!("CARGO_MANIFEST_DIR")), "snd_default_woman_kor");
+    // The roads beside or into a tunnel, overpass or underpass, and the branches kept straight on.
+    let fork = |p: &&u16| matches!(**p, 309 | 311 | 333 | 334 | 341..=353);
+    let mut heard = Vec::new();
+    for s in &said {
+        let phrases: Vec<u16> = s.say.utterance.phrases().collect();
+        // The words after "이어서" name the next maneuver, at its own place.
+        let split = phrases.iter().position(|&p| p == phrase::AND_THEN).unwrap_or(phrases.len());
+        let (own, then) = phrases.split_at(split);
+        for (words, node) in [(own, s.say.node), (then, s.say.then.map(|t| t.node))] {
+            heard.extend(words.iter().filter(fork).map(|&p| (p, node.unwrap())));
+        }
+    }
+    for &(p, node) in &heard {
+        let place = FORKS.iter().find(|(want, at)| *want == p && (at[0] - node[0]).hypot(at[1] - node[1]) < 12.0);
+        assert!(place.is_some(), "phrase {p} said for {node:?}");
+    }
+    for (p, at) in FORKS {
+        assert!(heard.iter().any(|h| h.0 == p), "phrase {p} not said for {at:?}");
+    }
+}
+
 #[test]
 fn road_data_cues_are_said_by_voices_with_their_phrases_only() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

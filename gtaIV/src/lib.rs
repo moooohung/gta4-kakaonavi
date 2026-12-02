@@ -3,6 +3,7 @@
 
 mod autotest;
 mod gps;
+mod marks;
 mod mem;
 mod natives;
 mod navi;
