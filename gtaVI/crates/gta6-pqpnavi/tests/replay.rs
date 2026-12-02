@@ -1055,6 +1055,33 @@ fn the_route_through_the_ma_mar_toll_plaza_hears_400_before_it() {
 }
 
 #[test]
+fn a_route_over_the_track_round_the_corner_of_the_sr120_junction_crosses_it_where_it_meets_the_track() {
+    // The route the game drew in the Mandy run rail-sr120-south after the car had gone west over the track: east
+    // over it again and round the junction at (74.0, 4189.1) to the south, its corner point 32 m from that junction's
+    // node and 14 m from a track node.
+    let points: Vec<V3> = vec![
+        [22.70, 4165.38, 3.20],
+        [28.60, 4165.99, 3.15],
+        [50.92, 4164.36, 3.08],
+        [67.45, 4150.34, 3.01],
+        [70.16, 4141.18, 2.96],
+        [72.87, 4132.02, 2.92],
+        [76.52, 4120.16, 2.86],
+        [80.86, 4106.56, 2.77],
+    ];
+    let mut g = graph("nodes-rail-junction.tsv");
+    let matched = roads::match_route(&mut g, &points);
+    let map = map::read(&points, &matched, &mut g);
+    // Where the segment from point 1 to point 2 meets the track's link from (33.99, 4178.16) to (37.28, 4163.33).
+    let rails: Vec<(usize, [f32; 2])> = map.rails.iter().map(|r| (r.seg, [r.at[0], r.at[1]])).collect();
+    assert!(
+        matches!(rails[..], [(1, at)] if (at[0] - 36.82).hypot(at[1] - 4165.39) < 0.1),
+        "{rails:?} from {:?}",
+        matched.iter().map(|n| n.as_ref().map(|n| n.addr)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn the_game_s_turns_around_a_roundabout_are_its_exit_cue_and_no_cues_of_their_own() {
     let mut g = graph("nodes-roundabout-oval.tsv");
     let nodes = gps_route(&g, 0x009b_088b, 0x035f_088b);

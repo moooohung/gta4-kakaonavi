@@ -256,7 +256,9 @@ pub fn read(points: &[V3], nodes: &[Option<Node>], g: &mut impl Graph) -> RouteM
             map.crossings.push(c);
         }
     }
-    for run in runs(nodes) {
+    let runs = runs(nodes);
+    map.rails = level_crossings(points, &runs, g);
+    for run in runs {
         // A route that starts on a ring, the game having dropped the points behind the car, names no roundabout.
         if let Some((_, last)) = around(g, &run, 0) {
             map.rings.push(Ring { first: run[0].point, last: run[last + 1].point - 1 });
@@ -280,25 +282,39 @@ pub fn read(points: &[V3], nodes: &[Option<Node>], g: &mut impl Graph) -> RouteM
             }
         }
         map.zones.extend(floods(points, &run, &ramps));
-        map.rails.extend(level_crossings(points, &run, g));
     }
     map.zones.sort_by_key(|z| z.index);
     map
 }
 
-/// Where the route along `run` crosses a railway at its level. The game flags a node at each end of a link that
+/// Where the route along `runs` crosses a railway at its level. The game flags a node at each end of a link that
 /// crosses a track (`NODE_RAIL_CROSSING`), up to 42 m from the track where the node is a junction: along the route
 /// either side of each flagged node, the first place it crosses a track link at its height, or the flagged node
 /// itself where no track node lies near (a railway the road graph does not draw). A route through a flagged
-/// junction that crosses no track there gets none.
-fn level_crossings(points: &[V3], run: &[Step], g: &mut impl Graph) -> Vec<Landmark> {
+/// junction that crosses no track there gets none. A flagged junction whose corner the GPS cuts too far from it for
+/// a point to match it lies between two runs, each end linked to it.
+fn level_crossings(points: &[V3], runs: &[Vec<Step>], g: &mut impl Graph) -> Vec<Landmark> {
+    let flagged = |n: &Node| n.flags & p::NODE_RAIL_CROSSING != 0;
+    let mut ranges: Vec<(usize, usize, usize, V3)> = Vec::new();
+    for run in runs {
+        for (k, s) in run.iter().enumerate().filter(|(_, s)| flagged(&s.node)) {
+            let (from, to) = (run[k.saturating_sub(1)].point, run.get(k + 1).map_or(s.point, |n| n.point));
+            ranges.push((from, to, s.point, s.node.pos));
+        }
+    }
+    for w in runs.windows(2) {
+        let (a, b) = (&w[0][w[0].len() - 1], &w[1][0]);
+        if let Some(j) = ways(g, &a.node).into_iter().find(|j| flagged(j) && way(j, b.node.addr).is_some()) {
+            ranges.push((a.point, b.point, a.point, j.pos));
+        }
+    }
+    ranges.sort_by_key(|r| r.0);
     // Point ranges around flagged nodes, joined where they overlap, with the first flagged node of each.
     let mut around: Vec<(usize, usize, usize, V3)> = Vec::new();
-    for (k, s) in run.iter().enumerate().filter(|(_, s)| s.node.flags & p::NODE_RAIL_CROSSING != 0) {
-        let (from, to) = (run[k.saturating_sub(1)].point, run.get(k + 1).map_or(s.point, |n| n.point));
+    for r in ranges {
         match around.last_mut() {
-            Some(r) if from <= r.1 => r.1 = to,
-            _ => around.push((from, to, s.point, s.node.pos)),
+            Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+            _ => around.push(r),
         }
     }
     let mut out = Vec::new();

@@ -23,14 +23,14 @@ pub fn car_node(n: &Node) -> bool {
 }
 
 /// The node of `nodes` a route point at `at` lies on, when `prev` (read with its links) is the node of the point
-/// before. Of the car nodes within `MATCH_M` in plan view and `MATCH_DZ_M` in height, the nearest, if it is
-/// `prev` or `prev` leads to it; else the nearest `prev` leads to, if any. Where the GPS cuts a junction's
+/// before. Of the car nodes off the railway within `MATCH_M` in plan view and `MATCH_DZ_M` in height, the nearest,
+/// if it is `prev` or `prev` leads to it; else the nearest `prev` leads to, if any. Where the GPS cuts a junction's
 /// corner, the point between the roads in and out so lands on the junction the route passes rather than on the
 /// road beyond it, which `prev` does not lead to.
 pub fn next_node<'a>(nodes: impl IntoIterator<Item = &'a Node>, at: V3, prev: Option<&Node>) -> Option<&'a Node> {
     let reach: Vec<(f32, &Node)> = nodes
         .into_iter()
-        .filter(|n| car_node(n) && (n.pos[2] - at[2]).abs() <= MATCH_DZ_M)
+        .filter(|n| car_node(n) && n.class != p::RAIL_CLASS && (n.pos[2] - at[2]).abs() <= MATCH_DZ_M)
         .map(|n| (dist2d(n.pos, at), n))
         .filter(|&(d, _)| d <= MATCH_M)
         .collect();
