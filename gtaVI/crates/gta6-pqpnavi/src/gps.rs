@@ -1,6 +1,7 @@
 //! The game's four GPS route slots (slot 0 is the player's waypoint), and its own GPS voice, muted while
 //! PqpNavi speaks.
 
+use crate::map::RouteMap;
 use crate::mem::{self, Image};
 use crate::offsets::gps as o;
 use pqpnavi_core::guide::{GivenTurn, RoadPoint, Route, RouteState, Side, TurnKind, V3, dist2d};
@@ -100,10 +101,11 @@ pub fn pick_slot(slots: &[Slot]) -> Option<usize> {
     slots.iter().position(Slot::ready).or_else(|| slots.iter().position(Slot::has_dest))
 }
 
-/// The route of the oriented `slot` (with `roads` along its points) as the guide wants it, from the car on:
-/// points behind the car's nearest segment are passed, and so are the game's turns at them. A slot without a
-/// turn table, or whose table could not be read, leaves the guide to read turns from the route's shape.
-pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], pos: V3) -> RouteState {
+/// The route of the oriented `slot` (with `roads` along its points and `map` of them) as the guide wants it, from
+/// the car on: points behind the car's nearest segment are passed, and so are the game's turns and what the map
+/// shows at them. A slot without a turn table, or whose table could not be read, leaves the guide to read turns from
+/// the route's shape.
+pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], map: &RouteMap, pos: V3) -> RouteState {
     let Some(s) = slot.filter(|s| s.has_dest()) else { return RouteState::None };
     if !s.ready() {
         return RouteState::Calculating { dest: s.dest };
@@ -115,11 +117,16 @@ pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], pos: V3) -> RouteSt
             segment_dist(points[a], points[a + 1], pos).total_cmp(&segment_dist(points[b], points[b + 1], pos))
         })
         .unwrap_or(0);
+    let RouteMap { given, lanes, zones, crossings } = map.from_point(nearest);
     RouteState::Ready(Route {
         dest: s.dest,
         points: points.split_off(nearest),
         roads: roads.split_off(nearest),
         turns: s.turns.as_ref().filter(|t| !t.is_empty()).map(|t| t.iter().filter_map(|t| t.given(nearest)).collect()),
+        given,
+        lanes,
+        zones,
+        crossings,
         ..Route::default()
     })
 }
@@ -265,7 +272,9 @@ mod tests {
         for (points, reversed) in [(forward, false), (backward, true)] {
             let mut s = slot(&points, [0.0, 310.0, 0.0]);
             assert_eq!(s.orient(), reversed);
-            let RouteState::Ready(r) = route_state(Some(&s), &roads, [1.0, 150.0, 0.0]) else { panic!("not ready") };
+            let RouteState::Ready(r) = route_state(Some(&s), &roads, &RouteMap::default(), [1.0, 150.0, 0.0]) else {
+                panic!("not ready")
+            };
             assert_eq!(r.points, forward[1..]);
             assert_eq!(r.roads.iter().map(|r| r.lanes).collect::<Vec<_>>(), [1, 2, 3]);
         }
@@ -286,7 +295,9 @@ mod tests {
             ]),
             ..slot(&points, [0.0, 510.0, 0.0])
         };
-        let RouteState::Ready(r) = route_state(Some(&s), &[], [1.0, 350.0, 0.0]) else { panic!("not ready") };
+        let RouteState::Ready(r) = route_state(Some(&s), &[], &RouteMap::default(), [1.0, 350.0, 0.0]) else {
+            panic!("not ready")
+        };
         // The car is past point 3: the left turn listed at point 1 has its junction at point 2, behind it; the
         // right turn listed at point 3 has its junction at point 4, next.
         assert_eq!(r.turns, Some(vec![GivenTurn { index: 1, kind: TurnKind::Turn, side: Side::Right }]));
@@ -297,23 +308,31 @@ mod tests {
         reversed.points.reverse();
         let junctions = [reversed.points[2], reversed.points[3]];
         reversed.orient();
-        let RouteState::Ready(r) = route_state(Some(&reversed), &[], [1.0, 50.0, 0.0]) else { panic!("not ready") };
+        let RouteState::Ready(r) = route_state(Some(&reversed), &[], &RouteMap::default(), [1.0, 50.0, 0.0]) else {
+            panic!("not ready")
+        };
         let at: Vec<V3> = r.turns.unwrap().iter().map(|t| r.points[t.index]).collect();
         assert_eq!(at, junctions);
         // A junction flipped onto the first point stays there.
         let mut first = Slot { turns: Some(vec![turn(4, 2, 5, 2)]), ..s.clone() };
         first.points.reverse();
         first.orient();
-        let RouteState::Ready(r) = route_state(Some(&first), &[], [1.0, 50.0, 0.0]) else { panic!("not ready") };
+        let RouteState::Ready(r) = route_state(Some(&first), &[], &RouteMap::default(), [1.0, 50.0, 0.0]) else {
+            panic!("not ready")
+        };
         assert_eq!(r.turns, Some(vec![GivenTurn { index: 0, kind: TurnKind::Turn, side: Side::Left }]));
         // An invalid entry stays invalid wherever its junction flips to.
         let mut invalid = Slot { turns: Some(vec![turn(4, 0, 5, 2)]), ..s.clone() };
         invalid.points.reverse();
         invalid.orient();
-        let RouteState::Ready(r) = route_state(Some(&invalid), &[], [1.0, 50.0, 0.0]) else { panic!("not ready") };
+        let RouteState::Ready(r) = route_state(Some(&invalid), &[], &RouteMap::default(), [1.0, 50.0, 0.0]) else {
+            panic!("not ready")
+        };
         assert_eq!(r.turns, Some(vec![]));
         // Without a turn table the guide reads turns from the route's shape.
-        let RouteState::Ready(r) = route_state(Some(&slot(&points, [0.0, 510.0, 0.0])), &[], [0.0; 3]) else {
+        let RouteState::Ready(r) =
+            route_state(Some(&slot(&points, [0.0, 510.0, 0.0])), &[], &RouteMap::default(), [0.0; 3])
+        else {
             panic!("not ready")
         };
         assert_eq!(r.turns, None);
@@ -369,7 +388,9 @@ mod tests {
             let unreadable = slot_in_memory(&points, 3, table);
             let s = read_slot_at(unreadable.as_ptr() as usize).unwrap();
             assert_eq!((s.points.len(), s.turns.clone()), (3, None));
-            let RouteState::Ready(r) = route_state(Some(&s), &[], [0.0; 3]) else { panic!("the route was dropped") };
+            let RouteState::Ready(r) = route_state(Some(&s), &[], &RouteMap::default(), [0.0; 3]) else {
+                panic!("the route was dropped")
+            };
             assert_eq!((r.points.len(), r.turns), (3, None));
         }
     }
@@ -377,10 +398,13 @@ mod tests {
     #[test]
     fn a_slot_without_points_or_still_calculating_is_calculating_and_an_empty_one_is_none() {
         let dest = [5.0, 5.0, 0.0];
-        assert_eq!(route_state(Some(&slot(&[], dest)), &[], dest), RouteState::Calculating { dest });
+        assert_eq!(
+            route_state(Some(&slot(&[], dest)), &[], &RouteMap::default(), dest),
+            RouteState::Calculating { dest }
+        );
         let calculating = Slot { calc: o::CALCULATING, ..slot(&[[0.0; 3], [1.0, 0.0, 0.0]], dest) };
-        assert_eq!(route_state(Some(&calculating), &[], dest), RouteState::Calculating { dest });
-        assert_eq!(route_state(Some(&Slot::default()), &[], dest), RouteState::None);
+        assert_eq!(route_state(Some(&calculating), &[], &RouteMap::default(), dest), RouteState::Calculating { dest });
+        assert_eq!(route_state(Some(&Slot::default()), &[], &RouteMap::default(), dest), RouteState::None);
         assert_eq!(pick_slot(&[Slot::default(), slot(&[], dest), slot(&[[0.0; 3], [1.0, 0.0, 0.0]], dest)]), Some(2));
     }
 }

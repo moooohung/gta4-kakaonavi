@@ -4,16 +4,18 @@
 //! audio is needed.
 
 use gta6_pqpnavi::gps::Slot;
+use gta6_pqpnavi::map::{self, RouteMap, Table};
 use gta6_pqpnavi::navi::{Car, Frame, frame_line, route_line};
 use gta6_pqpnavi::profile;
 use gta6_pqpnavi::replay::{Replayed, parse, replay};
 use gta6_pqpnavi::roads::{self, Link, Node};
 use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
-    DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Limits, Phrasebook, RoadPoint, RouteState, SpeedLimit,
-    V3, Weather, dist2d,
+    Clock, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Fork, Lane, Limits, Maneuver, Phrasebook,
+    RoadPoint, RouteState, Side, SpeedLimit, Structure, V3, Weather, Zone, dist2d,
 };
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
 /// The app's 뽀로로 voice, the default voice of the player's own cars.
@@ -115,6 +117,11 @@ impl Drive {
     /// Sets GPS slot 0 to a route along `points` to `dest`, with `roads` at each point; no points while the
     /// game calculates it.
     fn route(&mut self, points: &[V3], roads: &[RoadPoint], dest: V3, calculating: bool) {
+        self.mapped_route(points, roads, &RouteMap::default(), dest, calculating);
+    }
+
+    /// `route`, with what the map shows of it.
+    fn mapped_route(&mut self, points: &[V3], roads: &[RoadPoint], map: &RouteMap, dest: V3, calculating: bool) {
         let slot = Slot {
             state: 1,
             active: 1,
@@ -123,12 +130,12 @@ impl Drive {
             points: points.to_vec(),
             ..Slot::default()
         };
-        self.log += &route_line(0, &slot, &[], roads, false);
+        self.log += &route_line(0, &slot, &[], roads, map, false);
         self.log.push('\n');
     }
 
     fn clear_route(&mut self) {
-        self.log += &route_line(0, &Slot::default(), &[], &[], false);
+        self.log += &route_line(0, &Slot::default(), &[], &[], &RouteMap::default(), false);
         self.log.push('\n');
     }
 
@@ -480,11 +487,17 @@ fn index_of(nodes: &[Node], addr: u32) -> usize {
 /// Drives `nodes` at `speed` with the game's route along them to the last, its roads read from the nodes, moving
 /// off once 뽀로로's 15.75 s greeting has played.
 fn street_drive(nodes: &[Node], speed: f32) -> (Drive, Replayed) {
+    mapped_drive(nodes, &RouteMap::default(), Weather::Clear, speed)
+}
+
+/// `street_drive` with `map` of the route, in `weather`.
+fn mapped_drive(nodes: &[Node], map: &RouteMap, weather: Weather, speed: f32) -> (Drive, Replayed) {
     let points: Vec<V3> = nodes.iter().map(|n| n.pos).collect();
     let matched: Vec<Option<Node>> = nodes.iter().cloned().map(Some).collect();
     let mut d = Drive::new(points[0]);
+    d.weather = weather;
     d.get_in(0x0404, true);
-    d.route(&points, &roads::road_points(&matched), *points.last().unwrap(), false);
+    d.mapped_route(&points, &roads::road_points(&matched), map, *points.last().unwrap(), false);
     d.wait(17_000);
     d.go(&points, speed);
     d.wait(3_000);
@@ -532,6 +545,271 @@ fn off_the_route_the_posted_limit_of_the_nearest_node_holds() {
     let forty = SpeedLimit::Posted(17.875);
     assert_eq!(speeding(&free_drive(kmh(50.0), forty)), []);
     assert!(!speeding(&free_drive(kmh(70.0), forty)).is_empty());
+}
+
+/// The rows of `tests/data/<file>`, cut from `nodes.tsv` along routes and around them, as a road graph.
+fn graph(file: &str) -> Table {
+    Table::parse(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(file)).unwrap())
+        .unwrap()
+}
+
+/// A link the game's traffic does not take (`offsets::path::LINK_BLOCKED`).
+const LINK_BLOCKED: u32 = 4;
+
+/// The route the GPS draws from node `from` to node `to`: the shortest drive along the links cars take.
+fn gps_route(t: &Table, from: u32, to: u32) -> Vec<Node> {
+    let mut best: HashMap<u32, (f32, u32)> = HashMap::from([(from, (0.0, from))]);
+    let mut open = BinaryHeap::from([Reverse((0u32, from))]);
+    while let Some(Reverse((cost, addr))) = open.pop() {
+        let cost = f32::from_bits(cost);
+        if addr == to {
+            break;
+        }
+        if cost > best[&addr].0 {
+            continue;
+        }
+        let n = t.get(addr).unwrap();
+        for l in n.links.iter().filter(|l| l.lanes_forward > 0 && l.flags & LINK_BLOCKED == 0) {
+            let Some(m) = t.get(l.to).filter(|m| roads::car_node(m)) else { continue };
+            let c = cost + dist2d(n.pos, m.pos);
+            if best.get(&m.addr).is_none_or(|b| c < b.0) {
+                best.insert(m.addr, (c, addr));
+                open.push(Reverse((c.to_bits(), m.addr)));
+            }
+        }
+    }
+    let mut route = vec![to];
+    while route[route.len() - 1] != from {
+        route.push(best[&route[route.len() - 1]].1);
+    }
+    route.iter().rev().map(|a| t.get(*a).unwrap().clone()).collect()
+}
+
+/// A route of the GPS through places the road graph shows, and what the map names at each.
+struct Mapped {
+    file: &'static str,
+    from: u32,
+    to: u32,
+    given: Vec<([f32; 2], Maneuver, Option<Lane>)>,
+    zones: Vec<([f32; 2], Zone)>,
+    /// Where the route goes over (true) or under another road, as the guide reads the crossings.
+    structures: Vec<([f32; 2], bool)>,
+    weather: Weather,
+}
+
+fn clock(h: u8) -> Clock {
+    Clock::new(h).unwrap()
+}
+
+/// Routes through each kind of place the map names, cut from `nodes.tsv` with the roads around them.
+fn mapped_routes() -> Vec<Mapped> {
+    let at = |file, from, to| Mapped {
+        file,
+        from,
+        to,
+        given: Vec::new(),
+        zones: Vec::new(),
+        structures: Vec::new(),
+        weather: Weather::Clear,
+    };
+    vec![
+        // On a freeway, the route keeps right onto another freeway's street where its own goes on as a carriageway;
+        // further on, the other road out of a fork climbs over a road. Lanes drop before and after.
+        Mapped {
+            given: vec![
+                ([-941.8, 867.0], Maneuver::HighwayChange(Side::Right), None),
+                ([-986.2, 753.8], Maneuver::Fork(Structure::Overpass, Fork::Beside(Side::Right)), None),
+            ],
+            zones: vec![([-883.1, 1174.8], Zone::Narrows), ([-1177.6, 553.7], Zone::Narrows)],
+            ..at("nodes-freeway-change.tsv", 0x01f3_09f4, 0x0054_09b7)
+        },
+        // The road forks at (-1957.3, -889.7), one road into a tunnel: the route passes beside it, or takes it.
+        Mapped {
+            given: vec![([-1957.3, -889.7], Maneuver::Fork(Structure::Tunnel, Fork::Beside(Side::Left)), None)],
+            zones: vec![([-1933.4, -891.9], Zone::Narrows), ([-1833.8, -686.8], Zone::Narrows)],
+            ..at("nodes-tunnel-fork.tsv", 0x017e_0901, 0x0459_0902)
+        },
+        Mapped {
+            given: vec![([-1957.3, -889.7], Maneuver::Fork(Structure::Tunnel, Fork::Into(Side::Right)), None)],
+            ..at("nodes-tunnel-fork.tsv", 0x017e_0901, 0x009d_0902)
+        },
+        // A roundabout entered at (-1160.8, -1509.5), left by its first exit and by its second.
+        Mapped {
+            given: vec![([-1160.8, -1509.5], Maneuver::Roundabout(clock(2)), Some(Lane::Exit(1)))],
+            ..at("nodes-roundabout.tsv", 0x049b_088b, 0x038e_08c7)
+        },
+        Mapped {
+            given: vec![([-1160.8, -1509.5], Maneuver::Roundabout(clock(11)), Some(Lane::Exit(2)))],
+            ..at("nodes-roundabout.tsv", 0x024b_088c, 0x0271_08c7)
+        },
+        // The road splits around an island at (-2004.8, -764.4) and joins again at its next junction.
+        Mapped {
+            given: vec![([-2004.8, -764.4], Maneuver::JoinAfterBranch, None)],
+            ..at("nodes-split-rejoin.tsv", 0x03ec_0902, 0x0238_0902)
+        },
+        // At (-242.4, 2003.2) the road forks: one road dips under another, the route takes it, then passes beneath
+        // a road; or the route keeps beside it and forks again where the other road climbs over one.
+        Mapped {
+            given: vec![([-242.4, 2003.2], Maneuver::Fork(Structure::Underpass, Fork::Into(Side::Left)), None)],
+            ..at("nodes-underpass-fork.tsv", 0x0354_0a31, 0x0486_0a30)
+        },
+        Mapped {
+            given: vec![
+                ([-242.4, 2003.2], Maneuver::Fork(Structure::Underpass, Fork::Beside(Side::Right)), None),
+                ([-340.9, 2031.9], Maneuver::Fork(Structure::Overpass, Fork::Beside(Side::Left)), None),
+            ],
+            ..at("nodes-underpass-fork.tsv", 0x0354_0a31, 0x045b_0a31)
+        },
+        // Roads the route climbs over, and one it dips under, with no fork by them.
+        Mapped { structures: vec![([-3049.1, 925.0], true)], ..at("nodes-over-under.tsv", 0x0313_09b4, 0x0036_09f0) },
+        Mapped { structures: vec![([-948.3, 459.0], false)], ..at("nodes-over-under.tsv", 0x0398_097c, 0x04fa_09b8) },
+        // The street of the x = 339 tunnel, under the sea from (535.0, -634.0), in rain.
+        Mapped {
+            zones: vec![([535.0, -634.0], Zone::FloodsInRain)],
+            weather: Weather::Rain,
+            ..at("nodes-x339-tunnel-area.tsv", 0x0013_0907, 0x0168_097e)
+        },
+    ]
+}
+
+/// Within a metre of `at` in plan view.
+fn near(p: V3, at: [f32; 2]) -> bool {
+    (p[0] - at[0]).hypot(p[1] - at[1]) <= 1.0
+}
+
+#[test]
+fn the_map_names_each_place_its_nodes_show_on_the_route_and_no_other() {
+    for m in mapped_routes() {
+        let mut g = graph(m.file);
+        let nodes = gps_route(&g, m.from, m.to);
+        let points: Vec<V3> = nodes.iter().map(|n| n.pos).collect();
+        let matched: Vec<Option<Node>> = nodes.iter().cloned().map(Some).collect();
+        let map = map::read(&points, &matched, &mut g);
+        let place = |i: usize| [points[i][0], points[i][1]];
+        let given: Vec<_> = map
+            .given
+            .iter()
+            .map(|g| {
+                let lane = map.lanes.iter().find(|l| l.index == g.index).map(|l| l.lane);
+                (place(g.index), g.maneuver, lane)
+            })
+            .collect();
+        let zones: Vec<_> = map.zones.iter().map(|z| (place(z.index), z.zone)).collect();
+        assert_eq!(map.lanes.len(), given.iter().filter(|g| g.2.is_some()).count(), "{}: {:?}", m.file, map.lanes);
+        let same = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.1;
+        assert!(
+            given.len() == m.given.len()
+                && given.iter().zip(&m.given).all(|(a, b)| same(a.0, b.0) && (a.1, a.2) == (b.1, b.2)),
+            "{} {:08x}: {given:?}",
+            m.file,
+            m.to
+        );
+        assert!(
+            zones.len() == m.zones.len() && zones.iter().zip(&m.zones).all(|(a, b)| same(a.0, b.0) && a.1 == b.1),
+            "{} {:08x}: {zones:?}",
+            m.file,
+            m.to
+        );
+    }
+}
+
+#[test]
+fn the_places_the_map_names_are_announced_there_and_nowhere_else() {
+    for m in mapped_routes() {
+        let mut g = graph(m.file);
+        let nodes = gps_route(&g, m.from, m.to);
+        let points: Vec<V3> = nodes.iter().map(|n| n.pos).collect();
+        let matched: Vec<Option<Node>> = nodes.iter().cloned().map(Some).collect();
+        let map = map::read(&points, &matched, &mut g);
+        let (_, r) = mapped_drive(&nodes, &map, m.weather, 15.0);
+        let mut places: Vec<([f32; 2], Event, Option<u16>)> = m
+            .given
+            .iter()
+            .map(|&(at, maneuver, lane)| {
+                let event = match maneuver {
+                    Maneuver::Fork(s, _) => [Event::Tunnel, Event::Overpass, Event::Underpass][[
+                        Structure::Tunnel,
+                        Structure::Overpass,
+                        Structure::Underpass,
+                    ]
+                    .iter()
+                    .position(|x| *x == s)
+                    .unwrap()],
+                    Maneuver::HighwayChange(Side::Left) => Event::HighwayChangeLeft,
+                    Maneuver::HighwayChange(Side::Right) => Event::HighwayChangeRight,
+                    Maneuver::Roundabout(_) => Event::Roundabout,
+                    Maneuver::JoinAfterBranch => Event::JoinAfterBranch,
+                    other => panic!("{other:?}"),
+                };
+                let exit = lane.map(|l| match l {
+                    Lane::Exit(1) => 2104,
+                    Lane::Exit(2) => 2105,
+                    other => panic!("{other:?}"),
+                });
+                (at, event, exit)
+            })
+            .collect();
+        places.extend(
+            m.zones
+                .iter()
+                .map(|&(at, z)| (at, if z == Zone::Narrows { Event::RoadNarrows } else { Event::FloodProne }, None)),
+        );
+        places.extend(
+            m.structures.iter().map(|&(at, over)| (at, if over { Event::Overpass } else { Event::Underpass }, None)),
+        );
+        let mapped = [
+            Event::Tunnel,
+            Event::Overpass,
+            Event::Underpass,
+            Event::HighwayChangeLeft,
+            Event::HighwayChangeRight,
+            Event::Roundabout,
+            Event::JoinAfterBranch,
+            Event::RoadNarrows,
+            Event::FloodProne,
+        ];
+        // A cue said, or raised and given up for a more urgent one.
+        let said: Vec<&pqpnavi_core::guide::Say> =
+            r.said.iter().chain(&r.dropped).map(|(_, s)| s).filter(|s| mapped.contains(&s.event)).collect();
+        let tunnel_entrances: Vec<V3> = nodes
+            .windows(2)
+            .filter(|w| {
+                roads::road_points(&[Some(w[0].clone()), Some(w[1].clone())])
+                    .iter()
+                    .map(|r| r.tunnel)
+                    .collect::<Vec<_>>()
+                    == [false, true]
+            })
+            .map(|w| w[1].pos)
+            .collect();
+        let cum: Vec<f32> = std::iter::once(0.0)
+            .chain(points.windows(2).scan(0.0, |len, w| {
+                *len += dist2d(w[0], w[1]);
+                Some(*len)
+            }))
+            .collect();
+        let along = |at: [f32; 2]| points.iter().position(|&p| near(p, at)).map(|i| cum[i]);
+        for s in &said {
+            let at = s.node.unwrap();
+            let named = places.iter().any(|p| p.1 == s.event && near(at, p.0));
+            // The road's own tunnel flag announces the tunnel where the route enters it, as before the map.
+            let entrance = s.event == Event::Tunnel && tunnel_entrances.iter().any(|&e| dist2d(e, at) <= 1.0);
+            // The guide puts an overpass or underpass where the route starts to climb or dip to it, within 120 m,
+            // reading the route from the car on: past that start, it finds one nearer the crossing on the same ramp.
+            let ramp = m.structures.iter().any(|&(start, over)| {
+                s.event == if over { Event::Overpass } else { Event::Underpass }
+                    && along([at[0], at[1]]).zip(along(start)).is_some_and(|(a, b)| (0.0..=120.0).contains(&(a - b)))
+            });
+            assert!(named || entrance || ramp, "{} {:08x}: {:?} at {at:?}", m.file, m.to, s.event);
+        }
+        for (at, event, exit) in &places {
+            let cues: Vec<_> = said.iter().filter(|s| s.event == *event && near(s.node.unwrap(), *at)).collect();
+            assert!(!cues.is_empty(), "{} {:08x}: no {event:?} at {at:?} in {said:?}", m.file, m.to);
+            if let Some(id) = exit {
+                assert!(cues.iter().any(|s| s.utterance.phrases().any(|p| p == *id)), "{}: {cues:?}", m.file);
+            }
+        }
+    }
 }
 
 #[test]

@@ -292,7 +292,8 @@ fn point_at(points: &[V3], m: f32) -> Option<V3> {
 
 /// The road at each point of `route`, from the road graph the game has streamed in; empty without a route.
 fn roads_of(img: &Image, route: Option<&Slot>) -> Vec<RoadPoint> {
-    route.map_or_else(Vec::new, |s| roads::road_points(&roads::match_route(img, &s.points).0))
+    let mut graph = roads::Live::new(|r| world::region_whole(img, r));
+    route.map_or_else(Vec::new, |s| roads::road_points(&roads::match_route(&mut graph, &s.points)))
 }
 
 /// Where the drive task is aimed: `AIM_AHEAD_M` along the route from the car, and at least `PAST_FORK_M` past

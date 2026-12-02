@@ -2,6 +2,7 @@
 //! the car the player is in, the voice switch key, and the guide's cues.
 
 use crate::gps::Slot;
+use crate::map::RouteMap;
 use navpack::{Event, Utterance, When, compose, effect};
 use pqpnavi_core::cars::Cars;
 use pqpnavi_core::guide::{
@@ -267,9 +268,9 @@ pub fn frame_line(f: &Frame) -> String {
     )
 }
 
-/// `ROUTE` line: a slot whose contents changed, with the road node each of its points matched (0: none) and the
-/// road there.
-pub fn route_line(i: usize, s: &Slot, nodes: &[u32], roads: &[RoadPoint], reversed: bool) -> String {
+/// `ROUTE` line: a slot whose contents changed, with the road node each of its points matched (0: none), the road
+/// there, and what the map shows of the route.
+pub fn route_line(i: usize, s: &Slot, nodes: &[u32], roads: &[RoadPoint], map: &RouteMap, reversed: bool) -> String {
     let pts: Vec<String> = s.points.iter().map(|p| v3_text(*p)).collect();
     let nodes: Vec<String> = nodes.iter().map(|n| format!("{n:08X}")).collect();
     let rd: Vec<String> = roads.iter().map(road_word).collect();
@@ -279,7 +280,7 @@ pub fn route_line(i: usize, s: &Slot, nodes: &[u32], roads: &[RoadPoint], revers
         format!("[{}]", entries.join(" "))
     });
     format!(
-        "ROUTE slot={i} state={} active={} calc={} dirty={} n={} rev={} dest={} rem={:.1} pts=[{}] nodes=[{}] road=[{}] turns={}",
+        "ROUTE slot={i} state={} active={} calc={} dirty={} n={} rev={} dest={} rem={:.1} pts=[{}] nodes=[{}] road=[{}] turns={}{}",
         s.state,
         s.active,
         s.calc,
@@ -291,6 +292,7 @@ pub fn route_line(i: usize, s: &Slot, nodes: &[u32], roads: &[RoadPoint], revers
         pts.join(";"),
         nodes.join(" "),
         rd.join(" "),
-        turns
+        turns,
+        map.log()
     )
 }

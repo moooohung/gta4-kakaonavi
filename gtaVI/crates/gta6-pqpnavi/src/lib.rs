@@ -9,6 +9,7 @@ mod game;
 pub mod gps;
 mod guidance;
 mod input;
+pub mod map;
 mod mem;
 pub mod natives;
 pub mod navi;

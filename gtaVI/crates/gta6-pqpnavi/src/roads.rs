@@ -3,6 +3,7 @@
 //! matched to a car node by place: the GPS draws its points on the nodes, moved sideways into a lane, and cuts
 //! the corners of junctions (evidence 7.8).
 
+use crate::map::Graph;
 use crate::mem::Image;
 use crate::offsets::path as p;
 use crate::world;
@@ -72,73 +73,85 @@ pub fn road_points(nodes: &[Option<Node>]) -> Vec<RoadPoint> {
     out
 }
 
-/// The regions within `MATCH_M` of `at` in plan view.
-fn around(at: V3) -> Vec<u32> {
+/// The regions within `r` of `at` in plan view.
+fn around(at: V3, r: f32) -> Vec<u32> {
     let mut out: Vec<u32> = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]]
         .iter()
-        .filter_map(|s| world::region_at([at[0] + s[0] * MATCH_M, at[1] + s[1] * MATCH_M, 0.0]))
+        .filter_map(|s| world::region_at([at[0] + s[0] * r, at[1] + s[1] * r, 0.0]))
         .collect();
     out.sort_unstable();
     out.dedup();
     out
 }
 
-/// The nodes of the regions some points need, each region read once; None for one not streamed in.
-struct Regions(HashMap<u32, Option<Vec<Node>>>);
+/// A region's nodes without their links, and its link array (`world::region_whole`).
+pub type Region = (Vec<Node>, Vec<Link>);
 
-impl Regions {
-    fn read(img: &Image, points: &[V3]) -> Regions {
-        let mut read = HashMap::new();
-        for &at in points {
-            for r in around(at) {
-                read.entry(r).or_insert_with(|| world::region_nodes_bare(img, r));
-            }
-        }
-        Regions(read)
+/// The road graph of the game's memory, each region read whole through `read` the first time a node of it is wanted.
+/// It stays complete while every region wanted was streamed in and every node's links lay in its region's links.
+pub struct Live<F> {
+    read: F,
+    regions: HashMap<u32, Option<Region>>,
+    complete: bool,
+}
+
+impl<F: FnMut(u32) -> Option<Region>> Live<F> {
+    pub fn new(read: F) -> Live<F> {
+        Live { read, regions: HashMap::new(), complete: true }
     }
 
-    fn complete(&self) -> bool {
-        self.0.values().all(Option::is_some)
+    pub fn complete(&self) -> bool {
+        self.complete
     }
 
-    fn next_node(&self, at: V3, prev: Option<&Node>) -> Option<&Node> {
-        next_node(around(at).iter().filter_map(|r| self.0.get(r)?.as_ref()).flatten(), at, prev)
-    }
-
-    /// The node each of `points` lies on, with its links from `read_links` (a node whose links it cannot read is
-    /// kept without them), and whether every matched node's links were read.
-    fn match_points(
-        &self,
-        points: &[V3],
-        mut read_links: impl FnMut(&Node) -> Option<Node>,
-    ) -> (Vec<Option<Node>>, bool) {
-        let mut linked: HashMap<u32, Option<Node>> = HashMap::new();
-        let mut all_read = true;
-        let mut nodes: Vec<Option<Node>> = Vec::with_capacity(points.len());
-        for &at in points {
-            let prev = nodes.last().and_then(Option::as_ref);
-            let node = self.next_node(at, prev).map(|n| {
-                let read = linked.entry(n.addr).or_insert_with(|| read_links(n));
-                all_read &= read.is_some();
-                read.clone().unwrap_or_else(|| n.clone())
-            });
-            nodes.push(node);
-        }
-        (nodes, all_read)
+    fn region(&mut self, r: u32) -> Option<&Region> {
+        let read = &mut self.read;
+        let region = self.regions.entry(r).or_insert_with(|| read(r)).as_ref();
+        self.complete &= region.is_some();
+        region
     }
 }
 
-/// The node each of `points` lies on, with its links (None: no car node near, or its region not streamed in),
-/// and whether every region the points need and every matched node's links were read.
-pub fn match_route(img: &Image, points: &[V3]) -> (Vec<Option<Node>>, bool) {
-    let regions = Regions::read(img, points);
-    let (nodes, linked) = regions.match_points(points, |n| world::with_links(img, n.clone()));
-    (nodes, regions.complete() && linked)
+impl<F: FnMut(u32) -> Option<Region>> Graph for Live<F> {
+    fn node(&mut self, addr: u32) -> Option<Node> {
+        let (nodes, links) = self.region(addr & 0xFFFF)?;
+        let node = world::linked(nodes.get((addr >> 16) as usize)?.clone(), links);
+        self.complete &= node.is_some();
+        node
+    }
+
+    fn near(&mut self, at: V3, r: f32) -> Vec<Node> {
+        let mut out = Vec::new();
+        let mut all_linked = true;
+        for reg in around(at, r) {
+            let Some((nodes, links)) = self.region(reg) else { continue };
+            for n in nodes.iter().filter(|n| dist2d(n.pos, at) <= r) {
+                let node = world::linked(n.clone(), links);
+                all_linked &= node.is_some();
+                out.extend(node);
+            }
+        }
+        self.complete &= all_linked;
+        out
+    }
+}
+
+/// The node each of `points` lies on, with its links; None where no car node is near or its region is not
+/// streamed in.
+pub fn match_route(g: &mut impl Graph, points: &[V3]) -> Vec<Option<Node>> {
+    let mut nodes: Vec<Option<Node>> = Vec::with_capacity(points.len());
+    for &at in points {
+        let near = g.near(at, MATCH_M);
+        let node = next_node(&near, at, nodes.last().and_then(Option::as_ref)).cloned();
+        nodes.push(node);
+    }
+    nodes
 }
 
 /// The posted speed limit of the car node nearest `pos`; the city setting where no car node is near.
 pub fn limit_at(img: &Image, pos: V3) -> SpeedLimit {
-    Regions::read(img, &[pos]).next_node(pos, None).map_or(SpeedLimit::City, |n| SpeedLimit::Posted(n.speed_limit))
+    let near = Live::new(|r| world::region_whole(img, r)).near(pos, MATCH_M);
+    next_node(&near, pos, None).map_or(SpeedLimit::City, |n| SpeedLimit::Posted(n.speed_limit))
 }
 
 #[cfg(test)]
@@ -194,19 +207,25 @@ mod tests {
     }
 
     #[test]
-    fn a_node_whose_links_cannot_be_read_leaves_the_route_incomplete_so_it_is_read_again() {
-        let bare = |addr, y| node(addr, [0.0, y, 0.0], 2, 2, &[]);
-        let region = world::region_at([0.0; 3]).unwrap();
-        let regions = Regions(HashMap::from([(region, Some(vec![bare(1, 0.0), bare(2, 100.0)]))]));
-        let points = [[0.0, 0.0, 0.0], [0.0, 100.0, 0.0]];
-        let with_link = |n: &Node| Some(node(n.addr, n.pos, 2, 2, &[(n.addr + 1, 2)]));
-        let (nodes, all_read) = regions.match_points(&points, with_link);
-        assert!(all_read);
+    fn a_node_whose_links_lie_outside_its_regions_links_leaves_the_route_incomplete_so_it_is_read_again() {
+        let points = [[256.0, 256.0, 0.0], [256.0, 356.0, 0.0]];
+        let region = world::region_at(points[0]).unwrap();
+        let addr = |index: u32| index << 16 | region;
+        let bare = |index, at: V3, link_base| Node { link_base, ..node(addr(index), at, 2, 1, &[]) };
+        let links = vec![Link { to: addr(1), flags: 0, lanes_forward: 2 }];
+        // A region whose node 1 has its one link at `base`.
+        let read = |base: i16| {
+            let region_data = (vec![bare(0, points[0], 0), bare(1, points[1], base)], links.clone());
+            move |r: u32| (r == region).then(|| region_data.clone())
+        };
+        let mut live = Live::new(read(0));
+        let nodes = match_route(&mut live, &points);
+        assert!(live.complete());
         assert_eq!(road_points(&nodes)[1].lanes, 2);
-        // Node 1's links fail to read: both points keep their node, without the lanes it would give.
-        let (nodes, all_read) = regions.match_points(&points, |n| with_link(n).filter(|n| n.addr != 1));
-        assert!(!all_read);
-        assert_eq!(nodes.iter().map(|n| n.as_ref().map(|n| n.addr)).collect::<Vec<_>>(), [Some(1), Some(2)]);
-        assert_eq!(road_points(&nodes)[1].lanes, 0);
+        // Node 1's link lies past the region's one link: its point gets no node, and the route is read again.
+        let mut live = Live::new(read(1));
+        let nodes = match_route(&mut live, &points);
+        assert!(!live.complete());
+        assert_eq!(nodes.iter().map(|n| n.as_ref().map(|n| n.addr)).collect::<Vec<_>>(), [Some(addr(0)), None]);
     }
 }

@@ -2,6 +2,7 @@
 //! so a drive logged in game, or one written by a test, replays exactly.
 
 use crate::gps::{GameTurn, Slot, pick_slot, route_state};
+use crate::map::RouteMap;
 use crate::navi::{Brain, Car, Frame, VoiceChange, limit_of, road_of};
 use pqpnavi_core::guide::{GuideConfig, Phrasebook, RoadPoint, Say, SpeedLimit, V3, Weather};
 use std::collections::HashMap;
@@ -51,9 +52,9 @@ fn parse_turns(line: &str) -> Result<Option<Vec<GameTurn>>, String> {
         .map(Some)
 }
 
-/// A `ROUTE` line: the slot it is for, the slot, and the road at each point. A line some field of which is
-/// missing or malformed is an error.
-pub fn parse_route(line: &str) -> Result<(usize, Slot, Vec<RoadPoint>), String> {
+/// A `ROUTE` line: the slot it is for, the slot, the road at each point and what the map shows of the route. A line
+/// some field of which is missing or malformed is an error.
+pub fn parse_route(line: &str) -> Result<(usize, Slot, Vec<RoadPoint>, RouteMap), String> {
     let missing = |k: &str| format!("ROUTE line without a valid {k}");
     let num = |k| field(line, k).and_then(|v| v.parse::<u8>().ok()).ok_or_else(|| missing(k));
     let slot = Slot {
@@ -68,20 +69,20 @@ pub fn parse_route(line: &str) -> Result<(usize, Slot, Vec<RoadPoint>), String> 
     };
     let roads = hex_words(bracket(line, "road=["), road_of);
     let i = field(line, "slot").and_then(|v| v.parse().ok()).ok_or_else(|| missing("slot"))?;
-    Ok((i, slot, roads))
+    Ok((i, slot, roads, RouteMap::parse_log(line)?))
 }
 
 /// The frames of a log, each with the route its slots held at that tick; an error names the first `ROUTE` line
 /// that does not parse.
 pub fn parse(text: &str) -> Result<Vec<Frame>, String> {
-    let mut slots: Vec<(Slot, Vec<RoadPoint>)> = vec![Default::default(); 4];
+    let mut slots: Vec<(Slot, Vec<RoadPoint>, RouteMap)> = vec![Default::default(); 4];
     let mut frames = Vec::new();
     for (n, line) in text.lines().enumerate() {
         match line.split_whitespace().next() {
             Some("ROUTE") => {
-                let (i, slot, roads) = parse_route(line).map_err(|e| format!("line {}: {e}", n + 1))?;
+                let (i, slot, roads, map) = parse_route(line).map_err(|e| format!("line {}: {e}", n + 1))?;
                 if i < slots.len() {
-                    slots[i] = (slot, roads);
+                    slots[i] = (slot, roads, map);
                 }
             }
             Some("T") => {
@@ -106,7 +107,10 @@ pub fn parse(text: &str) -> Result<Vec<Frame>, String> {
                         pos,
                         heading_deg: field(line, "hdg")?.parse().ok()?,
                         speed: field(line, "spd")?.parse().ok()?,
-                        route: route_state(picked.map(|i| &plain[i]), picked.map_or(&[], |i| &slots[i].1), pos),
+                        route: match picked {
+                            Some(i) => route_state(Some(&plain[i]), &slots[i].1, &slots[i].2, pos),
+                            None => route_state(None, &[], &RouteMap::default(), pos),
+                        },
                         weather: match (flag("fog"), flag("rain")) {
                             (true, _) => Weather::Fog,
                             (false, true) => Weather::Rain,

@@ -18,6 +18,7 @@
 
 use crate::course::ARRIVE_M;
 use crate::gps::{self, Slot};
+use crate::map::RouteMap;
 use navpack::Event;
 use pqpnavi_core::guide::{GivenTurn, RoadPoint, RouteState, Say, Side, TurnKind, V3, dist2d, maneuvers};
 use std::sync::Mutex;
@@ -362,10 +363,10 @@ fn wrap(d: f32) -> f32 {
 }
 
 impl Judge {
-    /// Takes in GPS slot 0 (in driving order, with `roads` along its points) as the guide gets it with the car at
-    /// `pos`, at `gt`.
-    pub fn route(&mut self, gt: u32, slot: &Slot, roads: &[RoadPoint], pos: V3) {
-        let RouteState::Ready(route) = gps::route_state(Some(slot), roads, pos) else { return };
+    /// Takes in GPS slot 0 (in driving order, with `roads` along its points and `map` of them) as the guide gets it
+    /// with the car at `pos`, at `gt`.
+    pub fn route(&mut self, gt: u32, slot: &Slot, roads: &[RoadPoint], map: &RouteMap, pos: V3) {
+        let RouteState::Ready(route) = gps::route_state(Some(slot), roads, map, pos) else { return };
         let Some(turns) = &route.turns else { return };
         let p = &route.points;
         let mans = maneuvers(&route, |_| true);
@@ -604,8 +605,8 @@ pub fn end() -> Judge {
     JUDGE.lock().unwrap().take().unwrap_or_default()
 }
 
-pub fn route(gt: u32, slot: &Slot, roads: &[RoadPoint], pos: V3) {
-    with(|j| j.route(gt, slot, roads, pos));
+pub fn route(gt: u32, slot: &Slot, roads: &[RoadPoint], map: &RouteMap, pos: V3) {
+    with(|j| j.route(gt, slot, roads, map, pos));
 }
 
 pub fn gap(gt: u32) {
@@ -647,16 +648,16 @@ mod tests {
     fn from_log(text: &str) -> Judge {
         let mut j = Judge::default();
         let (mut on, mut slot0, mut muted, mut torn, mut focused) =
-            (false, None::<(Slot, Vec<RoadPoint>)>, None, false, true);
+            (false, None::<(Slot, Vec<RoadPoint>, RouteMap)>, None, false, true);
         for line in text.lines() {
             let kind = line.split_whitespace().next();
             match kind {
                 Some("COURSE") if line.contains(" seat verified:") => on = true,
                 Some("COURSE") if line.contains(" verdict: arrival") => break,
                 Some("ROUTE") => {
-                    let (i, s, roads) = parse_route(line).unwrap();
+                    let (i, s, roads, map) = parse_route(line).unwrap();
                     if i == 0 {
-                        slot0 = Some((s, roads));
+                        slot0 = Some((s, roads, map));
                     }
                 }
                 Some("PROBE") if line.starts_with("PROBE gps ") => {
@@ -680,8 +681,8 @@ mod tests {
                     if torn {
                         j.gap(gt);
                     }
-                    if let Some((s, roads)) = &slot0 {
-                        j.route(gt, s, roads, pos);
+                    if let Some((s, roads, map)) = &slot0 {
+                        j.route(gt, s, roads, map, pos);
                     }
                     j.mute(muted);
                     if field(line, "car") != Some("0") {
@@ -816,7 +817,7 @@ mod tests {
             for s in 0..steps {
                 let f = s as f32 / steps as f32;
                 let pos = [w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f, 0.0];
-                j.route(*gt, slot, roads, pos);
+                j.route(*gt, slot, roads, &RouteMap::default(), pos);
                 j.mute(Some(true));
                 j.sample(*gt, pos);
                 *gt += 100;

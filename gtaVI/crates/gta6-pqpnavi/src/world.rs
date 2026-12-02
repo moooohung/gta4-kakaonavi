@@ -269,7 +269,7 @@ pub struct Node {
     pub link_count: u8,
     /// The node's first link in its region's link array.
     pub link_base: i16,
-    /// Empty when only the node was read (`region_nodes_bare`).
+    /// Empty when only the node was read (`region_whole`).
     pub links: Vec<Link>,
 }
 
@@ -330,12 +330,25 @@ pub fn with_links(img: &Image, mut node: Node) -> Option<Node> {
     node.links = (0..node.link_count)
         .map(|k| {
             let mut l = [0u8; p::LINK_SIZE];
-            mem::read_bytes(link_at(links, count, node.link_base, k)?, &mut l).then(|| Link {
-                to: u32::from_le_bytes(l[p::LINK_TO..p::LINK_TO + 4].try_into().unwrap()),
-                flags: u32::from_le_bytes(l[p::LINK_FLAGS..p::LINK_FLAGS + 4].try_into().unwrap()),
-                lanes_forward: l[p::LINK_LANES_FORWARD],
-            })
+            mem::read_bytes(link_at(links, count, node.link_base, k)?, &mut l).then(|| parse_link(&l))
         })
+        .collect::<Option<_>>()?;
+    Some(node)
+}
+
+fn parse_link(l: &[u8; p::LINK_SIZE]) -> Link {
+    Link {
+        to: u32::from_le_bytes(l[p::LINK_TO..p::LINK_TO + 4].try_into().unwrap()),
+        flags: u32::from_le_bytes(l[p::LINK_FLAGS..p::LINK_FLAGS + 4].try_into().unwrap()),
+        lanes_forward: l[p::LINK_LANES_FORWARD],
+    }
+}
+
+/// `node` with its links from `links`, its region's whole link array; None when a link lies outside it.
+pub fn linked(mut node: Node, links: &[Link]) -> Option<Node> {
+    let count = u16::try_from(links.len()).ok()?;
+    node.links = (0..node.link_count)
+        .map(|k| links.get(link_index(count, node.link_base, k)?).copied())
         .collect::<Option<_>>()?;
     Some(node)
 }
@@ -345,18 +358,28 @@ fn read_node(img: &Image, at: usize) -> Option<Node> {
     mem::read_bytes(at, &mut raw).then(|| parse_node(&raw)).and_then(|n| with_links(img, n))
 }
 
-/// The nodes of region `r` in one read, without their links; None when the region is not streamed in.
-pub fn region_nodes_bare(img: &Image, r: u32) -> Option<Vec<Node>> {
+/// The nodes of region `r` without their links, and its link array, each in one read; None when the region is not
+/// streamed in.
+pub fn region_whole(img: &Image, r: u32) -> Option<(Vec<Node>, Vec<Link>)> {
     let (nodes, count) = region_nodes(img, r)?;
     let mut raw = vec![0u8; count as usize * p::NODE_SIZE];
-    mem::read_bytes(nodes, &mut raw).then(|| raw.as_chunks().0.iter().map(parse_node).collect())
+    let nodes = mem::read_bytes(nodes, &mut raw).then(|| raw.as_chunks().0.iter().map(parse_node).collect())?;
+    let reg = region(img, r)?;
+    let (links, count) = (mem::ptr(reg + p::REGION_LINKS)?, mem::read::<u16>(reg + p::REGION_LINK_COUNT)?);
+    let mut raw = vec![0u8; count as usize * p::LINK_SIZE];
+    let links = mem::read_bytes(links, &mut raw).then(|| raw.as_chunks().0.iter().map(parse_link).collect())?;
+    Some((nodes, links))
 }
 
-/// The address of a node's `k`th link in a region whose `count` links start at `links`: the node's link base plus
-/// `k` entries in. None for an index outside the region's links, which a node read stale or torn can hold.
+/// The index of a node's `k`th link in a region with `count` links: the node's link base plus `k`. None for an
+/// index outside the region's links, which a node read stale or torn can hold.
+fn link_index(count: u16, base: i16, k: u8) -> Option<usize> {
+    usize::try_from(i32::from(base) + i32::from(k)).ok().filter(|&i| i < usize::from(count))
+}
+
+/// The address of a node's `k`th link in a region whose `count` links start at `links`.
 fn link_at(links: usize, count: u16, base: i16, k: u8) -> Option<usize> {
-    let index = usize::try_from(i32::from(base) + i32::from(k)).ok().filter(|&i| i < usize::from(count))?;
-    links.checked_add(index.checked_mul(p::LINK_SIZE)?)
+    links.checked_add(link_index(count, base, k)?.checked_mul(p::LINK_SIZE)?)
 }
 
 /// The node at `CNodeAddress` `addr`, when its region is streamed in.

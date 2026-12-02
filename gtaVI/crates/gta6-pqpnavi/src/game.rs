@@ -6,6 +6,7 @@ use crate::autosave;
 use crate::course::{self, Course};
 use crate::gps::{self, Slot};
 use crate::guidance;
+use crate::map::{self, RouteMap};
 use crate::mem::{self, Image};
 use crate::navi::{Brain, Car, Frame, frame_line, route_line};
 use crate::offsets::gps::SLOT_COUNT;
@@ -346,14 +347,15 @@ impl Motion {
     }
 }
 
-/// Road data for one slot's route, kept while its points stay the same; points in regions not streamed in yet
-/// are matched again every `ROADS_REFRESH_MS`.
+/// Road data for one slot's route, kept while its points stay the same; a route that wanted regions not streamed in
+/// yet is read again every `ROADS_REFRESH_MS`.
 #[derive(Default)]
 struct SlotRoads {
     points: Vec<V3>,
     /// The node each point matched, 0 for none.
     nodes: Vec<u32>,
     roads: Vec<RoadPoint>,
+    map: RouteMap,
     complete: bool,
     read_at: u32,
 }
@@ -364,10 +366,12 @@ impl SlotRoads {
         if self.points == points && !stale {
             return false;
         }
-        let (nodes, complete) = roads::match_route(img, points);
+        let mut graph = roads::Live::new(|r| world::region_whole(img, r));
+        let nodes = roads::match_route(&mut graph, points);
         self.nodes = nodes.iter().map(|n| n.as_ref().map_or(0, |n| n.addr)).collect();
         self.roads = roads::road_points(&nodes);
-        (self.points, self.complete, self.read_at) = (points.to_vec(), complete, now);
+        self.map = map::read(points, &nodes, &mut graph);
+        (self.points, self.complete, self.read_at) = (points.to_vec(), graph.complete(), now);
         true
     }
 }
@@ -489,20 +493,24 @@ impl Navi {
             let reversed = s.orient();
             let changed = self.roads[i].update(img, &s.points, now);
             if self.trace {
-                let line = route_line(i, s, &self.roads[i].nodes, &self.roads[i].roads, reversed);
+                let r = &self.roads[i];
+                let line = route_line(i, s, &r.nodes, &r.roads, &r.map, reversed);
                 if changed || line != self.logged[i] {
                     log!("{line}");
                     self.logged[i] = line;
                 }
             }
         }
-        guidance::route(now, &slots[0], &self.roads[0].roads, pos);
+        guidance::route(now, &slots[0], &self.roads[0].roads, &self.roads[0].map, pos);
         if car.is_some() {
             guidance::sample(now, pos);
         }
         let picked = gps::pick_slot(&slots);
         self.picked = picked;
-        let route = gps::route_state(picked.map(|i| &slots[i]), picked.map_or(&[], |i| &self.roads[i].roads), pos);
+        let route = match picked {
+            Some(i) => gps::route_state(Some(&slots[i]), &self.roads[i].roads, &self.roads[i].map, pos),
+            None => gps::route_state(None, &[], &RouteMap::default(), pos),
+        };
         let frame = Frame {
             time_ms: now,
             car,

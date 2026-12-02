@@ -169,7 +169,11 @@ pub mod path {
     pub const LINK_TO: usize = 0x04;
     pub const LINK_FLAGS: usize = 0x14;
     pub const LINK_LANES_FORWARD: usize = 0x1B;
+    /// Link flag of a link no car may take: 0x52612FA skips a link with it (evidence 2.1).
+    pub const LINK_BLOCKED: u32 = 4;
     pub const JUNCTION_MIN_LINKS: u8 = 3;
+    /// The sea's height: 88.5% of the boat-route nodes (`NODE_WATER`) lie at z 0.30 (evidence 7.7).
+    pub const SEA_LEVEL_Z: f32 = 0.3;
     /// Node flags of roads no car drives (evidence 7.7): footpaths, boat routes (88.5% of them at sea level) and
     /// nodes closed to traffic (0x5261280).
     pub const NODE_FOOTPATH: u32 = 0x1000;
