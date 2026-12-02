@@ -239,23 +239,12 @@ if exist "%HOST_DIR%\PqpNavi.log" del "%HOST_DIR%\PqpNavi.log"
 
 set "RUN_RC=0"
 if defined DRY_RUN goto ran
-rem PqpNavi keeps quiet while the game window is not in front, as in play, and a game this windowless supervisor
-rem starts does not always get the foreground: until the supervisor ends, a helper brings the game window back to
-rem the front whenever another window has it, and logs here when it does. It inherits the lock: it ends once the
-rem pending mark is gone, and the supervisor waits for that (:front_ended); a supervisor killed ends it too.
-start "" /b pwsh -NoProfile -NonInteractive -Command "$sup = Get-Process -Id (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId -ErrorAction SilentlyContinue; if (-not $sup -or $sup.StartTime -gt (Get-Process -Id $PID).StartTime) { exit }; $q = [char]34; $u = 'DllImport(' + $q + 'user32.dll' + $q + ')'; Add-Type -TypeDefinition ('using System; using System.Runtime.InteropServices; public static class PqpFront { [' + $u + '] static extern IntPtr GetForegroundWindow(); [' + $u + '] static extern uint GetWindowThreadProcessId(IntPtr w, out uint p); [' + $u + '] static extern bool AttachThreadInput(uint a, uint b, bool on); [' + $u + '] static extern bool SetForegroundWindow(IntPtr w); [' + $u + '] static extern bool BringWindowToTop(IntPtr w); [' + $u + '] static extern bool IsIconic(IntPtr w); [' + $u + '] static extern bool ShowWindow(IntPtr w, int c); [DllImport(' + $q + 'kernel32.dll' + $q + ')] static extern uint GetCurrentThreadId(); public static uint Owner() { uint p; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; } public static bool Bring(IntPtr w) { uint p; uint t = GetWindowThreadProcessId(GetForegroundWindow(), out p); uint me = GetCurrentThreadId(); bool on = t != 0 && t != me && AttachThreadInput(me, t, true); if (IsIconic(w)) ShowWindow(w, 9); BringWindowToTop(w); bool ok = SetForegroundWindow(w); if (on) AttachThreadInput(me, t, false); return ok; } }'); $name = [IO.Path]::GetFileNameWithoutExtension($env:GAME_EXE); $dir = $env:HOST_DIR + '\'; $was = $true; while (-not $sup.HasExited -and (Test-Path -LiteralPath $env:PENDING)) { $g = Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1; if ($g) { $front = [PqpFront]::Owner() -eq $g.Id; if (-not $front) { $front = [PqpFront]::Bring($g.MainWindowHandle); if ($was) { (Get-Date -Format HH:mm:ss) + ' the game window was not in front; brought back: ' + $front } }; $was = $front }; Start-Sleep -Seconds 1 }"
 call :play_%ENGINE%
 
 :ran
 call :wait_game || exit /b 1
 call :restore || exit /b 1
-call :front_ended
 exit /b %RUN_RC%
-
-rem Waits for this supervisor's window helper, which ends once the pending mark is gone.
-:front_ended
-pwsh -NoProfile -NonInteractive -Command "$me = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId; Get-CimInstance Win32_Process -Filter ('ParentProcessId=' + $me) | Where-Object { $_.CommandLine -match 'PqpFront' } | ForEach-Object { Wait-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }"
-exit /b 0
 
 rem A batch file waits for Foxhound.exe, which prepares shaders and pipelines and then starts victory.exe;
 rem :wait_game waits for whichever of them outlives it.

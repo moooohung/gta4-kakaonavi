@@ -206,8 +206,10 @@ pub fn run(module: usize) {
             if let Some(c) = course.take() {
                 course::start(img.clone(), c, &STOP);
             }
-            navi.get_or_insert_with(|| Navi::start(&dir.join("PqpNavi.ini"), &voices, test.trace))
-                .tick(&img, &player, now);
+            navi.get_or_insert_with(|| {
+                Navi::start(&dir.join("PqpNavi.ini"), &voices, test.trace, launched == Launch::Test)
+            })
+            .tick(&img, &player, now);
         }));
         if r.is_err() {
             log!("worker panicked; PqpNavi disabled");
@@ -390,13 +392,15 @@ struct Navi {
     read_trouble: [Option<&'static str>; SLOT_COUNT],
     /// The slot the guidance followed last tick.
     picked: Option<usize>,
+    /// The guide is heard: the game window is in front, or this is a test run, which runs behind the user's work.
     focused: bool,
+    speak_unfocused: bool,
     trace: bool,
     car_seen: Option<(u32, Option<bool>)>,
 }
 
 impl Navi {
-    fn start(ini: &Path, voices_dir: &Path, trace: bool) -> Navi {
+    fn start(ini: &Path, voices_dir: &Path, trace: bool, speak_unfocused: bool) -> Navi {
         let speaker = Speaker::open().inspect_err(|e| log!("audio: no output device: {e}")).ok();
         let settings = Settings::load(ini);
         let installed = voice::list(voices_dir);
@@ -417,6 +421,7 @@ impl Navi {
             read_trouble: Default::default(),
             picked: None,
             focused: true,
+            speak_unfocused,
             trace,
             car_seen: None,
         }
@@ -434,12 +439,13 @@ impl Navi {
 
     fn tick(&mut self, img: &Image, player: &Player, now: u32) {
         let focused = game_focused();
-        if focused != self.focused {
-            self.focused = focused;
+        let heard = focused || self.speak_unfocused;
+        if heard != self.focused {
+            self.focused = heard;
             if let Some(s) = &self.speaker {
                 s.set_volume(self.gain());
             }
-            log!("FOCUS gt={now} focused={focused}");
+            log!("FOCUS gt={now} focused={heard}");
         }
         let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal));
         if seen != self.car_seen {
