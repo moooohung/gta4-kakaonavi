@@ -5,6 +5,7 @@ use crate::autodrive::{self, AutoDrive, Seen};
 use crate::autosave;
 use crate::course::{self, Course};
 use crate::gps::{self, Slot};
+use crate::guidance;
 use crate::mem::{self, Image};
 use crate::navi::{Brain, Car, Frame, cue_text, frame_line, route_line};
 use crate::offsets::gps::SLOT_COUNT;
@@ -441,6 +442,8 @@ impl Navi {
             self.car_seen = seen;
             log!("CAR gt={now} car={:?} ptr={:X?}", seen, player.vehicle.as_ref().map(|v| v.ptr));
         }
+        // Read before muting again: whether the game's GPS voice stayed muted since the last tick.
+        guidance::mute(gps::muted(img));
         if self.speaker.is_some() && !self.installed.is_empty() {
             gps::mute(img);
         }
@@ -489,6 +492,10 @@ impl Navi {
                     self.logged[i] = line;
                 }
             }
+        }
+        guidance::route(now, &slots[0]);
+        if car.is_some() {
+            guidance::sample(now, pos);
         }
         let picked = gps::pick_slot(&slots);
         self.picked = picked;
@@ -550,6 +557,7 @@ impl Navi {
             let voice = self.brain.voice().unwrap_or_default().to_owned();
             self.play(&voice, &say.utterance);
             log!("CUE gt={now} {} spd={speed:.1} voice={voice}", cue_text(&say));
+            guidance::said(now, &say, speed);
         }
     }
 }

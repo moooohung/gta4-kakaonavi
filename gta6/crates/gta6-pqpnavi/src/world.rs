@@ -221,11 +221,12 @@ impl Weather {
         self.entries[usize::from(self.lerp > w::SELECT_NEXT)]
     }
 
-    /// The weather as 0x245EEF0 classes it from that entry: fog above `FOGGY`, else rain above `RAINY`.
+    /// Fog as 0x245EEF0 classes it from that entry (above `FOGGY`), else rain while the game's rain level is above
+    /// 0: the entry's own rain is 0 in ordinary rain.
     pub fn kind(&self) -> guide::Weather {
         match self.classed() {
             [fog, _] if fog > w::FOGGY => guide::Weather::Fog,
-            [_, rain] if rain > w::RAINY => guide::Weather::Rain,
+            _ if self.rain_level > 0.0 => guide::Weather::Rain,
             _ => guide::Weather::Clear,
         }
     }
@@ -414,22 +415,24 @@ mod tests {
     }
 
     #[test]
-    fn fog_and_rain_come_from_the_entry_the_game_reads_in_either_direction_of_a_change() {
+    fn fog_comes_from_the_entry_the_game_reads_in_either_direction_and_rain_from_the_rain_level() {
         use guide::Weather::{Clear, Fog, Rain};
-        let kind = |from: [f32; 2], to: [f32; 2], lerp| {
-            Weather { prev: 0, next: 0, lerp, entries: [from, to], rain_level: 0.0 }.kind()
+        let kind = |from: [f32; 2], to: [f32; 2], lerp, rain_level| {
+            Weather { prev: 0, next: 0, lerp, entries: [from, to], rain_level }.kind()
         };
-        let (clear, rain) = ([0.0, 0.0], [0.0, 0.01]);
-        assert_eq!(kind(clear, rain, 0.5), Clear);
-        assert_eq!(kind(clear, rain, 0.51), Rain);
-        assert_eq!(kind(rain, clear, 0.5), Rain);
-        assert_eq!(kind(rain, clear, 0.51), Clear);
+        let clear = [0.0, 0.0];
         // Fog leaving at 0.3: the game still reads the foggy entry, though the blend is 0.42.
-        assert_eq!(kind([0.6, 0.8], clear, 0.3), Fog);
-        assert_eq!(kind([0.6, 0.8], clear, 0.7), Clear);
+        assert_eq!(kind([0.6, 0.0], clear, 0.3, 0.0), Fog);
+        assert_eq!(kind([0.6, 0.0], clear, 0.7, 0.0), Clear);
+        // Fog coming: the game reads the clear entry until the blend factor passes 0.5.
+        assert_eq!(kind(clear, [0.9, 0.0], 0.4, 0.0), Clear);
+        assert_eq!(kind(clear, [0.9, 0.0], 0.6, 0.0), Fog);
         // Thinner fog coming at 0.6: the game reads the 0.3 entry, though the blend is 0.54.
-        assert_eq!(kind([0.9, 0.0], [0.3, 0.5], 0.6), Rain);
-        assert_eq!(kind([0.3, 0.5], [0.9, 0.0], 0.6), Fog);
+        assert_eq!(kind([0.9, 0.0], [0.3, 0.0], 0.6, 0.0), Clear);
+        // AM_Rain's entry has no rain of its own; the rain level has it.
+        assert_eq!(kind(clear, clear, 0.0, 0.25), Rain);
+        assert_eq!(kind([0.0, 0.8], [0.0, 0.8], 1.0, 0.0), Clear);
+        assert_eq!(kind([0.6, 0.0], [0.6, 0.0], 1.0, 0.25), Fog);
     }
 
     #[test]
