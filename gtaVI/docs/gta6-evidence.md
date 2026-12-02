@@ -783,3 +783,21 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 
 **로그** (`E:\nabi\gta6-disasm\runs\suite`, SHA-256 앞 16자리, 줄 수): `c3-loud-n1.log` `3A764A2E34F1124B` 21,809, `c3-loud-n1.supervisor.log` `E2D49A9DF01F9691`, `c3-loud-n1.meter.txt` `5995296C630E4CC6` 117,684.
 
+### 7.12 설치된 음성 폴더와 요금소 광장 (2026-12-03, 숨은 데스크톱)
+
+사용자가 놀 때와 같은 설정으로 Mandy 를 두 번 돌렸다. 음성은 게임 폴더의 `PqpNavi\voices`(오늘 복사한 한국어 음성 20개와 효과음 3개)를, 설정은 게임 폴더의 `PqpNavi.ini`(`volume=65`)를 그대로 썼다. 이 폴더가 생기기 전에는 보통 플레이에서 음성이 없었다. 시험 실행의 PqpNavi 는 호스트 폴더(`mandy\d3d12\target\diag`)에서 올라온다. 그래서 시험 ini 의 `voices=` 로 같은 게임 폴더의 음성 폴더를 가리켰다. 보통 플레이에서는 PqpNavi6.dll 이 게임 폴더에서 올라와 같은 폴더를 기본으로 찾는다. Mandy 는 7.10 과 같은 `leonida.exe`(2026-12-02 22:52)였다. 두 실행 모두 GTA IV 와 다른 엔진은 돌지 않았고, 화면 전환(`게임 보기`)은 하지 않았다.
+
+**코스** (요금소 광장 `ma_mar_01_toll` 북쪽 방향): 도로 `099123bb` 의 북쪽 방향 차로 (-2411.6,-4501.0) 에서 방향 25 로 출발해 (-2462.0,-3682.6) 까지 간다. 게임 경로는 79점, 822 m 였다. 경로 줄에 `toll=[50:-2483.75:-3961.38:7.114]` 가 있어, 광장이 경로의 50번 점 구간에 잡혔다. `tests/replay.rs` 의 광장 북쪽 방향 경로(`nodes-toll-plaza.tsv` `012f075d` → `00e40799`)를 남쪽으로 약 360 m, 북쪽으로 약 100 m 늘린 경로다.
+
+| 실행 | PqpNavi | 음성 불러오기 | 들린 안내 | 요금소 안내 | 판정 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `toll-plaza-n1` | `main` `13944b5` 빌드(`xinput1_4.dll` `680258EE61795624`) | `voices in G:\Games\GTA.6.Recomp-InsaneRamZes\PqpNavi\voices: [20개], 3 effects` | 11개 모두 `audible=1`, 미터에서 모두 소리가 났다 | gt 83816 에 348.6 m 앞(14.8 m/s), 350 m 단계 안내(구절 102, 400). 차는 gt 115716 에 광장을 지났다(31.9초 뒤, 광장 안에서 4.9 m/s) | 도착 PASS(11.5 m, 75초), 경로 유지 PASS(중앙 0.2 m, p90 0.5 m), 안내 PASS(keep_right 8.3초, keep_left 13.0·4.7초, 틀린 안내 0), 게임 GPS 음성 760회 모두 꺼짐. course PASS |
+| `toll-plaza-installed1` | 게임 폴더에 설치된 `PqpNavi6.dll`(`C854049DBF1070AB`, 2026-12-02 21:06) | 같다(20개, 3 effects) | 10개 모두 `audible=0`, 미터 0.000 | 없음 | 도착 PASS(14.0 m, 76초), 경로 유지 PASS. 안내 FAIL: 들린 안내가 없어서 두 기동 모두 마지막 안내가 없다 |
+
+- **요금소 안내**: `toll-plaza-n1` 에서 요금소 안내는 한 번, 광장에 대해서만 나왔다. 단계는 `context` 의 350 m 하나다(`profile.rs`). 그 밖의 안내는 GPS 연결, 시작 인사, 광장 앞뒤에서 차로가 셋에서 하나로 줄어드는 곳의 keep_right·lane_right·keep_left(게임의 기동 목록에도 있다), 목적지 단계 셋, 도착이었다. 고가 하나((-2461.3,-3703.1), 목적지 20 m 앞)는 차가 12.1 m 앞에 왔을 때 늦어서 버려졌다(`DROP`). 틀린 안내는 없었다.
+- **소리**: 미터의 full scale 은 0.65(`volume=65`)다. 첫 안내 전 24초(gt 40000~64000) 동안 미터는 0.000 이었다. 그래서 소리가 나면 PqpNavi 의 안내다. 효과음 없는 안내(GPS 연결, keep_right 단계 둘, lane_right, 요금소, 목적지 단계 셋)는 최대 0.771(full scale 대비)이었다. 요금소 안내는 중앙값 0.664 였다. 효과음이 든 안내(시작 인사, "잠시 후" keep_right·keep_left, 도착)만 full scale 에 닿았다. 7.11 과 같다.
+- **설치된 PqpNavi6.dll 은 `main` 보다 오래됐다**: 2026-12-02 21:06 빌드다. 그래서 `ab0d6d8`(22:08, 러너로 띄운 실행은 창이 뒤에 있어도 말한다)과 `2cc9157`(요금소 안내)이 없다. 숨은 데스크톱의 시험 실행에서 이 빌드는 창이 앞에 없다고 보고 소리를 껐다(`audible=0`). 요금소 안내도 내지 않았다. 사용자가 이 빌드로 보통 플레이를 하면 게임 창이 앞에 있으니 소리는 나지만, 요금소 안내는 없다. 설치된 빌드를 바꾸려면 `main` 빌드로 `gta6-install install` 을 다시 해야 한다. 이 작업에서는 바꾸지 않았다.
+- 두 실행 모두 판정 15초 뒤 `leonida.exe` 를 끝냈다. 러너는 0 으로 끝났고 pending 표시는 남지 않았다. GPU 장치 손실(`0x887A0005`)은 없었다.
+
+**로그** (`E:\nabi\gta6-disasm\runs\suite`, SHA-256 앞 16자리, 줄 수): `toll-plaza-n1.log` `CFCF00C788EC686E` 2,641, `.supervisor.log` `DB0574590615574D`, `.meter.txt` `B3460CA9D99BAF1B` 10,308. `toll-plaza-installed1.log` `C9A1163E0B125A6C` 2,457, `.supervisor.log` `902AFA249A2E8B53`, `.meter.txt` `018EC34020F974AD` 11,837.
+
