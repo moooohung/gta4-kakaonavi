@@ -14,6 +14,7 @@
 
 use crate::autosave;
 use crate::gps::{self, Slot};
+use crate::guidance;
 use crate::mem::Image;
 use crate::natives::{self, DEFAULT_DRIVING_STYLE, OnScriptThread, RunError, SEAT_DRIVER, ScriptRef, Spawned};
 use crate::offsets::path::ROAD_CLASSES;
@@ -68,7 +69,8 @@ const ROUTE_WITHIN: Duration = Duration::from_secs(15);
 const SEATED_WITHIN: Duration = Duration::from_secs(20);
 /// gta6master's bound for a whole spawn (docs/gta6-natives.md 5).
 const SPAWN_WITHIN: Duration = Duration::from_secs(20);
-const WEATHER_WITHIN: Duration = Duration::from_secs(5);
+/// AM_Rain's rain level first rose 16.3 s after the weather was set (c2b-amrain-w2).
+const WEATHER_WITHIN: Duration = Duration::from_secs(30);
 /// The player counts as moved there within this distance (3D), and the waypoint as placed within this of the target.
 const NEAR_M: f32 = 10.0;
 /// Beside the driver's door, to the car's left.
@@ -82,7 +84,7 @@ const ROAD_WITHIN_M: f32 = 150.0;
 const SPAWN_NEAR_M: f32 = 5.0;
 const SPAWN_NEAR_Z_M: f32 = 3.0;
 /// The drive task's stop range, and when the course counts the car as arrived.
-const ARRIVE_M: f32 = 15.0;
+pub(crate) const ARRIVE_M: f32 = 15.0;
 /// The drive counts as on the route when 90% of its measured samples are within this of the GPS route as it stood,
 /// and at least `MEASURED_SHARE` of its readable samples were measured against a route.
 const ON_ROUTE_M: f32 = 8.0;
@@ -299,9 +301,9 @@ fn on_route(off: &[f32], no_route: u32) -> bool {
     measured > 0.0 && within >= 0.9 * measured && measured >= MEASURED_SHARE * (measured + no_route as f32)
 }
 
-/// A course passes only when the car both arrived and kept to the route.
-fn course_passes(arrived: bool, off: &[f32], no_route: u32) -> bool {
-    arrived && on_route(off, no_route)
+/// A course passes only when the car arrived, kept to the route and was guided right (guidance.rs).
+fn course_passes(arrived: bool, off: &[f32], no_route: u32, guided: bool) -> bool {
+    arrived && on_route(off, no_route) && guided
 }
 
 fn pass(ok: bool) -> &'static str {
@@ -470,7 +472,8 @@ fn placement(img: &Image, clock: &Clock, loaded: V3, moved_to: V3) -> Option<V3>
 
 /// Makes the weather type `name` the game's weather and keeps it (`SET_WEATHER_TYPE`, gta6-natives 3.2); true once
 /// the game reports it as its prev and next weather, the weather table's prev and next entries are it, and the
-/// connector classes it as a weather the guide warns of (not clear).
+/// connector classes it as a weather the guide warns of (not clear) within `WEATHER_WITHIN`, since the rain level
+/// follows the rain effect as it sets in.
 fn force_weather(img: &Image, clock: &Clock, name: &str) -> bool {
     let hash = probe::joaat(name);
     let set = clock.job("weather", move |t| {
@@ -494,24 +497,44 @@ fn force_weather(img: &Image, clock: &Clock, name: &str) -> bool {
         log!("COURSE {} weather NOT set: the game's weather is not {name}", clock.at());
         return false;
     }
-    let entries = clock.wait_for(WEATHER_WITHIN, || world::weather(img).filter(|w| w.prev == hash && w.next == hash));
-    let Some((w, after)) = entries else {
-        log!(
-            "COURSE {} weather NOT verified in {} s: the weather table's prev and next entries are not {name}",
-            clock.at(),
-            WEATHER_WITHIN.as_secs()
-        );
-        return false;
+    let mut last = None;
+    let read = clock.wait_for(WEATHER_WITHIN, || {
+        let w = world::weather(img).filter(|w| w.prev == hash && w.next == hash)?;
+        last = Some(w);
+        (w.kind() != Weather::Clear).then_some(w)
+    });
+    let text = |w: &world::Weather| {
+        let [fog, rain] = w.classed();
+        format!("fog {fog:.3}, entry rain {rain:.3}, rain level {:.3}: {:?}", w.rain_level, w.kind())
     };
-    let [fog, rain] = w.classed();
-    let kind = w.kind();
-    log!(
-        "COURSE {} weather {} the table's prev and next entries are {name} after {} ms: fog {fog:.3} rain {rain:.3}, {kind:?}",
-        clock.at(),
-        if kind == Weather::Clear { "NOT verified (clear, nothing for the guide to warn of):" } else { "verified:" },
-        after.as_millis()
-    );
-    kind != Weather::Clear
+    match (read, last) {
+        (Some((w, after)), _) => {
+            log!(
+                "COURSE {} weather verified: the table's prev and next entries are {name} after {} ms; {}",
+                clock.at(),
+                after.as_millis(),
+                text(&w)
+            );
+            true
+        }
+        (None, Some(w)) => {
+            log!(
+                "COURSE {} weather NOT verified in {} s: the table's prev and next entries are {name} but it reads clear, nothing for the guide to warn of; {}",
+                clock.at(),
+                WEATHER_WITHIN.as_secs(),
+                text(&w)
+            );
+            false
+        }
+        (None, None) => {
+            log!(
+                "COURSE {} weather NOT verified in {} s: the weather table's prev and next entries are not {name}",
+                clock.at(),
+                WEATHER_WITHIN.as_secs()
+            );
+            false
+        }
+    }
 }
 
 /// Releases the weather a course kept, and logs what the game reports after.
@@ -960,6 +983,7 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
         }
     }
 
+    guidance::begin();
     match clock.job("waypoint", move |t| t.set_waypoint(to)) {
         Ok(()) => log!("COURSE {} called: SET_WAYPOINT {}", clock.at(), v3(to)),
         Err(e) => {
@@ -1122,8 +1146,12 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
         }
     };
     let arrived = arrival.is_ok();
+    let guidance = guidance::end().verdict();
+    for line in guidance.lines() {
+        log!("COURSE {} guidance: {line}", clock.at());
+    }
     log!(
-        "COURSE {} verdict: arrival {} ({}); on-route {} ({}; pass with 90% within {ON_ROUTE_M} m and {:.0}% measured; {no_route} samples without a route, {unread} unreadable)",
+        "COURSE {} verdict: arrival {} ({}); on-route {} ({}; pass with 90% within {ON_ROUTE_M} m and {:.0}% measured; {no_route} samples without a route, {unread} unreadable); guidance {} ({} game maneuvers driven, {} without a final cue {} s or more ahead; {} wrong cues; GPS voice muted in {} of {} readings)",
         clock.at(),
         pass(arrived),
         match &arrival {
@@ -1132,9 +1160,16 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
         },
         pass(on_route(&off, no_route)),
         spread_text(&off),
-        MEASURED_SHARE * 100.0
+        MEASURED_SHARE * 100.0,
+        pass(guidance.pass()),
+        guidance.driven.len(),
+        guidance.driven.iter().filter(|d| !d.ok()).count(),
+        guidance::LEAD_S,
+        guidance.wrong.len(),
+        guidance.muted,
+        guidance.muted + guidance.unmuted + guidance.unread
     );
-    course_passes(arrived, &off, no_route)
+    course_passes(arrived, &off, no_route, guidance.pass())
 }
 
 #[cfg(test)]
@@ -1251,23 +1286,24 @@ mod tests {
     }
 
     #[test]
-    fn a_course_passes_only_when_the_car_arrived_and_kept_to_the_route() {
+    fn a_course_passes_only_when_the_car_arrived_kept_to_the_route_and_was_guided_right() {
         // The 04:17 spawn run as its course measured it: arrived, but a median 65.9 m off its first route.
         let far: Vec<f32> = (0..41).map(|i| if i < 4 { 5.0 } else { 65.9 }).collect();
-        assert!(!course_passes(true, &far, 0));
+        assert!(!course_passes(true, &far, 0, true));
         // On the route: 9 of 10 samples within 8 m.
         let near = [1.0, 1.5, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.9, 30.0];
-        assert!(course_passes(true, &near, 0));
-        assert!(!course_passes(false, &near, 0));
+        assert!(course_passes(true, &near, 0, true));
+        assert!(!course_passes(false, &near, 0, true));
+        assert!(!course_passes(true, &near, 0, false));
         // No sample against a route is no evidence the car kept to it.
-        assert!(!course_passes(true, &[], 0));
+        assert!(!course_passes(true, &[], 0, true));
         let wide = [1.0, 1.5, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.1, 30.0];
-        assert!(!course_passes(true, &wide, 0));
+        assert!(!course_passes(true, &wide, 0, true));
         // 5 of 6 within is 83%, short of 90%.
-        assert!(!course_passes(true, &[1.0, 1.0, 1.0, 1.0, 1.0, 30.0], 0));
+        assert!(!course_passes(true, &[1.0, 1.0, 1.0, 1.0, 1.0, 30.0], 0, true));
         // A drive measured against a route for only a few of its samples is not shown to be on it.
-        assert!(!course_passes(true, &[1.0, 1.0], 10));
-        assert!(course_passes(true, &near, 2));
+        assert!(!course_passes(true, &[1.0, 1.0], 10, true));
+        assert!(course_passes(true, &near, 2, true));
     }
 
     #[test]
