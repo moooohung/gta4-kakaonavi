@@ -298,17 +298,16 @@ impl Probe {
     fn weather(&mut self, img: &Image) {
         let line = match world::weather(img) {
             None => "unreadable".to_owned(),
-            Some(w) => format!(
-                "prev={} next={} lerp={:.3} fog={:.3} rain={:.3} classed fog={:.3} rain={:.3} weather={:?}",
-                weather_name(w.prev),
-                weather_name(w.next),
-                w.lerp,
-                w.fog,
-                w.rain,
-                w.classed[0],
-                w.classed[1],
-                w.kind()
-            ),
+            Some(w) => {
+                let ([fog, rain], [classed_fog, classed_rain]) = (w.blended(), w.classed());
+                format!(
+                    "prev={} next={} lerp={:.3} fog={fog:.3} rain={rain:.3} classed fog={classed_fog:.3} rain={classed_rain:.3} weather={:?}",
+                    weather_name(w.prev),
+                    weather_name(w.next),
+                    w.lerp,
+                    w.kind()
+                )
+            }
         };
         self.emit("weather", line);
     }

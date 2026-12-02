@@ -202,48 +202,46 @@ pub struct Weather {
     pub prev: u32,
     pub next: u32,
     pub lerp: f32,
-    pub fog: f32,
-    pub rain: f32,
-    /// Fog and rain of the one entry 0x245EEF0 classes the weather from.
-    pub classed: [f32; 2],
+    /// Fog and rain of the prev and the next entry.
+    pub entries: [[f32; 2]; 2],
 }
 
 impl Weather {
-    pub fn foggy(&self) -> bool {
-        self.fog > w::FOGGY
+    /// Fog and rain blended the way 0x9E25B0 blends them.
+    pub fn blended(&self) -> [f32; 2] {
+        let [prev, next] = self.entries;
+        [0, 1].map(|i| prev[i] * (1.0 - self.lerp) + next[i] * self.lerp)
     }
 
-    /// Rain as 0x245EEF0 classes it: the entry it reads is not foggy and has rain.
-    pub fn rainy(&self) -> bool {
-        let [fog, rain] = self.classed;
-        fog <= w::FOGGY && rain > w::RAINY
+    /// Fog and rain of the one entry 0x245EEF0 classes the weather from: the next once `lerp` is above
+    /// `SELECT_NEXT`, else the prev.
+    pub fn classed(&self) -> [f32; 2] {
+        self.entries[usize::from(self.lerp > w::SELECT_NEXT)]
     }
 
+    /// The weather as 0x245EEF0 classes it from that entry: fog above `FOGGY`, else rain above `RAINY`.
     pub fn kind(&self) -> guide::Weather {
-        match (self.foggy(), self.rainy()) {
-            (true, _) => guide::Weather::Fog,
-            (false, true) => guide::Weather::Rain,
-            (false, false) => guide::Weather::Clear,
+        match self.classed() {
+            [fog, _] if fog > w::FOGGY => guide::Weather::Fog,
+            [_, rain] if rain > w::RAINY => guide::Weather::Rain,
+            _ => guide::Weather::Clear,
         }
     }
 }
 
-/// The weather blended the way 0x9E25B0 blends it.
+/// The weather table's prev and next entries and the blend between them.
 pub fn weather(img: &Image) -> Option<Weather> {
     let table = mem::ptr(img.at(w::TABLE))?;
     let (prev, next) = (mem::read::<u32>(img.at(w::PREV))?, mem::read::<u32>(img.at(w::NEXT))?);
     let lerp = mem::read::<f32>(img.at(w::LERP))?;
     let entry = |i: u32| table + i as usize * w::ENTRY_SIZE;
     let param = |i: u32, off: usize| mem::read::<f32>(mem::ptr(entry(i) + w::PARAMS)? + off);
-    let blend = |off| Some(param(prev, off)? * (1.0 - lerp) + param(next, off)? * lerp);
-    let classed = if lerp > w::SELECT_NEXT { next } else { prev };
+    let params = |i: u32| Some([param(i, w::FOG)?, param(i, w::RAIN)?]);
     Some(Weather {
         prev: mem::read(entry(prev))?,
         next: mem::read(entry(next))?,
         lerp,
-        fog: blend(w::FOG)?,
-        rain: blend(w::RAIN)?,
-        classed: [param(classed, w::FOG)?, param(classed, w::RAIN)?],
+        entries: [params(prev)?, params(next)?],
     })
 }
 
@@ -413,13 +411,20 @@ mod tests {
     }
 
     #[test]
-    fn rain_is_any_rain_in_the_entry_the_game_classes_and_fog_comes_first() {
-        let weather = |fog, rain, classed| Weather { prev: 0, next: 0, lerp: 0.0, fog, rain, classed };
-        assert_eq!(weather(0.0, 0.0, [0.0, 0.0]).kind(), guide::Weather::Clear);
-        assert_eq!(weather(0.0, 0.01, [0.0, 0.01]).kind(), guide::Weather::Rain);
-        // Blending towards a rainy entry that the game does not read yet is not rain.
-        assert_eq!(weather(0.0, 0.4, [0.0, 0.0]).kind(), guide::Weather::Clear);
-        assert_eq!(weather(0.6, 0.8, [0.6, 0.8]).kind(), guide::Weather::Fog);
+    fn fog_and_rain_come_from_the_entry_the_game_reads_in_either_direction_of_a_change() {
+        use guide::Weather::{Clear, Fog, Rain};
+        let kind = |from: [f32; 2], to: [f32; 2], lerp| Weather { prev: 0, next: 0, lerp, entries: [from, to] }.kind();
+        let (clear, rain) = ([0.0, 0.0], [0.0, 0.01]);
+        assert_eq!(kind(clear, rain, 0.5), Clear);
+        assert_eq!(kind(clear, rain, 0.51), Rain);
+        assert_eq!(kind(rain, clear, 0.5), Rain);
+        assert_eq!(kind(rain, clear, 0.51), Clear);
+        // Fog leaving at 0.3: the game still reads the foggy entry, though the blend is 0.42.
+        assert_eq!(kind([0.6, 0.8], clear, 0.3), Fog);
+        assert_eq!(kind([0.6, 0.8], clear, 0.7), Clear);
+        // Thinner fog coming at 0.6: the game reads the 0.3 entry, though the blend is 0.54.
+        assert_eq!(kind([0.9, 0.0], [0.3, 0.5], 0.6), Rain);
+        assert_eq!(kind([0.3, 0.5], [0.9, 0.0], 0.6), Fog);
     }
 
     #[test]
