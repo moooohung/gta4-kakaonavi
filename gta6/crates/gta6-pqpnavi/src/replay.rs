@@ -3,7 +3,7 @@
 
 use crate::gps::{GameTurn, Slot, pick_slot, route_state};
 use crate::navi::{Brain, Car, Frame, VoiceChange, road_of};
-use pqpnavi_core::guide::{GuideConfig, Phrasebook, RoadPoint, Say, V3};
+use pqpnavi_core::guide::{GuideConfig, Phrasebook, RoadPoint, Say, V3, Weather};
 use std::collections::HashMap;
 
 fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -107,7 +107,11 @@ pub fn parse(text: &str) -> Result<Vec<Frame>, String> {
                         heading_deg: field(line, "hdg")?.parse().ok()?,
                         speed: field(line, "spd")?.parse().ok()?,
                         route: route_state(picked.map(|i| &plain[i]), picked.map_or(&[], |i| &slots[i].1), pos),
-                        foggy: flag("fog"),
+                        weather: match (flag("fog"), flag("rain")) {
+                            (true, _) => Weather::Fog,
+                            (false, true) => Weather::Rain,
+                            (false, false) => Weather::Clear,
+                        },
                         highway: flag("hw"),
                         key: flag("key"),
                     })

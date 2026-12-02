@@ -11,7 +11,7 @@ use crate::offsets::gps::SLOT_COUNT;
 use crate::testpad;
 use crate::world::{self, Player};
 use crate::{input, probe, profile, roads};
-use pqpnavi_core::guide::{Phrasebook, RoadPoint, V3, dist2d};
+use pqpnavi_core::guide::{Phrasebook, RoadPoint, V3, Weather, dist2d};
 use pqpnavi_core::log;
 use pqpnavi_core::settings::Settings;
 use pqpnavi_core::voice::{self, Effects, Speaker, Voice};
@@ -500,7 +500,7 @@ impl Navi {
             heading_deg,
             speed,
             route,
-            foggy: world::weather(img).is_some_and(|w| w.foggy()),
+            weather: world::weather(img).map_or(Weather::Clear, |w| w.kind()),
             highway: roads::on_freeway(img, pos),
             key: focused && key_down(self.settings.switch_key),
         };

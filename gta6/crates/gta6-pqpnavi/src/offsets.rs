@@ -65,16 +65,21 @@ pub mod ped {
     /// (32, 32, 0, 0) from 0x6159C90.
     pub const POSITION: usize = 0x70;
     pub const CELL_M: f32 = 32.0;
-    /// 0x4DD7540: the component table that maps a ped guid to its vehicle component.
+    /// The component table that maps a ped guid to its components: 0x4DD7540 for component 0x47, 0x4FA1860 for
+    /// 0x25. Component `i`'s storage is at `[COMPONENT_POOL] + i * POOL_ENTRY`, its element size 8 bytes on.
     pub const GUID_TYPE_MASK: u32 = 0x3E_0000;
     pub const GUID_TYPE_PED: u32 = 0x6_0000;
     pub const GUID_INDEX_MASK: u32 = 0x1_FFFF;
     pub const COMPONENT_STRIDE: usize = 0xABB_EECC;
     pub const COMPONENT_INDICES: usize = 0xABB_EED8;
     pub const COMPONENT_POOL: usize = 0xABB_EEE8;
+    pub const POOL_ENTRY: usize = 0x10;
     pub const VEHICLE_COMPONENT: usize = 0x47;
-    pub const POOL_BASE: usize = 0x470;
-    pub const POOL_STRIDE: usize = 0x478;
+    /// Bit 42 of `+NO_DRAG_OUT` in component 0x25 is set when the ped cannot be dragged out of a vehicle:
+    /// `SET_PED_CAN_BE_DRAGGED_OUT` writes the negated bool there (0x4BE1EB0).
+    pub const DRAG_COMPONENT: usize = 0x25;
+    pub const NO_DRAG_OUT: usize = 0xE48;
+    pub const NO_DRAG_OUT_BIT: u64 = 1 << 42;
     /// 0x4DD7510.
     pub const IN_VEHICLE: usize = 0x10;
     pub const IN_VEHICLE_BIT: u8 = 0x20;
@@ -129,6 +134,10 @@ pub mod weather {
     pub const NEXT: usize = 0xAB4_6194;
     pub const LERP: usize = 0xAB4_6198;
     pub const FOGGY: f32 = 0.5;
+    /// 0x245EEF0 classes the weather from one entry, `[NEXT]` once `[LERP]` is above `SELECT_NEXT` (`[0x5FC6EDC]`,
+    /// 0.5), else `[PREV]`: fog above `FOGGY` (the same 0.5) is fog, else rain above `RAINY` (`vxorps`, 0.0) is rain.
+    pub const SELECT_NEXT: f32 = 0.5;
+    pub const RAINY: f32 = 0.0;
 }
 
 pub mod path {

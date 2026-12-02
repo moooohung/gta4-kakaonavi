@@ -1,6 +1,8 @@
 //! Test runs only: a course driven through the game's own script commands (natives.rs), as the GTA IV port's
-//! autotest drove its runs. The player gets a car: one spawned at a given spot (the player is put beside it
-//! first) or on the road nearest it, or the car it last drove, beside which it is put. It is seated at the
+//! autotest drove its runs. The course starts only with autosave confirmed off (autosave.rs). The player gets a car:
+//! one spawned at a given spot (the player is put beside it first) or on the road nearest it, or the car it last
+//! drove, beside which it is put; before the car, the course waits for the game's own placement of the player after
+//! the load and puts the player back ([`placement`]). It is seated at the
 //! wheel; once the player is seen driving that car, the map waypoint is set and the car gets the road-following
 //! drive task, aimed at a point a little way along GPS slot 0's route and aimed anew as the car goes, so that it
 //! drives the route the game shows. A command that returns was only called: every step is checked by reading the game (the
@@ -13,7 +15,7 @@
 use crate::autosave;
 use crate::gps::{self, Slot};
 use crate::mem::Image;
-use crate::natives::{self, DEFAULT_DRIVING_STYLE, SEAT_DRIVER, ScriptRef, Spawned};
+use crate::natives::{self, DEFAULT_DRIVING_STYLE, OnScriptThread, RunError, SEAT_DRIVER, ScriptRef, Spawned};
 use crate::offsets::path::ROAD_CLASSES;
 use crate::world::{self, Node, Player, Vehicle};
 use pqpnavi_core::guide::{V3, dist2d};
@@ -49,6 +51,13 @@ const DEFAULT_SPEED: f32 = 15.0;
 /// After the player appears, scripts settle this long before the course starts.
 const START_AFTER: Duration = Duration::from_secs(10);
 const JOB_TIMEOUT: Duration = Duration::from_secs(15);
+/// A job no script call started is submitted again until this long after the player appeared: the drive limit,
+/// with room for the setup and the placement wait.
+const COURSE_LIMIT: Duration = Duration::from_secs(1_080);
+/// The game puts the player back where it loaded once per load, 3.9 to 4.8 s after its profile save (evidence 7.7):
+/// 16 to 18 s after the player appeared on most runs, 35 s on one. A player seated before that is pulled out of the
+/// car, so the course waits for it this long from the player appearing.
+const PLACEMENT_WITHIN: Duration = Duration::from_secs(60);
 const TELEPORT_WITHIN: Duration = Duration::from_secs(5);
 /// After a teleport, the world around the new spot streams in this long before a car is spawned there.
 const STREAM_AFTER_TELEPORT: Duration = Duration::from_secs(5);
@@ -325,6 +334,28 @@ impl Clock {
         !self.stop.load(Ordering::Relaxed)
     }
 
+    /// Runs `job` on a script thread. One that no script call started within `JOB_TIMEOUT` is submitted again until
+    /// `COURSE_LIMIT`, since the scripts' `GET_PLAYER_PED` calls pause for 10 s and more while the car stands
+    /// (evidence 7.7); one that started but did not finish still fails.
+    fn job<T: Send + 'static>(
+        &self,
+        what: &str,
+        job: impl FnOnce(&OnScriptThread) -> T + Send + Clone + 'static,
+    ) -> Result<T, RunError> {
+        retried(
+            || natives::run(job.clone(), JOB_TIMEOUT),
+            |e| {
+                let again = self.start.elapsed() < COURSE_LIMIT && !self.stop.load(Ordering::Relaxed);
+                log!(
+                    "COURSE {} {what} job: {e}; {}",
+                    self.at(),
+                    if again { "submitted again" } else { "not again: the course limit has passed" }
+                );
+                again
+            },
+        )
+    }
+
     /// Checks `f` every quarter second for `within`; its first answer and when it came.
     fn wait_for<T>(&self, within: Duration, mut f: impl FnMut() -> Option<T>) -> Option<(T, Duration)> {
         let from = Instant::now();
@@ -335,6 +366,83 @@ impl Clock {
             if from.elapsed() >= within || !self.sleep(Duration::from_millis(250)) {
                 return None;
             }
+        }
+    }
+}
+
+/// Calls `attempt` again while it gives a job no script call started and `again` agrees; any other result is final.
+fn retried<T>(
+    mut attempt: impl FnMut() -> Result<T, RunError>,
+    mut again: impl FnMut(RunError) -> bool,
+) -> Result<T, RunError> {
+    loop {
+        match attempt() {
+            Err(e @ RunError::NotStarted { .. }) if again(e) => {}
+            r => return r,
+        }
+    }
+}
+
+/// What the course's player is given, in the job that seats it and in the job before the course: no wanted level,
+/// invincible, not to be dragged out of the car, ignored by everyone and the police, and blocking events that
+/// would cut the drive task (gta6-natives 3.2).
+fn protect(t: &OnScriptThread, ped: ScriptRef) {
+    t.set_max_wanted_level(0);
+    t.set_player_wanted_level(ped, 0);
+    t.set_entity_invincible(ped, true);
+    t.set_ped_can_be_dragged_out(ped, false);
+    t.set_everyone_ignore_player(ped, true);
+    t.set_police_ignore_player(ped, true);
+    t.set_blocking_of_non_temporary_events(ped, true);
+}
+
+const PROTECTED: &str = "SET_MAX_WANTED_LEVEL 0, SET_PLAYER_WANTED_LEVEL 0, SET_ENTITY_INVINCIBLE player, \
+SET_PED_CAN_BE_DRAGGED_OUT false, SET_EVERYONE_IGNORE_PLAYER, SET_POLICE_IGNORE_PLAYER, SET_BLOCKING_OF_NON_TEMPORARY_EVENTS";
+
+/// The player's drag-out mark (`world::no_drag_out`). `SET_PED_CAN_BE_DRAGGED_OUT` sets it only for a ped that
+/// passes 0x4BE1EB0's check, so a mark not set after `protect` means that call did nothing.
+fn drag_out_mark(img: &Image, guid: u32) -> &'static str {
+    match world::no_drag_out(img, guid) {
+        Some(true) => "set",
+        Some(false) => "not set",
+        None => "unreadable",
+    }
+}
+
+/// Whether the player at `p` was put back at `loaded`, where it stood when the course began, after the course
+/// moved it to `moved_to`. A course that leaves the player within `NEAR_M` of where it loaded cannot tell.
+fn placed_back(p: V3, loaded: V3, moved_to: V3) -> bool {
+    dist3d(p, loaded) <= NEAR_M && dist3d(p, moved_to) > NEAR_M
+}
+
+/// Waits for the game's placement of the player after the load (`placed_back`) until `PLACEMENT_WITHIN` after the
+/// player appeared. Where it put the player when seen; logs either way.
+fn placement(img: &Image, clock: &Clock, loaded: V3, moved_to: V3) -> Option<V3> {
+    let within = PLACEMENT_WITHIN.saturating_sub(clock.start.elapsed());
+    let back = |p: &Player| placed_back(p.pos, loaded, moved_to).then_some(p.pos);
+    match clock.wait_for(within, || world::player(img).as_ref().and_then(back)) {
+        Some((p, after)) => {
+            log!(
+                "COURSE {} placement seen: the game put the player back at {}, {:.1} m from where it loaded, {} ms into the wait",
+                clock.at(),
+                v3(p),
+                dist3d(p, loaded),
+                after.as_millis()
+            );
+            Some(p)
+        }
+        None => {
+            log!(
+                "COURSE {} placement NOT seen within {} s of the player appearing{}; going on",
+                clock.at(),
+                PLACEMENT_WITHIN.as_secs(),
+                if dist3d(loaded, moved_to) <= NEAR_M {
+                    " (the player was not moved away, so it cannot be seen)"
+                } else {
+                    ""
+                }
+            );
+            None
         }
     }
 }
@@ -371,7 +479,8 @@ pub fn install(img: &Image) -> bool {
 pub fn start(img: Image, course: Course, stop: &'static AtomicBool) {
     std::thread::spawn(move || {
         let clock = Clock { start: Instant::now(), stop };
-        autosave::turn_off(&img, &format!("{} session loaded", clock.at()), JOB_TIMEOUT);
+        let when = format!("{} session loaded", clock.at());
+        autosave::confirmed_off(&when, clock.job("autosave", autosave::turn_off(img.clone())));
         if clock.sleep(START_AFTER.saturating_sub(clock.start.elapsed())) {
             let ok = run(&img, &course, &clock);
             log!("COURSE {} verdict: course {}", clock.at(), pass(ok));
@@ -561,7 +670,11 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
         player.vehicle.as_ref().map_or(String::new(), |v| format!(" in car {:08X}", v.guid)),
         last_car.as_ref().map_or("none".to_owned(), |c| format!("{:08X} at {}", c.guid, v3(c.pos)))
     );
-    autosave::turn_off(img, &format!("{} before the course", clock.at()), JOB_TIMEOUT);
+    let when = format!("{} before the course", clock.at());
+    if !autosave::confirmed_off(&when, clock.job("autosave", autosave::turn_off(img.clone()))) {
+        log!("COURSE {} course not started: autosave is not confirmed off", clock.at());
+        return false;
+    }
     let mut ok = true;
     let teleport = match (course.teleport, course.spawn_at) {
         (_, Some((at, heading))) => Some(beside_spawn(at, heading)),
@@ -577,31 +690,25 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
         },
     };
     let waypoint_now = course.waypoint.filter(|_| !course.drive);
-    let protect = course.spawn.is_some();
-    let called = natives::run(
-        move |t| {
-            let ped = t.local_player_ped();
-            if ped == ScriptRef::default() {
-                return Err("GET_PLAYER_PED(local) returned no reference".to_owned());
-            }
-            if protect {
-                t.set_max_wanted_level(0);
-                t.set_player_wanted_level(ped, 0);
-                t.set_entity_invincible(ped, true);
-            }
-            let car = t.players_last_vehicle();
-            if let Some((pos, heading)) = teleport {
-                t.set_entity_coords(ped, pos, heading);
-            }
-            if let Some(w) = waypoint_now {
-                t.set_waypoint(w);
-            }
-            Ok((ped, car))
-        },
-        JOB_TIMEOUT,
-    )
-    .map_err(String::from)
-    .and_then(|r| r);
+    let protected = course.spawn.is_some();
+    let first = move |t: &OnScriptThread| {
+        let ped = t.local_player_ped();
+        if ped == ScriptRef::default() {
+            return Err("GET_PLAYER_PED(local) returned no reference".to_owned());
+        }
+        if protected {
+            protect(t, ped);
+        }
+        let car = t.players_last_vehicle();
+        if let Some((pos, heading)) = teleport {
+            t.set_entity_coords(ped, pos, heading);
+        }
+        if let Some(w) = waypoint_now {
+            t.set_waypoint(w);
+        }
+        Ok((ped, car))
+    };
+    let called = clock.job("first", first).map_err(String::from).and_then(|r| r);
     let (ped, last_ref) = match called {
         Ok(refs) => refs,
         Err(e) => {
@@ -614,13 +721,32 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
         clock.at(),
         ped.0,
         last_ref.0,
-        if protect { ", SET_MAX_WANTED_LEVEL 0, SET_PLAYER_WANTED_LEVEL 0, SET_ENTITY_INVINCIBLE player" } else { "" },
+        if protected {
+            format!(", {PROTECTED}; drag-out mark {}", drag_out_mark(img, player.guid))
+        } else {
+            String::new()
+        },
         teleport.map_or(String::new(), |(p, h)| format!(", SET_ENTITY_COORDS {} heading {h:.0}", v3(p))),
         waypoint_now.map_or(String::new(), |w| format!(", SET_WAYPOINT {}", v3(w))),
     );
 
     if let Some((target, _)) = teleport {
         ok &= check_teleport(img, clock, player.pos, target, course.spawn_at.is_some());
+    }
+    if ok {
+        let moved_to = teleport.map_or(player.pos, |(p, _)| p);
+        if let (Some(at), Some((pos, heading))) = (placement(img, clock, player.pos, moved_to), teleport) {
+            match clock.job("teleport", move |t| t.set_entity_coords(ped, pos, heading)) {
+                Ok(()) => {
+                    log!("COURSE {} called: SET_ENTITY_COORDS {} heading {heading:.0} again", clock.at(), v3(pos))
+                }
+                Err(e) => {
+                    log!("COURSE {} teleport job failed: {e}; course ends", clock.at());
+                    return false;
+                }
+            }
+            ok &= check_teleport(img, clock, at, pos, course.spawn_at.is_some());
+        }
     }
     if let Some(w) = waypoint_now {
         ok &= check_waypoint(img, clock, w).is_some();
@@ -661,20 +787,22 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
             }
         },
     };
-    let seat = natives::run(
-        move |t| {
-            t.set_ped_into_vehicle(ped, car, SEAT_DRIVER);
-            if protect {
-                t.set_entity_invincible(car, true);
-            }
-        },
-        JOB_TIMEOUT,
-    );
+    let seat = clock.job("seat", move |t| {
+        t.set_ped_into_vehicle(ped, car, SEAT_DRIVER);
+        if protected {
+            t.set_entity_invincible(car, true);
+            protect(t, ped);
+        }
+    });
     match seat {
         Ok(()) => log!(
             "COURSE {} called: SET_PED_INTO_VEHICLE driver{}",
             clock.at(),
-            if protect { ", SET_ENTITY_INVINCIBLE car" } else { "" }
+            if protected {
+                format!(", SET_ENTITY_INVINCIBLE car, {PROTECTED}; drag-out mark {}", drag_out_mark(img, player.guid))
+            } else {
+                String::new()
+            }
         ),
         Err(e) => {
             log!("COURSE {} seat job failed: {e}; course ends", clock.at());
@@ -737,7 +865,7 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
         }
     }
 
-    match natives::run(move |t| t.set_waypoint(to), JOB_TIMEOUT) {
+    match clock.job("waypoint", move |t| t.set_waypoint(to)) {
         Ok(()) => log!("COURSE {} called: SET_WAYPOINT {}", clock.at(), v3(to)),
         Err(e) => {
             log!("COURSE {} waypoint job failed: {e}; course ends", clock.at());
@@ -772,11 +900,11 @@ fn route_to(img: &Image, to: V3) -> Option<Slot> {
 /// references and the car's guid; `from` is where the car stands.
 fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3, to: V3, speed: f32) -> bool {
     let (ped, car, guid) = who;
-    let drive_to = move |target: V3| {
-        let task = move |t: &natives::OnScriptThread| {
+    let drive_to = |target: V3| {
+        let task = move |t: &OnScriptThread| {
             t.task_vehicle_drive_to_coord(ped, car, target, speed, DEFAULT_DRIVING_STYLE, ARRIVE_M);
         };
-        natives::run(task, JOB_TIMEOUT)
+        clock.job("drive", task)
     };
     let mut aimed = aim(route_to(img, to).as_ref(), from, to);
     let mut off: Vec<f32> = Vec::new();
@@ -812,7 +940,12 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
                         unread += 1;
                         continue;
                     }
-                    Some(Err(why)) => break Err(format!("the player stopped driving car {guid:08X} ({why})")),
+                    Some(Err(why)) => {
+                        break Err(format!(
+                            "the player stopped driving car {guid:08X} ({why}); drag-out mark {}",
+                            drag_out_mark(img, p.guid)
+                        ));
+                    }
                     Some(Ok(v)) => v.pos,
                 };
                 let now = Instant::now();
@@ -879,10 +1012,10 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
                 }
                 wandered = true;
                 samples.clear();
-                let wander = move |t: &natives::OnScriptThread| {
+                let wander = move |t: &OnScriptThread| {
                     t.task_vehicle_drive_wander(ped, car, speed, DEFAULT_DRIVING_STYLE);
                 };
-                match natives::run(wander, JOB_TIMEOUT) {
+                match clock.job("wander", wander) {
                     Ok(()) => log!(
                         "COURSE {} the car moved under {STALL_M} m in {} s; called TASK_VEHICLE_DRIVE_WANDER",
                         clock.at(),
@@ -1033,6 +1166,36 @@ mod tests {
         // A drive measured against a route for only a few of its samples is not shown to be on it.
         assert!(!course_passes(true, &[1.0, 1.0], 10));
         assert!(course_passes(true, &near, 2));
+    }
+
+    #[test]
+    fn a_job_no_script_call_started_is_submitted_again_and_one_that_started_is_not() {
+        let not_started = RunError::NotStarted { timeout: JOB_TIMEOUT, hook_hits: 12_164 };
+        let unfinished = RunError::Unfinished { timeout: JOB_TIMEOUT };
+        let mut tries = [Err(not_started), Err(not_started), Ok(7)].into_iter();
+        assert_eq!(retried(|| tries.next().unwrap(), |_| true), Ok(7));
+        let mut asked = 0;
+        let mut tries = [Err(unfinished), Ok(7)].into_iter();
+        let r = retried(
+            || tries.next().unwrap(),
+            |_| {
+                asked += 1;
+                true
+            },
+        );
+        assert_eq!((r, asked), (Err(unfinished), 0));
+        let mut tries = [Err(not_started), Ok(7)].into_iter();
+        assert_eq!(retried(|| tries.next().unwrap(), |_| false), Err(not_started));
+    }
+
+    #[test]
+    fn the_placement_is_the_player_put_back_where_it_loaded_after_the_course_moved_it() {
+        // c1-highway-a-s4: loaded floating at the save spot, teleported beside the spawn, put back at gt 67,731.
+        let (loaded, moved_to) = ([-2353.3, -5535.0, 7.7], [-1064.9, -956.2, 3.9]);
+        assert!(placed_back([-2352.7, -5535.0, 7.0], loaded, moved_to));
+        assert!(!placed_back([-1070.7, -961.1, 2.6], loaded, moved_to));
+        // A course that leaves the player where it loaded cannot see it.
+        assert!(!placed_back([-2352.7, -5535.0, 7.0], loaded, loaded));
     }
 
     #[test]
