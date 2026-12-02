@@ -801,3 +801,18 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 
 **로그** (`E:\nabi\gta6-disasm\runs\suite`, SHA-256 앞 16자리, 줄 수): `toll-plaza-n1.log` `CFCF00C788EC686E` 2,641, `.supervisor.log` `DB0574590615574D`, `.meter.txt` `B3460CA9D99BAF1B` 10,308. `toll-plaza-installed1.log` `C9A1163E0B125A6C` 2,457, `.supervisor.log` `902AFA249A2E8B53`, `.meter.txt` `018EC34020F974AD` 11,837.
 
+### 7.13 `main` `f2f80ec` 을 다시 설치한 게임 폴더로 요금소 광장 (2026-12-03, 숨은 데스크톱)
+
+게임 폴더를 `main` `f2f80ec` 에서 `gta6-install` 로 다시 설치했다(06:49:59). `PqpNavi6.dll` 은 `DAB26FEA6B920261`, 프록시 `libHttpClient.GDK.dll` 은 `6D9F5052A53A7CD2` 이고, 원본 `libHttpClient.GDK.orig.dll`(`14D97B3D071E0CE4`)은 그대로 있다. 7.12 의 `toll-plaza-installed1` 과 같은 방법으로 Mandy 에서 한 번 돌렸다(`toll-plaza-installed2`). 러너는 `main` `f2f80ec` 의 `PqpNavi-test.bat`(두 게임이 함께 쓰는 잠금)이었다. 시험 파일에는 빌드(`xinput1_4.dll`)를 넣지 않았다. 그래서 러너는 설치된 `PqpNavi6.dll` 을 그대로 호스트 폴더의 `xinput1_4.dll` 로 복사했다. `PqpNavi.ini` 는 게임 폴더의 것을 그대로 복사했다(`20C653053F3BA0AF`, `volume=65`). `PqpNavi.test.ini` 는 7.12 와 같았다(`6642CE25CF704FC7`, 같은 코스, `voices=` 는 게임 폴더의 `PqpNavi\voices`). GTA IV 와 다른 엔진은 돌지 않았고, 화면 전환은 하지 않았다.
+
+| 실행 | PqpNavi | 음성 불러오기 | 들린 안내 | 요금소 안내 | 판정 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `toll-plaza-installed2` | 게임 폴더에 설치된 `PqpNavi6.dll`(`DAB26FEA6B920261`, `main` `f2f80ec`) | `PqpNavi6 0.1.0 loaded` 세 번(호스트 폴더). `voices in G:\Games\GTA.6.Recomp-InsaneRamZes\PqpNavi\voices: [20개], 3 effects` | 11개 모두 `audible=1`, 미터에서 모두 소리가 났다 | gt 119162 에 338.9 m 앞(14.9 m/s), 350 m 단계 안내(구절 102, 400). 한 번만 나왔다. 차는 gt 147277 에 광장을 지났다(28.1초 뒤, 5.5 m/s) | 도착 PASS(10.3 m, 70초), 경로 유지 PASS(중앙 0.1 m, p90 0.6 m), 안내 PASS(keep_right 8.9초, keep_left 13.3·4.8초, 틀린 안내 0), 게임 GPS 음성 720회 모두 꺼짐. course PASS |
+
+- **안내**: GPS 연결, 시작 인사, keep_right 세 단계(550 m, 350 m, "잠시 후"), lane_right, 요금소, 목적지 단계 둘(550 m, 350 m), keep_left("잠시 후"), 도착의 11개다. 첫 keep_right(428.9 m 앞)는 시작 인사가 난 지 0.2초 뒤에 그 인사를 끊었다(7.11 과 같은 동작). 목적지 20 m 앞의 고가는 차가 11.8 m 앞에 왔을 때 늦어서 버려졌다(`DROP`, `toll-plaza-n1` 과 같다).
+- **소리**: 첫 안내 전 96초 동안 미터 표본 7,983개가 모두 0.000 이었다. 실행 전체에서 미터의 최대는 0.650 이었다. `volume=65` 일 때의 full scale 이다. 효과음 없는 안내(GPS 연결, keep_right 350 m, lane_right, 요금소, 목적지 350 m, 도착)는 full scale 대비 최대 0.584~0.655 였다. 요금소 안내는 최대 0.655, 중앙값 0.484 였다. full scale 에 닿은 표본은 효과음이 나는 구간에만 있었다. 시작 인사와 그것을 끊은 keep_right 550 m, "잠시 후" keep_right 와 그 앞에 이어진 목적지 550 m, "잠시 후" keep_left 였다. 이 빌드의 도착 안내는 구절 901 하나였다. 효과음이 없었고 full scale 에 닿지 않았다.
+- **설치된 빌드가 이제 `main` 과 같다**: 7.12 의 `toll-plaza-installed1`(2026-12-02 21:06 빌드)은 소리가 없었고 요금소 안내도 없었다. 다시 설치한 빌드는 같은 코스에서 모든 안내를 소리로 냈고, 요금소 안내도 냈다.
+- **정리**: 판정 뒤 게임은 목적지에 서 있었다. 약 12분 뒤(07:07) `leonida.exe` 를 끝냈고, 러너는 0 으로 끝났다. pending 표시는 남지 않았다. 게임 폴더에는 `PqpNavi6.dll`(`DAB26FEA6B920261`)과 프록시, 원본 `libHttpClient.GDK.orig.dll` 이 설치 직후와 같은 해시로 돌아왔다. 호스트 폴더(`mandy\d3d12\target\diag`)에는 `xinput1_4.dll` 과 PqpNavi 파일이 남지 않았다. 공용 잠금 `%ProgramData%\PqpNavi\test-run.lock` 도 풀렸다. 보통 플레이 상태다. GPU 장치 손실(`0x887A0005`)은 없었다.
+
+**로그** (`E:\nabi\gta6-disasm\runs\suite`, SHA-256 앞 16자리, 줄 수): `toll-plaza-installed2.log` `89660E386F409FE7` 10,373, `.supervisor.log` `6E76DBEA32499D7C`, `.meter.txt` `B7CD81A2FC6EC27D` 70,497.
+
