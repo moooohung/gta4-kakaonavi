@@ -1,0 +1,26 @@
+# Its own workspace: the proxy is a no_std DLL with no C runtime, which needs panic = "abort" in every profile, and the
+# gtaVI workspace's connector keeps unwinding.
+[workspace]
+resolver = "3"
+members = [".", "fake-original", "abi-test"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "AGPL-3.0-or-later"
+
+[package]
+name = "gta6-title-proxy"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

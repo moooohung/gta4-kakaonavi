@@ -1,0 +1,9 @@
+[package]
+name = "abi-test"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+gta6-install = { path = "../../crates/gta6-install" }

@@ -1,0 +1,10 @@
+[package]
+name = "fake-original"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+test = false
