@@ -92,6 +92,7 @@ public static class PqpLaunch
 
     public static void Status()
     {
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         var supervisorPid = int.Parse(Environment.GetEnvironmentVariable("PQPNAVI_SUPERVISOR_PID"), CultureInfo.InvariantCulture);
         var desktop = Environment.GetEnvironmentVariable("GAME_DESKTOP");
         var log = Path.Combine(Environment.GetEnvironmentVariable("HOST_DIR"), "PqpNavi.log");
@@ -156,9 +157,9 @@ public static class PqpLaunch
             worker.SetApartmentState(ApartmentState.STA);
             worker.Start();
             using var form = new NonactivatingForm(true, "PqpNavi 시험", new Size(305, 216));
-            var details = new Label { Bounds = new Rectangle(16, 14, 273, 154) };
+            var details = new Label { Bounds = form.Scaled(new Rectangle(16, 14, 273, 154)) };
             form.Controls.Add(details);
-            var watch = form.Action("게임 보기", new Rectangle(16, 168, 116, 32), () =>
+            var watch = form.Action("게임 보기", form.Scaled(new Rectangle(16, 168, 116, 32)), () =>
             {
                 lock (gate)
                     if (ready && !ended && !supervisor.HasExited && SwitchDesktop(test)) watching = true;
@@ -218,7 +219,8 @@ public static class PqpLaunch
             if (!SetThreadDesktop(test)) { Console.Error.WriteLine(new Win32Exception().Message); return; }
             using var form = new NonactivatingForm(false, "PqpNavi 시험", new Size(218, 34));
             form.StartPosition = FormStartPosition.Manual;
-            form.Location = new Point(Screen.PrimaryScreen.Bounds.Left + 24, Screen.PrimaryScreen.Bounds.Top + 24);
+            var margin = form.Scaled(new Rectangle(24, 24, 0, 0)).Location;
+            form.Location = new Point(Screen.PrimaryScreen.Bounds.Left + margin.X, Screen.PrimaryScreen.Bounds.Top + margin.Y);
             form.TopMost = true;
             var window = form.Handle;
             if (!RegisterHotKey(window, ReturnKey, CtrlAltNoRepeat, F9))
@@ -255,6 +257,64 @@ public static class PqpLaunch
         }
     }
 
+    static class Identity
+    {
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore
+        {
+            void GetCount(out uint count);
+            void GetAt(uint index, out Key key);
+            void GetValue(ref Key key, out Value value);
+            void SetValue(ref Key key, ref Value value);
+            void Commit();
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        struct Key
+        {
+            public Guid format;
+            public uint id;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        struct Value
+        {
+            [FieldOffset(0)] public ushort type;
+            [FieldOffset(8)] public IntPtr text;
+            [FieldOffset(8)] public short flag;
+        }
+
+        [DllImport("shell32.dll", PreserveSig = false)]
+        [return: MarshalAs(UnmanagedType.Interface)]
+        static extern IPropertyStore SHGetPropertyStoreForWindow(IntPtr window, ref Guid iid);
+
+        static readonly Guid AppUserModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        const uint Id = 5, DisplayName = 4, PreventPinning = 9;
+        const ushort Empty = 0, Bool = 11, Text = 31;
+
+        // A null id takes the identity off again, as a window must before it is destroyed.
+        public static void Set(IntPtr window, string id, string name)
+        {
+            var iid = typeof(IPropertyStore).GUID;
+            var store = SHGetPropertyStoreForWindow(window, ref iid);
+            try
+            {
+                Put(store, DisplayName, id == null ? new Value() : new Value { type = Text, text = Marshal.StringToCoTaskMemUni(name) });
+                Put(store, PreventPinning, id == null ? new Value() : new Value { type = Bool, flag = -1 });
+                Put(store, Id, id == null ? new Value() : new Value { type = Text, text = Marshal.StringToCoTaskMemUni(id) });
+                store.Commit();
+            }
+            finally { Marshal.ReleaseComObject(store); }
+        }
+
+        static void Put(IPropertyStore store, uint id, Value value)
+        {
+            var key = new Key { format = AppUserModel, id = id };
+            try { store.SetValue(ref key, ref value); }
+            finally { if (value.type == Text) Marshal.FreeCoTaskMem(value.text); }
+        }
+    }
+
     sealed class NonactivatingForm : Form
     {
         readonly bool taskbar;
@@ -264,13 +324,30 @@ public static class PqpLaunch
             this.taskbar = taskbar;
             Text = title;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = size;
+            ClientSize = Scaled(new Rectangle(Point.Empty, size)).Size;
             ShowInTaskbar = taskbar;
             FormBorderStyle = taskbar ? FormBorderStyle.FixedSingle : FormBorderStyle.None;
             ControlBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = SystemColors.Window;
             Font = SystemFonts.MessageBoxFont;
+        }
+        public Rectangle Scaled(Rectangle r)
+        {
+            int At(int v) => v * DeviceDpi / 96;
+            return new Rectangle(At(r.X), At(r.Y), At(r.Width), At(r.Height));
+        }
+        // The taskbar names a window's button after its process, pwsh, unless the window carries an app identity of
+        // its own with a display name.
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (taskbar) Identity.Set(Handle, "PqpNavi.Test", Text);
+        }
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            if (taskbar) Identity.Set(Handle, null, null);
+            base.OnHandleDestroyed(e);
         }
         protected override bool ShowWithoutActivation => true;
         protected override CreateParams CreateParams
