@@ -19,7 +19,7 @@ fn main() {
             Some((id.parse().ok()?, ms.parse().ok()?))
         })
         .collect();
-    voice.extend([(effect::ARRIVE, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
+    voice.extend([(effect::ALARM, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
     let mut paths: Vec<_> = std::fs::read_dir(root.join("tests/data"))
         .unwrap()
         .map(|e| e.unwrap().path())

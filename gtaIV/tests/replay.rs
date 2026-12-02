@@ -5,7 +5,7 @@
 
 use navpack::{Event, effect, phrase};
 use pqpnavi::replay::{Said, Session, evaluate};
-use pqpnavi_core::guide::{Limits, Phrasebook};
+use pqpnavi_core::guide::{DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Limits, Phrasebook, V3, dist2d};
 use std::path::Path;
 
 /// 여성 (every phrase), 뽀로로 (alternate takes, long greetings) and `SPARSE`. Every shipped voice has every
@@ -40,7 +40,7 @@ fn load(root: &Path, id: &str) -> Phrasebook {
         })
         .collect();
     // The shared effects (the app's snd_0, snd_3 and snd_5).
-    voice.extend([(effect::ARRIVE, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
+    voice.extend([(effect::ALARM, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
     voice
 }
 
@@ -237,6 +237,72 @@ fn road_data_cues_are_said_by_voices_with_their_phrases_only() {
         "{korean:?}"
     );
     assert_eq!(cues(SPARSE), []);
+}
+
+/// A car within this of a junction's node drove through the junction.
+const THROUGH_M: f32 = 20.0;
+
+#[test]
+fn every_red_light_camera_the_car_drives_through_chimes_once_there() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut through_cameras = 0;
+    // 뽀로로 at the default limits passes a camera while the toll cue after it holds the speaker.
+    let default = Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH);
+    let drives = [("snd_default_woman_kor", Limits::from_kmh(50, 110)), ("20150514-00033", default)];
+    let sessions = sessions(root);
+    for (id, limits) in drives {
+        let voice = load(root, id);
+        for (i, session) in sessions.iter().enumerate() {
+            let (said, dropped) = session.replay_with(&voice, limits);
+            let warnings = || said.iter().chain(&dropped).filter(|s| s.say.event == Event::RedLightCamera);
+            let mut cameras: Vec<(u32, V3)> = warnings().filter_map(|s| Some((s.run, s.say.node?))).collect();
+            cameras.dedup();
+            for &(run, node) in &cameras {
+                let through = session.ticks.iter().any(|t| t.run == run && dist2d(t.snap.pos, node) < THROUGH_M);
+                let at = |s: &&Said| s.run == run && s.say.event == Event::Alarm && s.say.node == Some(node);
+                let chimes: Vec<&Said> = said.iter().filter(at).collect();
+                // A chime the speaker never frees up for is dropped only on the car's last step within 100 m.
+                let given_up = dropped.iter().filter(at).all(|d| d.say.remaining_m.is_some_and(|r| r <= -90.0));
+                let heard = chimes.len() + dropped.iter().filter(at).count();
+                assert!(given_up && heard == usize::from(through), "{id} session {i} run {run} camera {node:?}");
+                for c in chimes {
+                    assert_eq!(c.say.utterance.ids(), [effect::ALARM]);
+                    assert!(c.say.remaining_m.is_some_and(|r| r <= 0.0 && r > -100.0), "{:?}", c.say);
+                }
+                through_cameras += usize::from(through);
+            }
+            for c in said.iter().filter(|s| s.say.event == Event::Alarm) {
+                assert!(cameras.iter().any(|&(run, node)| c.run == run && c.say.node == Some(node)), "{:?}", c.say);
+            }
+        }
+    }
+    assert!(through_cameras > 0);
+}
+
+#[test]
+fn the_last_stage_chime_opens_only_cues_at_the_routes_guide_points_and_not_the_arrival() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut safety_soon = 0;
+    for id in VOICES {
+        for s in all_said(root, id) {
+            let ids = s.say.utterance.ids();
+            let safety = matches!(
+                s.say.event,
+                Event::RedLightCamera
+                    | Event::RailCrossing
+                    | Event::SteepGrade
+                    | Event::RestArea
+                    | Event::LastRestArea
+                    | Event::AlternativeRoute
+            );
+            assert!(!(safety && ids.contains(&effect::LAST_STAGE)), "{id}: {:?}", s.say);
+            safety_soon += usize::from(safety && ids.contains(&phrase::SOON));
+            if s.say.event == Event::Arrive {
+                assert!(ids.iter().all(|&p| p < effect::EFFECT_BASE), "{id}: {:?}", s.say);
+            }
+        }
+    }
+    assert!(safety_soon > 0);
 }
 
 #[test]

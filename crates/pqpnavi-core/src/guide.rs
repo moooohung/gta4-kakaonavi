@@ -115,6 +115,8 @@ const CAMERA_CELL_M: f32 = 120.0;
 const CAMERA_SHARE: f64 = 0.35;
 /// The camera warning is for a car on its way to the junction, not one standing at it.
 const MOVING_MIN_SPEED: f32 = 2.0;
+/// The app chimes at a camera from the moment the car reaches it until the car is this far past it.
+const CHIME_PAST_M: f32 = 100.0;
 /// Lane guidance needs at least this many lanes in the route's direction before the maneuver.
 const LANE_GUIDANCE_MIN_LANES: u8 = 2;
 /// A weather's warning is said again only this long after the last one.
@@ -1300,6 +1302,8 @@ pub struct Guide {
     /// The forks into tunnels, overpasses and underpasses the route showed, by node: their cues announce the
     /// structure, so it gets no cue of its own.
     forks_into: Vec<(V3, Event)>,
+    /// The cameras the car reached whose chime is still due: a game drops the route's points behind the car.
+    reached: Vec<V3>,
     /// The next maneuver seen last step, to notice when the car passed it.
     next_maneuver: Option<Key>,
     continue_since: Option<u32>,
@@ -1350,6 +1354,7 @@ impl Guide {
             following_since: None,
             waiting: Vec::new(),
             forks_into: Vec::new(),
+            reached: Vec::new(),
             next_maneuver: None,
             continue_since: None,
             weather_was: Weather::Clear,
@@ -1386,6 +1391,7 @@ impl Guide {
         self.departed = false;
         self.following_since = None;
         self.forks_into.clear();
+        self.reached.clear();
         self.next_maneuver = None;
         self.continue_since = None;
         self.speeding_since = None;
@@ -1395,6 +1401,24 @@ impl Guide {
     fn utter(&self, cue: impl Into<Cue>, when: When) -> Option<(Utterance, u32)> {
         let u = compose(cue, when, |id| self.book.contains_key(&id))?;
         Some((u, u.ids().iter().map(|id| self.book[id]).sum()))
+    }
+
+    /// The chimes at the cameras the car reached at `pos`, each once until the car is `CHIME_PAST_M` from it.
+    fn chimes(&mut self, pos: V3) -> Vec<Candidate> {
+        let played = &self.played;
+        self.reached.retain(|&n| dist2d(n, pos) < CHIME_PAST_M && !played.contains(&Key::new(n, Event::Alarm, None)));
+        let Some((utterance, duration_ms)) = self.utter(Event::Alarm, When::Now) else { return Vec::new() };
+        let say = |node: V3| Say {
+            event: Event::Alarm,
+            at_m: None,
+            duration_ms,
+            remaining_m: Some(-dist2d(node, pos)),
+            node: Some(node),
+            utterance,
+            then: None,
+        };
+        let chime = |&node: &V3| Candidate::new(Rank::ContextNow, say(node), Some(Key::new(node, Event::Alarm, None)));
+        self.reached.iter().map(chime).collect()
     }
 
     fn say_now(&self, event: Event, now: u32) -> Option<Announcement> {
@@ -1787,6 +1811,14 @@ impl Guide {
         }
         for c in contexts_with(route, self.camera_mode) {
             let rem = cum[c.index] + c.ahead_m - at.along_m;
+            if c.event == Event::RedLightCamera
+                && rem <= 0.0
+                && rem > -CHIME_PAST_M
+                && !self.reached.contains(&c.node)
+                && !self.played.contains(&Key::new(c.node, Event::Alarm, None))
+            {
+                self.reached.push(c.node);
+            }
             let entered = self.forks_into.iter().any(|&(n, e)| e == c.event && dist2d(n, c.node) < CONTEXT_MERGE_M);
             let unsaid = match c.event {
                 Event::RedLightCamera => s.speed < MOVING_MIN_SPEED,
@@ -1859,6 +1891,7 @@ impl Guide {
                     candidates = self.route_candidates(route, s, &mut step);
                 }
             }
+            candidates.extend(self.chimes(s.pos));
             if let Some(event) = s.weather.warning()
                 && s.weather != self.weather_was
                 && self.weather_said.iter().all(|&(w, t)| w != s.weather || now.wrapping_sub(t) >= WEATHER_REPEAT_MS)

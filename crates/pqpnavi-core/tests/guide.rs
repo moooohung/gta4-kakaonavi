@@ -1092,6 +1092,20 @@ fn signal_in_a_camera_cell_is_warned_once_with_its_distance() {
 }
 
 #[test]
+fn a_red_light_camera_chimes_once_as_the_car_reaches_it() {
+    let mut voice = book(&[]);
+    voice.insert(effect::ALARM, 760);
+    let said = drive(&signalled_route(60.0), &voice, CITY);
+    let chimes: Vec<&(f32, Say)> = said.iter().filter(|(_, s)| s.event == Event::Alarm).collect();
+    assert_eq!(chimes.len(), 1, "{:?}", events(&said));
+    let (along, say) = chimes[0];
+    assert_eq!(say.utterance.ids(), [effect::ALARM]);
+    assert!((760.0..860.0).contains(along), "chimed {:.0} m past the lights", along - 760.0);
+    // Without the chime, nothing is said there.
+    assert!(!drive(&signalled_route(60.0), &book(&[]), CITY).iter().any(|(_, s)| s.event == Event::Alarm));
+}
+
+#[test]
 fn signal_outside_camera_cells_or_voice_without_the_phrase_gets_no_camera_warning() {
     let warned = |route: &Route, book: &Phrasebook| {
         drive(route, book, CITY).iter().any(|(_, s)| s.event == Event::RedLightCamera)

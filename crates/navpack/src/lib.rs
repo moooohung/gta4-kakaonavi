@@ -115,6 +115,8 @@ events! {
     /// The next maneuver, to the left or right, is taken from those lanes.
     LaneLeft = "lane_left",
     LaneRight = "lane_right",
+    /// The car reaches a red-light camera: the app's chime alone.
+    Alarm = "alarm",
 }
 
 /// Phrase ids shared by every voice.
@@ -373,17 +375,17 @@ pub mod phrase {
     ];
 }
 
-/// Sound effects the app plays right before its voice. They are shared by every voice and
+/// Sound effects the app plays with its voice. They are shared by every voice and
 /// ship with the mod's voice data as `effects/<name>.mp3`; in an utterance, effect `i` of `EFFECTS` is the id
 /// `EFFECT_BASE + i`, above every phrase id and take.
 pub mod effect {
     pub const EFFECT_BASE: u16 = 0xF000;
     pub const EFFECTS: &[&str] = &["snd_0", "snd_3", "snd_5"];
-    /// Before "도착" at the destination.
-    pub const ARRIVE: u16 = EFFECT_BASE;
-    /// Before "시작".
+    /// The chime the app plays alone where the car reaches a camera or a via point.
+    pub const ALARM: u16 = EFFECT_BASE;
+    /// Before "시작" and "안전운전을 시작합니다".
     pub const START: u16 = EFFECT_BASE + 1;
-    /// Before the last stage of a place ahead, the one said with "잠시 후".
+    /// Before the last stage of a guide point of the route ahead, the one said with "잠시 후".
     pub const LAST_STAGE: u16 = EFFECT_BASE + 2;
 
     pub fn id(name: &str) -> Option<u16> {
@@ -695,15 +697,13 @@ pub fn compose(cue: impl Into<Cue>, when: When, has: impl Fn(u16) -> bool) -> Op
     if let (Event::Toll, When::Now, Detail::Fare(won)) = (cue.event, when, cue.detail) {
         return fare(&has, won);
     }
+    if cue.event == Event::Alarm {
+        return has(effect::ALARM).then(|| Utterance::from_ids(&[effect::ALARM]));
+    }
     let mut u = Utterance::default();
     if let Some(id) = notice(&has, cue.event) {
-        let lead = match cue.event {
-            Event::Start | Event::SafeStart => Some(effect::START),
-            Event::Arrive => Some(effect::ARRIVE),
-            _ => None,
-        };
-        if let Some(fx) = lead.filter(|&fx| has(fx)) {
-            u.push(fx);
+        if matches!(cue.event, Event::Start | Event::SafeStart) && has(effect::START) {
+            u.push(effect::START);
         }
         u.push(id);
         return Some(u);
@@ -713,7 +713,17 @@ pub fn compose(cue: impl Into<Cue>, when: When, has: impl Fn(u16) -> bool) -> Op
         When::Stage(stage, remaining) => Some(distance(&has, stage, remaining)?),
         When::Now => first(&has, &[phrase::SOON]),
     };
-    if (when == When::Now || lead == Some(phrase::SOON)) && has(effect::LAST_STAGE) {
+    // The app's safety objects, highway services and other routes are no guide points of the route.
+    let guide_point = !matches!(
+        cue.event,
+        Event::RedLightCamera
+            | Event::RailCrossing
+            | Event::SteepGrade
+            | Event::RestArea
+            | Event::LastRestArea
+            | Event::AlternativeRoute
+    );
+    if guide_point && (when == When::Now || lead == Some(phrase::SOON)) && has(effect::LAST_STAGE) {
         u.push(effect::LAST_STAGE);
     }
     // The app calls for attention in the first warning of a maneuver or the destination, not of another route.
@@ -909,14 +919,24 @@ mod tests {
     }
 
     #[test]
-    fn effects_lead_start_arrival_and_the_last_stage_only() {
+    fn effects_play_where_the_app_plays_them() {
         let has = |id: u16| !(phrase::TAKE_STEP..effect::EFFECT_BASE).contains(&id);
         assert_eq!(ids(Event::Start, When::Now, has), Some(vec![effect::START, 900]));
         assert_eq!(ids(Event::SafeStart, When::Now, has), Some(vec![effect::START, 9001]));
-        assert_eq!(ids(Event::Arrive, When::Now, has), Some(vec![effect::ARRIVE, 901]));
+        assert_eq!(ids(Event::Arrive, When::Now, has), Some(vec![901]));
+        assert_eq!(ids(Event::Alarm, When::Now, has), Some(vec![effect::ALARM]));
+        assert_eq!(ids(Event::Alarm, When::Now, |id| id != effect::ALARM), None);
+        // The chime of the last stage opens the cues at the route's guide points only.
         assert_eq!(ids(Event::TurnLeft, When::Now, has), Some(vec![effect::LAST_STAGE, 101, 300]));
         assert_eq!(ids(Event::TurnLeft, near(250.0), has), Some(vec![effect::LAST_STAGE, 101, 300]));
         assert_eq!(ids(Event::TurnLeft, near(350.0), has), Some(vec![102, 300]));
+        assert_eq!(ids(Event::Toll, near(250.0), has), Some(vec![effect::LAST_STAGE, 101, phrase::TOLL]));
+        assert_eq!(ids(Event::Tunnel, When::Now, has), Some(vec![effect::LAST_STAGE, 101, phrase::ENTER_TUNNEL]));
+        assert_eq!(ids(Event::Destination, near(250.0), has), Some(vec![effect::LAST_STAGE, 101, 314]));
+        assert_eq!(ids(Event::RedLightCamera, near(250.0), has), Some(vec![101, phrase::RED_LIGHT_CAMERA]));
+        assert_eq!(ids(Event::RailCrossing, near(250.0), has), Some(vec![101, phrase::RAIL_CROSSING]));
+        assert_eq!(ids(Event::SteepGrade, near(250.0), has), Some(vec![101, phrase::STEEP_GRADE]));
+        assert_eq!(ids(Event::RestArea, near(250.0), has), Some(vec![101, phrase::REST_AREA]));
         assert_eq!(ids(Event::Recompute, When::Now, has), Some(vec![902]));
         assert_eq!(ids(Event::SharpCurve, When::Now, has), Some(vec![1001]));
     }

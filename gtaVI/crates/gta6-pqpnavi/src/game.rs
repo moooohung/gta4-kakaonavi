@@ -799,7 +799,7 @@ mod tests {
                 Some((p.parse().ok()?, ms.parse().ok()?))
             })
             .collect();
-        book.extend([(effect::ARRIVE, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
+        book.extend([(effect::ALARM, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
         let frames = crate::replay::parse(&log).unwrap();
         let limits = Limits::from_kmh(DEFAULT_SPEED_LIMIT_KMH, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH);
         let books = HashMap::from([(voice.to_owned(), book)]);

@@ -32,7 +32,7 @@ Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연�
 
 - 목소리 파일: `<목소리ID>.dlc` 파일을 압축을 풀지 않고 그대로 `PqpNavi/voices/` 폴더에 넣습니다.
   - 기본 목소리 ID 예시: `snd_default_woman_kor`(여성), `snd_default_man_kor`(남성), `20150514-00033`(뽀로로)
-- 효과음 파일: 안내 효과음 3개를 각각 `snd_0.mp3`, `snd_3.mp3`, `snd_5.mp3` 이름으로 `PqpNavi/voices/effects/` 폴더에 넣습니다.
+- 효과음 파일: 안내 효과음 3개를 각각 `snd_0.mp3`, `snd_3.mp3`, `snd_5.mp3` 이름으로 `PqpNavi/voices/effects/` 폴더에 넣습니다. 각 효과음이 나는 곳은 [docs/effects.md](docs/effects.md)에 있습니다.
 - 표시 이름 설정 (선택): `PqpNavi/voices/voices.tsv` 파일에 한 줄에 하나씩 `목소리ID<탭>표시 이름` 형식으로 적어 두면 게임 내에서 해당 이름으로 표시됩니다. 파일이 없거나 목록에 없는 항목은 목소리 ID가 그대로 표시됩니다.
 
 ## 설치 방법

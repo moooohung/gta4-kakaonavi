@@ -36,7 +36,7 @@ fn book(id: &str) -> Phrasebook {
         })
         .collect();
     // The shared effects (the app's snd_0, snd_3 and snd_5).
-    book.extend([(effect::ARRIVE, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
+    book.extend([(effect::ALARM, 760), (effect::START, 1540), (effect::LAST_STAGE, 630)]);
     book
 }
 
