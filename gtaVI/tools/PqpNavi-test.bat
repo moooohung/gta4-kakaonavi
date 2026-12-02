@@ -16,15 +16,18 @@ if "%~1"=="__private" (
 )
 rem Runs GTA 6 once in one of its engines with PqpNavi's test settings and then puts the user's own files back,
 rem whichever way the game ends. Each engine lives in its own folder of the game folder and starts the way its own
-rem README says; its saves and settings are copied first and put back afterwards, so a test drive changes no save:
+rem README says; its saves and settings are copied first and put back afterwards, so a test drive changes no save.
+rem The engine's host program imports xinput1_4.dll and so loads PqpNavi only from its own folder (the game folder is
+rem not on its DLL search path), and PqpNavi reads its ini files and the pending mark (_pqpnavi-test\pending) and
+rem writes PqpNavi.log beside itself: the test files go to the host's folder.
 rem   foxhound  foxhound\Foxhound.exe --play: the saved launcher.ini settings and the shader and pipeline caches built
-rem             with them. Saves %LOCALAPPDATA%\victory\data; settings %LOCALAPPDATA%\foxhound\launcher.ini and
-rem             controls.txt, %LOCALAPPDATA%\victory\victory-settings.txt.
-rem   mandy     mandy\scripts\play-d3d12.ps1 -Game <game folder>: builds mandy\d3d12\target\diag\leonida.exe when it
-rem             is missing, translates the shaders and runs the title. Saves and the title's settings
+rem             with them. Host foxhound\victory.exe. Saves %LOCALAPPDATA%\victory\data; settings
+rem             %LOCALAPPDATA%\foxhound\launcher.ini and controls.txt, %LOCALAPPDATA%\victory\victory-settings.txt.
+rem   mandy     mandy\scripts\play-d3d12.ps1 -Game <game folder>: builds mandy\d3d12\target\diag\leonida.exe, the
+rem             host, when it is missing, translates the shaders and runs the title. Saves and the title's settings
 rem             %LOCALAPPDATA%\Leonida\d3d12\data.
 rem   leila     leila\leila.exe opens its window, and PLAY there starts its engine, which it unpacks as
-rem             %LOCALAPPDATA%\Leila\engine\victory.exe. Saves %LOCALAPPDATA%\Leila\data; settings
+rem             %LOCALAPPDATA%\Leila\engine\victory.exe, the host. Saves %LOCALAPPDATA%\Leila\data; settings
 rem             %APPDATA%\Leila\config.json and %LOCALAPPDATA%\Leila\bindings.ini.
 rem If an earlier run never got to put the files back, they go back before anything else, for the engine that run
 rem used; the saves as they are then (a normal launch may have saved since) are first copied to
@@ -93,7 +96,7 @@ for %%E in (foxhound mandy leila) do if /i "%~1"=="%%E" (
 )
 exit /b 0
 
-rem Sets what a run in engine %1 starts, waits for, and backs up.
+rem Sets what a run in engine %1 starts, waits for, backs up, and where its host program runs.
 :engine
 for %%E in (foxhound mandy leila) do if /i "%~1"=="%%E" goto engine_%%E
 echo Unknown engine "%~1": foxhound, mandy or leila.
@@ -103,6 +106,7 @@ exit /b 1
 set "ENGINE=foxhound"
 set "ENGINE_DIR=%GAME_DIR%\foxhound"
 set "LAUNCHER=%GAME_DIR%\foxhound\Foxhound.exe"
+set "HOST_DIR=%GAME_DIR%\foxhound"
 set "PROCS=Foxhound.exe victory.exe"
 set "PROC_DIRS=%GAME_DIR%\foxhound"
 set SETTINGS="%LOCALAPPDATA%\foxhound\launcher.ini" "%LOCALAPPDATA%\foxhound\controls.txt" "%LOCALAPPDATA%\victory\victory-settings.txt"
@@ -113,6 +117,7 @@ exit /b 0
 set "ENGINE=mandy"
 set "ENGINE_DIR=%GAME_DIR%\mandy"
 set "LAUNCHER=%GAME_DIR%\mandy\scripts\play-d3d12.ps1"
+set "HOST_DIR=%GAME_DIR%\mandy\d3d12\target\diag"
 set "PROCS=leonida.exe"
 set "PROC_DIRS=%GAME_DIR%\mandy"
 set "SETTINGS="
@@ -124,6 +129,7 @@ exit /b 0
 set "ENGINE=leila"
 set "ENGINE_DIR=%GAME_DIR%\leila"
 set "LAUNCHER=%GAME_DIR%\leila\leila.exe"
+set "HOST_DIR=%LOCALAPPDATA%\Leila\engine"
 set "PROCS=leila.exe victory.exe"
 set "PROC_DIRS=%GAME_DIR%\leila|%LOCALAPPDATA%\Leila\engine"
 set SETTINGS="%APPDATA%\Leila\config.json" "%LOCALAPPDATA%\Leila\bindings.ini"
@@ -157,8 +163,8 @@ type nul > "%BACKUP%\absent_game.txt" || goto backup_failed
 type nul > "%BACKUP%\absent_local.txt" || goto backup_failed
 
 for %%F in (%GAME_FILES%) do (
-    if exist "%GAME_DIR%\%%F" (
-        copy /y "%GAME_DIR%\%%F" "%BACKUP%\game\%%F" >nul || goto backup_failed
+    if exist "%HOST_DIR%\%%F" (
+        copy /y "%HOST_DIR%\%%F" "%BACKUP%\game\%%F" >nul || goto backup_failed
     ) else (
         >>"%BACKUP%\absent_game.txt" echo %%F
     )
@@ -215,13 +221,16 @@ if not "%MARK%"=="%PQPNAVI_TEST_RUN%" (
     exit /b 1
 )
 
-rem Apply test files / staged DLLs if present in _pqpnavi-test, and wipe stale PqpNavi.log.
+rem Apply test files / staged DLLs if present in _pqpnavi-test, mark the run for PqpNavi beside the host, and wipe
+rem stale PqpNavi.log.
+if not exist "%HOST_DIR%\_pqpnavi-test\" md "%HOST_DIR%\_pqpnavi-test" || goto apply_failed
+(echo %PQPNAVI_TEST_RUN%)>"%HOST_DIR%\_pqpnavi-test\pending" || goto apply_failed
 for %%F in (xinput1_4.dll winmm.dll PqpNavi6.dll PqpNavi.ini PqpNavi.test.ini) do (
     if exist "%STATE%\%%F" (
-        copy /y "%STATE%\%%F" "%GAME_DIR%\%%F" >nul || goto apply_failed
+        copy /y "%STATE%\%%F" "%HOST_DIR%\%%F" >nul || goto apply_failed
     )
 )
-if exist "%GAME_DIR%\PqpNavi.log" del "%GAME_DIR%\PqpNavi.log"
+if exist "%HOST_DIR%\PqpNavi.log" del "%HOST_DIR%\PqpNavi.log"
 
 set "RUN_RC=0"
 if defined DRY_RUN goto ran
@@ -285,16 +294,19 @@ call :keep_current || (
     exit /b 1
 )
 set "FAILED="
-if exist "%GAME_DIR%\PqpNavi.log" copy /y "%GAME_DIR%\PqpNavi.log" "%STATE%\last-run.log" >nul
+if exist "%HOST_DIR%\PqpNavi.log" copy /y "%HOST_DIR%\PqpNavi.log" "%STATE%\last-run.log" >nul
 
 for %%F in (%GAME_FILES%) do (
     if exist "%BACKUP%\game\%%F" (
-        copy /y "%BACKUP%\game\%%F" "%GAME_DIR%\%%F" >nul || set "FAILED=1"
+        copy /y "%BACKUP%\game\%%F" "%HOST_DIR%\%%F" >nul || set "FAILED=1"
     ) else (
-        if exist "%GAME_DIR%\%%F" del /f /q "%GAME_DIR%\%%F" >nul 2>&1
-        if exist "%GAME_DIR%\%%F" set "FAILED=1"
+        if exist "%HOST_DIR%\%%F" del /f /q "%HOST_DIR%\%%F" >nul 2>&1
+        if exist "%HOST_DIR%\%%F" set "FAILED=1"
     )
 )
+if exist "%HOST_DIR%\_pqpnavi-test\pending" del /f /q "%HOST_DIR%\_pqpnavi-test\pending" >nul 2>&1
+if exist "%HOST_DIR%\_pqpnavi-test\pending" set "FAILED=1"
+if exist "%HOST_DIR%\_pqpnavi-test\" rd "%HOST_DIR%\_pqpnavi-test" >nul 2>&1
 
 if defined SETTINGS for %%F in (%SETTINGS%) do call :restore_one "%%~F" "%BACKUP%\local\%%~nxF"
 if exist "%BACKUP%\saves\" (
