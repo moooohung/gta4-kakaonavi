@@ -147,7 +147,21 @@ fn sparse_voice_says_bare_maneuvers_at_the_turn_and_skips_what_it_cannot_say() {
 /// - "왼쪽 지하차도로 진입하세요" at 1128.4,-335.2 (sessions 1796112557 and 1796113736, run 4): the route bends 30°
 ///   left there, and its branch dips from 17.2 m to 8.8 m under a road at 19.5 m 110 m on, with no junction
 ///   between. Run 1 drives the same crossing the other way and stays level, so it gets no fork phrase.
-const FORKS: [(u16, [f32; 2]); 2] = [(333, [999.0, 102.5]), (350, [1128.4, -335.2])];
+/// - "왼쪽 고가도로 옆길입니다" at 1487.8,-326.8 (session-1796222093 run 5): the route keeps left on a level road
+///   (the car stays at 13.8 m), while the other branch, farther right, climbs from 13.4 m to 25.7 m over a road at
+///   13.5 m.
+/// - "오른쪽 고가도로로 진입하세요" at 1754.4,884.6 and 2251.5,573.4 (session-1796222093 runs 2 and 4): the route's
+///   branch climbs over a road, and the car with it (to 22 m and 12 m).
+/// - "오른쪽 지하차도로 진입하세요" at 2070.0,287.5 (session-1796222093 run 2): the route's branch dips under a road,
+///   and the car from 18.9 m to 11 m.
+const FORKS: [(u16, [f32; 2]); 6] = [
+    (333, [999.0, 102.5]),
+    (350, [1128.4, -335.2]),
+    (347, [1487.8, -326.8]),
+    (348, [1754.4, 884.6]),
+    (348, [2251.5, 573.4]),
+    (352, [2070.0, 287.5]),
+];
 
 #[test]
 fn fork_phrases_are_said_where_the_roads_prove_the_fork_and_nowhere_else() {

@@ -24,7 +24,7 @@
 //!   light group; 1508 of those links lead towards the nearer junction, ending a few metres before it.
 
 use crate::mem;
-use pqpnavi_core::guide::{JunctionGeometry, Junctions, Route, junction_groups};
+use pqpnavi_core::guide::{CONTEXT_MERGE_M, JunctionGeometry, Junctions, Route, junction_groups};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -209,6 +209,23 @@ struct Branch {
     dir: [f32; 2],
 }
 
+/// A road out of a crossing other than the route's is followed this far, or to the next junction, so the structure
+/// it leads into shows: as far as the guide drops a structure's own cue after a fork cue into it.
+const OTHER_ROAD_M: f32 = CONTEXT_MERGE_M;
+
+/// A road out of one of the route's junction groups other than the one the route takes, followed from the
+/// crossing to the next junction or `OTHER_ROAD_M`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtherRoad {
+    /// The first point index of the junction group.
+    pub first: usize,
+    /// Its nodes from the crossing's node it leaves, each with whether it is a tunnel node.
+    pub nodes: Vec<([f32; 3], bool)>,
+    /// The road links crossing it in plan view without sharing a node with it: the link from `nodes[link]` to
+    /// `nodes[link + 1]`, the fraction along that link, and the height of the other road there.
+    pub crossings: Vec<(usize, f32, f32)>,
+}
+
 const CELL_M: f32 = 50.0;
 
 fn cell(x: f32, y: f32) -> (i32, i32) {
@@ -350,33 +367,74 @@ impl Roads {
     }
 
     /// The roads at each junction group of `route`, from the paths rebuilt between its points (`paths[i]` from
-    /// point `i` to `i + 1`), and whether a group touched an area that is not loaded, so reading the network
-    /// again may tell it. A group is unknown when that happened, when a path through it is missing or drives
-    /// against the lanes, or when a road of it has no direction.
-    pub fn junction_geometry(&self, route: &Route, paths: &[Option<&PathLinks>]) -> (Junctions, bool) {
+    /// point `i` to `i + 1`), the other roads out of those groups, and whether a group touched an area that is
+    /// not loaded, so reading the network again may tell it. A group is unknown when that happened, when a path
+    /// through it is missing or drives against the lanes, or when a road of it has no direction.
+    pub fn junction_geometry(&self, route: &Route, paths: &[Option<&PathLinks>]) -> (Junctions, Vec<OtherRoad>, bool) {
         let mut retry = false;
-        let mut entries = Vec::new();
+        let (mut entries, mut others) = (Vec::new(), Vec::new());
         for group in junction_groups(route) {
             match self.crossing(route, paths, group[0], group[group.len() - 1]) {
-                Ok(Some(roads)) => entries.push((group[0], roads)),
+                Ok(Some((roads, starts))) => {
+                    entries.push((group[0], roads));
+                    for (from, to) in starts {
+                        let road = self.follow(group[0], from, to);
+                        retry |= road.is_err();
+                        others.extend(road.ok());
+                    }
+                }
                 Ok(None) => {}
                 Err(Unloaded) => retry = true,
             }
         }
-        (Junctions::for_route(route, entries).expect("one entry per junction group, at its first point"), retry)
+        let junctions = Junctions::for_route(route, entries).expect("one entry per junction group, at its first point");
+        (junctions, others, retry)
+    }
+
+    /// The other road out of the crossing at route point `first` that leaves node `from` by its link to `to`,
+    /// followed while a car can drive it to the next node without two links, or `OTHER_ROAD_M`.
+    fn follow(&self, first: usize, from: PosKey, to: PosKey) -> Result<OtherRoad, Unloaded> {
+        let tunnel = |k: PosKey| self.nodes.get(&k).is_some_and(|n| n.0[1] & 0x80 != 0);
+        let mut keys = vec![from, to];
+        let mut len = plan_m(from, to);
+        loop {
+            let (prev, at) = (keys[keys.len() - 2], keys[keys.len() - 1]);
+            if self.unknown.contains(&at) {
+                return Err(Unloaded);
+            }
+            let links = self.links.get(&at).map_or(&[][..], Vec::as_slice);
+            if len >= OTHER_ROAD_M || links.len() != 2 {
+                break;
+            }
+            let Some(&(next, _)) = links.iter().find(|l| l.0 != prev) else { break };
+            if !self.drivable(at, next) || keys.contains(&next) {
+                break;
+            }
+            len += plan_m(at, next);
+            keys.push(next);
+        }
+        let nodes: Vec<([f32; 3], bool)> = keys.iter().map(|&k| (position(k), tunnel(k))).collect();
+        let crossings = nodes
+            .windows(2)
+            .enumerate()
+            .flat_map(|(i, w)| self.crossings(w[0].0, w[1].0).into_iter().map(move |(t, z)| (i, t, z)))
+            .collect();
+        Ok(OtherRoad { first, nodes, crossings })
     }
 
     /// The roads at the crossing of the route from point `first` to point `last`: the route's own nodes from one
     /// to the other, with the junction nodes the GPS left out just before or after them, are the crossing, the
     /// route's links into and out of it are the approach and the selected road, and every other link a car can
-    /// drive out of it is another road. Roads that meet again within `BRANCH_M` are one road.
+    /// drive out of it is another road. Roads that meet again within `BRANCH_M` are one road. With the roads, the
+    /// link each other road leaves the crossing by.
+    #[allow(clippy::type_complexity)]
     fn crossing(
         &self,
         route: &Route,
         paths: &[Option<&PathLinks>],
         first: usize,
         last: usize,
-    ) -> Result<Option<JunctionGeometry>, Unloaded> {
+    ) -> Result<Option<(JunctionGeometry, Vec<(PosKey, PosKey)>)>, Unloaded> {
         let with_lanes = |seg: usize| paths[seg].filter(|p| p.iter().all(|l| l.0 & LANES_TOWARDS != 0));
         let (Some(into), Some(out)) = (with_lanes(first - 1), with_lanes(last)) else { return Ok(None) };
         if into.is_empty() || out.is_empty() {
@@ -403,7 +461,7 @@ impl Roads {
         let selected = self.walk(inside[inside.len() - 1], on[after + 1], true)?;
         let mut taken: HashSet<PosKey> = inside.iter().copied().collect();
         taken.extend(approach.nodes.iter().chain(&selected.nodes));
-        let mut others = Vec::new();
+        let (mut others, mut starts) = (Vec::new(), Vec::new());
         for &c in &inside {
             for &(n, byte) in self.links.get(&c).into_iter().flatten() {
                 if byte & LANES_TOWARDS == 0 || taken.contains(&n) {
@@ -413,10 +471,11 @@ impl Roads {
                 if road.nodes.is_disjoint(&taken) {
                     taken.extend(&road.nodes);
                     others.push(road.dir);
+                    starts.push((c, n));
                 }
             }
         }
-        Ok(JunctionGeometry::new([-approach.dir[0], -approach.dir[1]], selected.dir, others))
+        Ok(JunctionGeometry::new([-approach.dir[0], -approach.dir[1]], selected.dir, others).map(|g| (g, starts)))
     }
 
     /// How many nodes of `path` past its first, an end of a crossing's route points, are junction nodes of the
@@ -633,7 +692,7 @@ mod tests {
         let paths: Vec<_> = r.points.windows(2).map(|w| roads.path(w[0], w[1])).collect();
         let paths: Vec<_> = paths.iter().map(|p| p.as_deref()).collect();
         let retry;
-        (r.junctions, retry) = roads.junction_geometry(&r, &paths);
+        (r.junctions, _, retry) = roads.junction_geometry(&r, &paths);
         (r, retry)
     }
 

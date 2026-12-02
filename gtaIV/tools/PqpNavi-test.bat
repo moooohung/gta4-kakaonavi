@@ -1,0 +1,119 @@
+@echo off
+setlocal EnableExtensions
+rem Runs GTA IV once with PqpNavi's test settings and then puts the user's own files back, whichever way the
+rem game ends. If an earlier run never got to put them back, they go back before anything else.
+rem The game runs behind the user's windows: it starts minimized and never takes the foreground, FusionFix keeps it
+rem running without focus (BlockOnLostFocus = 0), and the test settings make PqpNavi speak without focus. It waits
+rem while a GTA 6 engine (Mandy, Foxhound or Leila) runs, since the two games do not fit in memory together.
+rem Copy it next to GTAIV.exe.
+rem   PqpNavi-test.bat           run with _pqpnavi-test\PqpNavi.test.ini
+rem   PqpNavi-test.bat restore   only put back what an interrupted run left
+cd /d "%~dp0"
+set "STATE=%~dp0_pqpnavi-test"
+set "BACKUP=%STATE%\backup"
+set "PENDING=%STATE%\pending"
+rem The test settings, and the files the game and its mods rewrite on every run.
+set "FILES=commandline.txt plugins\GTAIV.EFLC.FusionFix.cfg plugins\PqpNavi.ini plugins\PqpNavi.test.ini plugins\PqpNavi.log"
+set "FILES=%FILES% AdvancedHookInit.log KoreanPatch.log ScriptHook.log plugins\AdvancedHookInit.log plugins\ScriptHookDotNet.log"
+set "FILES=%FILES% plugins\AudioMap.ini plugins\GTA_IV_DualSense.ini"
+set "REMIX=d3d9.dll a_gta4-rtx.asi update\1__remix_fixes.img update\1__remix_light_tweaks.img"
+set "ENGINES=leonida.exe victory.exe Foxhound.exe"
+
+rem One launcher at a time: the lock file stays open for writing while a run lasts, and no second launcher can
+rem open it. The game inherits the handle, so a launcher killed mid-run keeps the lock until the game exits.
+if not exist "%STATE%" md "%STATE%"
+set "LOCKED="
+2>nul (
+    9>"%STATE%\lock" (
+        set "LOCKED=1"
+        call :main %*
+    )
+)
+set "RC=%ERRORLEVEL%"
+if not defined LOCKED (
+    echo Another PqpNavi test run is in progress; nothing was changed.
+    exit /b 2
+)
+exit /b %RC%
+
+:main
+call :wait_game
+if exist "%PENDING%" (
+    call :restore || exit /b 1
+)
+if /i "%~1"=="restore" exit /b 0
+if not exist "%STATE%\PqpNavi.test.ini" (
+    echo Missing "%STATE%\PqpNavi.test.ini".
+    exit /b 1
+)
+call :wait_engines
+
+rem Everything is backed up before the pending mark, and nothing changes before it.
+if exist "%BACKUP%" rd /s /q "%BACKUP%"
+if exist "%BACKUP%" goto backup_failed
+md "%BACKUP%\plugins" || goto backup_failed
+type nul > "%BACKUP%\absent.txt" || goto backup_failed
+type nul > "%BACKUP%\remix.txt" || goto backup_failed
+for %%F in (%FILES%) do (
+    if exist "%%F" (copy /y "%%F" "%BACKUP%\%%F" >nul || goto backup_failed) else (>>"%BACKUP%\absent.txt" echo %%F)
+)
+for %%F in (%REMIX%) do if exist "%%F" >>"%BACKUP%\remix.txt" echo %%F
+type nul > "%PENDING%" || goto backup_failed
+
+rem Lowest graphics, FusionFix straight into the game and running without focus, RTX Remix off, the test series
+rem in the background, a fresh log.
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$ErrorActionPreference='Stop'; $c='commandline.txt'; $t=[IO.File]::ReadAllText($c); if($t.Length -and -not $t.EndsWith([string][char]10)){ $t+=[Environment]::NewLine };" ^
+  "$t+=(('-renderquality 0','-shadowdensity 0','-texturequality 0','-viewdistance 1','-detailquality 0') -join [Environment]::NewLine)+[Environment]::NewLine; [IO.File]::WriteAllText($c,$t);" ^
+  "$f='plugins\GTAIV.EFLC.FusionFix.cfg'; $t=[IO.File]::ReadAllText($f); $t=$t -replace '(?m)^SkipMenu = \d','SkipMenu = 1' -replace '(?m)^SkipIntro = \d','SkipIntro = 1' -replace '(?m)^BlockOnLostFocus = \d','BlockOnLostFocus = 0'; [IO.File]::WriteAllText($f,$t)" || goto apply_failed
+for /f "usebackq delims=" %%F in ("%BACKUP%\remix.txt") do ren "%%F" "%%~nxF.REMIX_OFF" || goto apply_failed
+copy /y "%STATE%\PqpNavi.test.ini" "plugins\PqpNavi.test.ini" >nul || goto apply_failed
+(echo.& echo background=1)>>"plugins\PqpNavi.test.ini" || goto apply_failed
+if exist "plugins\PqpNavi.log" del "plugins\PqpNavi.log"
+
+start "" /min /wait "%~dp0GTAIV.exe"
+call :wait_game
+call :restore
+exit /b
+
+:backup_failed
+echo Could not back up the current files; nothing was changed.
+exit /b 1
+
+:apply_failed
+echo Could not apply the test settings; putting the previous files back.
+call :restore
+exit /b 1
+
+:wait_game
+tasklist /fi "imagename eq GTAIV.exe" /nh 2>nul | find /i "GTAIV.exe" >nul || exit /b 0
+ping -n 3 127.0.0.1 >nul
+goto wait_game
+
+:wait_engines
+set "ENGINE_UP="
+for %%E in (%ENGINES%) do tasklist /fi "imagename eq %%E" /nh 2>nul | find /i "%%E" >nul && set "ENGINE_UP=%%E"
+if not defined ENGINE_UP exit /b 0
+if not defined ENGINE_TOLD echo Waiting for %ENGINE_UP% to exit before starting GTA IV.
+set "ENGINE_TOLD=1"
+ping -n 11 127.0.0.1 >nul
+goto wait_engines
+
+:restore
+set "FAILED="
+if exist "plugins\PqpNavi.log" copy /y "plugins\PqpNavi.log" "%STATE%\last-run.log" >nul
+for /f "usebackq delims=" %%F in ("%BACKUP%\remix.txt") do if exist "%%F.REMIX_OFF" ren "%%F.REMIX_OFF" "%%~nxF" || set "FAILED=1"
+for %%F in (%FILES%) do (
+    if exist "%BACKUP%\%%F" (copy /y "%BACKUP%\%%F" "%%F" >nul || set "FAILED=1") else (if exist "%%F" del "%%F")
+    if not exist "%BACKUP%\%%F" if exist "%%F" set "FAILED=1"
+)
+if defined FAILED (
+    echo Could not put every previous file back; the test settings stay marked pending and the next launch retries.
+    exit /b 1
+)
+del "%PENDING%"
+if exist "%PENDING%" (
+    echo Restored the previous files but could not clear the pending mark: %PENDING%
+    exit /b 1
+)
+exit /b 0

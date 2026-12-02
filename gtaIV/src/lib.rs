@@ -79,6 +79,7 @@ impl Plugin {
                 None => {}
             }
             navi.trace = test.running();
+            navi.background = test.background();
         }
         navi.tick(ped, now);
     }

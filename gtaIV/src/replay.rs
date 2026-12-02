@@ -2,7 +2,8 @@
 //! checks the cues against what the car then did: its heading change where it passed each announced junction,
 //! and how each run ended.
 
-use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
+use crate::gps::{LaneChange, Slot, SlotRoads, pick_slot, route_state};
+use crate::world::OtherRoad;
 use navpack::{Event, Utterance, When, compose};
 use pqpnavi_core::guide::{
     CITY_STAGES, Crossing, DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Guide, JunctionGeometry,
@@ -104,7 +105,28 @@ pub fn parse_slot(line: &str) -> Option<(usize, LoggedSlot)> {
         names => names.split(';').map(str::to_owned).collect(),
     };
     let (signals, tolls, rails) = (landmarks("sig=["), landmarks("toll=["), landmarks("rail=["));
-    let mut roads = SlotRoads { node_flags, streets, links, crossings, signals, tolls, rails, ..SlotRoads::default() };
+    let lane_changes = bracket(line, " lc=[")
+        .split(';')
+        .filter_map(|c| {
+            let mut it = c.split(':');
+            let (seg, at, lanes) = (it.next()?.parse().ok()?, v3(it.next()?)?, it.next()?);
+            let (from, to) = lanes.split_once('>')?;
+            Some(LaneChange { seg, at, from: from.parse().ok()?, to: to.parse().ok()? })
+        })
+        .collect();
+    let other_roads = bracket(line, " or=[").split(';').filter_map(other_road).collect();
+    let mut roads = SlotRoads {
+        node_flags,
+        streets,
+        links,
+        crossings,
+        signals,
+        tolls,
+        rails,
+        other_roads,
+        lane_changes,
+        ..SlotRoads::default()
+    };
     let entries = junction_entries(bracket(line, "jn=["));
     if !entries.is_empty()
         && let RouteState::Ready(route) = route_state(Some(&slot), &roads)
@@ -112,6 +134,27 @@ pub fn parse_slot(line: &str) -> Option<(usize, LoggedSlot)> {
         roads.junctions = Junctions::for_route(&route, entries).unwrap_or_default();
     }
     Some((index, LoggedSlot { slot, roads }))
+}
+
+/// One road of a ROUTE line's `or` field (see `navi::other_roads_field`).
+fn other_road(entry: &str) -> Option<OtherRoad> {
+    let (first, rest) = entry.split_once('>')?;
+    let (nodes, cross) = rest.split_once('|')?;
+    let nodes = nodes
+        .split_whitespace()
+        .map(|n| {
+            let v = floats(n);
+            (v.len() == 4).then(|| ([v[0], v[1], v[2]], v[3] != 0.0))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let crossings = cross
+        .split_whitespace()
+        .map(|c| {
+            let mut it = c.split(':');
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(OtherRoad { first: first.parse().ok()?, nodes, crossings })
 }
 
 /// The junction roads of a ROUTE line's `jn` field (see `navi::junctions_field`), by the first point index of
@@ -131,6 +174,14 @@ fn junction_entries(field: &str) -> Vec<(usize, JunctionGeometry)> {
             Some((first.parse().ok()?, JunctionGeometry::new(pair(approach)?, pair(selected)?, others)?))
         })
         .collect()
+}
+
+/// The ready route of a logged slot, with the maneuvers its roads prove.
+pub fn ready_route(slot: &LoggedSlot) -> Option<Route> {
+    match route_state(Some(&slot.slot), &slot.roads) {
+        RouteState::Ready(route) => Some(route),
+        _ => None,
+    }
 }
 
 fn logged_route(slots: &[LoggedSlot]) -> RouteState {

@@ -1,10 +1,10 @@
 //! The plugin at run time: reads the GPS route and the roads under it every frame, runs the guide, and
 //! speaks its cues in the voice of the car the player drives.
 
-use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
+use crate::gps::{LaneChange, Slot, SlotRoads, pick_slot, route_state};
 use crate::natives as n;
 use crate::rails::Rails;
-use crate::world::{self, Roads};
+use crate::world::{self, OtherRoad, Roads};
 use crate::{gps, text};
 use pqpnavi_core::cars::Cars;
 use pqpnavi_core::guide::{
@@ -117,6 +117,7 @@ impl RouteRoads {
             links: vec![0],
             ..SlotRoads::default()
         };
+        let mut last_lanes: Option<(u8, V3)> = None;
         for (seg, w) in points.windows(2).enumerate() {
             let found = self.segments.entry((point_key(w[0]), point_key(w[1]))).or_insert_with(|| {
                 let path = network.path(w[0], w[1]);
@@ -134,6 +135,16 @@ impl RouteRoads {
                 }
             });
             complete &= found.path.is_some();
+            if found.path.is_none() {
+                last_lanes = None;
+            }
+            for &(byte, end) in found.path.iter().flatten() {
+                let lanes = byte & gps::LINK_LANES;
+                if let Some((from, at)) = last_lanes.filter(|&(from, _)| from != lanes) {
+                    roads.lane_changes.push(LaneChange { seg, at, from, to: lanes });
+                }
+                last_lanes = Some((lanes, end));
+            }
             roads.crossings.extend(found.crossings.iter().map(|&(t, z)| Crossing { seg, t, z }));
             roads.links.push(found.last_link);
             roads.signals.extend(found.signals.iter().map(|&at| Landmark { seg, at }));
@@ -147,8 +158,8 @@ impl RouteRoads {
         if let RouteState::Ready(route) = route_state(Some(slot), &roads) {
             let paths: Vec<Option<&[(u8, V3)]>> =
                 points.windows(2).map(|w| self.segments[&(point_key(w[0]), point_key(w[1]))].path.as_deref()).collect();
-            let (junctions, retry) = network.junction_geometry(&route, &paths);
-            roads.junctions = junctions;
+            let (junctions, other_roads, retry) = network.junction_geometry(&route, &paths);
+            (roads.junctions, roads.other_roads) = (junctions, other_roads);
             complete &= !retry;
         }
         (self.roads, self.complete) = (roads, complete);
@@ -183,6 +194,8 @@ pub struct Navi {
     /// The game window had focus at the last tick. The game keeps running but goes silent without it (FusionFix
     /// BlockOnLostFocus = 0), so the voice goes silent too.
     focused: bool,
+    /// A test run with the game behind the user's windows: the voice speaks without focus.
+    pub background: bool,
 }
 
 /// The game's window is the foreground window.
@@ -214,10 +227,23 @@ fn junctions_field(route: &Route) -> String {
     groups.join(";")
 }
 
-/// What the ROUTE lines last told of each GPS slot: its points signature, and its junction roads and rail
-/// crossings, which a later read of the network can fill in for the same points.
+/// The ROUTE line's `or` field: each road out of a junction group the route does not take, as its group's first
+/// point index, its nodes (position, 1 for a tunnel node) and the road links crossing it (link, fraction along
+/// it, height of the other road), as `first>x,y,z,1 x,y,z,0|i:t:z i:t:z` joined by `;`.
+fn other_roads_field(roads: &[OtherRoad]) -> String {
+    let road = |r: &OtherRoad| {
+        let nodes: Vec<String> =
+            r.nodes.iter().map(|(p, t)| format!("{:.3},{:.3},{:.3},{}", p[0], p[1], p[2], u8::from(*t))).collect();
+        let cross: Vec<String> = r.crossings.iter().map(|(i, t, z)| format!("{i}:{t:.3}:{z:.2}")).collect();
+        format!("{}>{}|{}", r.first, nodes.join(" "), cross.join(" "))
+    };
+    roads.iter().map(road).collect::<Vec<_>>().join(";")
+}
+
+/// What the ROUTE lines last told of each GPS slot: its points signature, and its junction roads, the other roads
+/// out of them and rail crossings, which a later read of the network can fill in for the same points.
 #[derive(Default)]
-struct RouteLog([(u64, Junctions, Vec<Landmark>); 2]);
+struct RouteLog([(u64, Junctions, Vec<OtherRoad>, Vec<Landmark>); 2]);
 
 impl RouteLog {
     /// The ROUTE lines of the slots whose points, junction roads or rail crossings changed since their last line;
@@ -227,8 +253,8 @@ impl RouteLog {
         for (i, s) in slots.iter().enumerate() {
             let ready = picked == Some(i) && s.state == 3;
             let told = match ready {
-                true => (points_sig(s), roads.junctions.clone(), roads.rails.clone()),
-                false => (points_sig(s), Junctions::default(), Vec::new()),
+                true => (points_sig(s), roads.junctions.clone(), roads.other_roads.clone(), roads.rails.clone()),
+                false => (points_sig(s), Junctions::default(), Vec::new(), Vec::new()),
             };
             if told == self.0[i] {
                 continue;
@@ -253,14 +279,21 @@ impl RouteLog {
                     RouteState::Ready(route) => junctions_field(&route),
                     _ => String::new(),
                 };
+                let lc: Vec<String> = r
+                    .lane_changes
+                    .iter()
+                    .map(|c| format!("{}:{:.3},{:.3},{:.3}:{}>{}", c.seg, c.at[0], c.at[1], c.at[2], c.from, c.to))
+                    .collect();
                 extra = format!(
-                    " nf=[{}] cross=[{}] ln=[{}] sig=[{}] toll=[{}] rail=[{}] jn=[{jn}] st=[{}]",
+                    " nf=[{}] cross=[{}] ln=[{}] sig=[{}] toll=[{}] rail=[{}] jn=[{jn}] or=[{}] lc=[{}] st=[{}]",
                     nf.join(" "),
                     cross.join(";"),
                     ln.join(" "),
                     landmarks(&r.signals),
                     landmarks(&r.tolls),
                     landmarks(&r.rails),
+                    other_roads_field(&r.other_roads),
+                    lc.join(";"),
                     r.streets.join(";")
                 );
             }
@@ -322,6 +355,7 @@ impl Navi {
             street_read: None,
             english: english_text.unwrap_or_default(),
             focused: true,
+            background: false,
         };
         log!("voices: {:?}, {} effects", navi.ids, navi.effects.loaded());
         gps::set_muted(navi.speaker.is_some() && !navi.ids.is_empty());
@@ -453,9 +487,10 @@ impl Navi {
         }
     }
 
-    /// The voice's volume: the setting's, or none while the game window is in the background.
+    /// The voice's volume: the setting's, or none while the game window is in the background outside a background
+    /// test run.
     fn gain(&self) -> f32 {
-        if self.focused { self.settings.gain() } else { 0.0 }
+        if self.focused || self.background { self.settings.gain() } else { 0.0 }
     }
 
     pub fn tick(&mut self, ped: u32, now: u32) {
@@ -465,7 +500,7 @@ impl Navi {
             if let Some(speaker) = &self.speaker {
                 speaker.set_volume(self.gain());
             }
-            log!("FOCUS gt={now} focused={focused}");
+            log!("FOCUS gt={now} focused={focused} gain={}", self.gain());
         }
         self.observe_car(ped, now);
         let key = key_pressed(self.settings.switch_key);
@@ -680,6 +715,50 @@ mod tests {
         let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
         assert_eq!(events(&logged.slot, &logged.roads), [Event::StraightLeft]);
         assert_eq!(logged.roads.junctions, route.roads.junctions);
+    }
+
+    #[test]
+    fn a_logged_route_replays_the_fork_road_it_does_not_take() {
+        let mut route = RouteRoads::default();
+        route.update(&fork_slot(), 1, 1_000, || fork(true), &english());
+        let lines = RouteLog::default().lines(&[fork_slot()], Some(0), &route.roads);
+        let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
+        let other: Vec<(usize, Vec<[f32; 3]>)> =
+            logged.roads.other_roads.iter().map(|r| (r.first, r.nodes.iter().map(|n| n.0).collect())).collect();
+        assert_eq!(other, [(1, vec![[0.0, 100.0, 0.0], [32.125, 138.25, 0.0]])]);
+    }
+
+    #[test]
+    fn a_fork_whose_other_road_dips_under_a_road_puts_the_route_beside_the_underpass() {
+        use pqpnavi_core::guide::{Fork, GivenManeuver, Maneuver, Side, Structure};
+        // The fork of `fork`, with its other road dipping 6 m to node 3, under a road (nodes 4 and 5) at the
+        // fork's height that crosses it 80 % along.
+        let points = [[0.0, 0.0], [0.0, 100.0], [8.682, 149.240], [32.139, 138.302], [18.05, 137.07], [33.37, 124.21]];
+        let links = [(0, 1, 0x02, 0x02), (1, 2, 0x02, 0x02), (1, 3, 0x02, 0x02), (4, 5, 0x02, 0x02)];
+        let mut nodes = network(&points, &links);
+        nodes[3].pos[2] = -6.0;
+        let mut route = RouteRoads::default();
+        route.update(&fork_slot(), 1, 1_000, || Roads::from_nodes(&nodes), &english());
+        let lines = RouteLog::default().lines(&[fork_slot()], Some(0), &route.roads);
+        let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
+        let RouteState::Ready(r) = route_state(Some(&logged.slot), &logged.roads) else { panic!("no route") };
+        let beside = Maneuver::Fork(Structure::Underpass, Fork::Beside(Side::Left));
+        assert_eq!(r.given, [GivenManeuver { index: 1, maneuver: beside }]);
+    }
+
+    #[test]
+    fn a_logged_route_replays_where_its_lanes_change_between_gps_points() {
+        // Two lanes north to 0,50, which the GPS leaves out, then one lane on to 0,100 and 0,200.
+        let nodes = network(
+            &[[0.0, 0.0], [0.0, 50.0], [0.0, 100.0], [0.0, 200.0]],
+            &[(0, 1, 0x02, 0x02), (1, 2, 0x01, 0x01), (2, 3, 0x01, 0x01)],
+        );
+        let slot = Slot { state: 3, points: POINTS.to_vec(), flags: vec![2; 3], ..Slot::default() };
+        let mut route = RouteRoads::default();
+        route.update(&slot, 1, 1_000, || Roads::from_nodes(&nodes), &english());
+        let lines = RouteLog::default().lines(&[slot], Some(0), &route.roads);
+        let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
+        assert_eq!(logged.roads.lane_changes, [LaneChange { seg: 0, at: [0.0, 50.0, 0.0], from: 2, to: 1 }]);
     }
 
     #[test]

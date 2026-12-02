@@ -56,6 +56,9 @@ struct Config {
     /// End the game once the series finishes, so PqpNavi-test.bat, which waits for the game to exit, puts the
     /// user's settings back on its own.
     quit_when_done: bool,
+    /// The game runs behind the user's windows (PqpNavi-test.bat starts it minimized): the voice speaks without
+    /// the game window in front, and the game's windows cannot take the foreground.
+    background: bool,
 }
 
 impl Config {
@@ -85,6 +88,7 @@ impl Config {
             detour_at_s: None,
             jack_at_s: None,
             quit_when_done: false,
+            background: false,
         };
         let text = std::fs::read_to_string(path).unwrap_or_default();
         for line in text.lines() {
@@ -107,6 +111,7 @@ impl Config {
                 "timeout_s" => c.timeout_ms = int().map_or(c.timeout_ms, |s| s * 1000),
                 "follow_gps" => c.follow_gps = v == "1",
                 "quit_when_done" => c.quit_when_done = v == "1",
+                "background" => c.background = v == "1",
                 "voices" => c.voices = v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
                 "diag" => c.diag = v == "1",
                 "model" => c.model = std::ffi::CString::new(v).unwrap_or(c.model.clone()),
@@ -207,6 +212,35 @@ pub struct AutoTest {
     ped: u32,
     pending_target: Option<V3>,
     switch_voice: Option<VoiceSwitch>,
+    no_activate_at: Option<u32>,
+}
+
+/// How often a background test run checks that the game's windows cannot be activated.
+const NO_ACTIVATE_MS: u32 = 1_000;
+
+/// Makes the visible top-level windows of the game unable to become the foreground window, so a background test
+/// run keeps behind the user's windows even when the user closes or minimizes theirs, which hands the foreground to
+/// the next window in line, or clicks the game's.
+fn no_activate_windows() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, SetWindowLongW,
+        WS_EX_NOACTIVATE,
+    };
+    unsafe extern "system" fn each(w: HWND, _: LPARAM) -> i32 {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(w, &mut pid) };
+        if pid == unsafe { GetCurrentProcessId() } && unsafe { IsWindowVisible(w) } != 0 {
+            let style = unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32;
+            if style & WS_EX_NOACTIVATE == 0 {
+                unsafe { SetWindowLongW(w, GWL_EXSTYLE, (style | WS_EX_NOACTIVATE) as i32) };
+                log!("WINDOW {w:?} made unable to take the foreground");
+            }
+        }
+        1
+    }
+    unsafe { EnumWindows(Some(each), 0) };
 }
 
 pub enum VoiceSwitch {
@@ -238,6 +272,7 @@ impl AutoTest {
             ped: 0,
             pending_target: None,
             switch_voice: None,
+            no_activate_at: None,
         })
     }
 
@@ -264,6 +299,11 @@ impl AutoTest {
         !matches!(self.state, State::Idle)
     }
 
+    /// The test runs with the game window behind the user's windows.
+    pub fn background(&self) -> bool {
+        self.cfg.background
+    }
+
     /// The voice switch the test wants, once.
     pub fn take_voice_switch(&mut self) -> Option<VoiceSwitch> {
         self.switch_voice.take()
@@ -272,6 +312,10 @@ impl AutoTest {
     pub fn tick(&mut self, player: u32, ped: u32, now: u32) {
         self.player = player;
         self.ped = ped;
+        if self.cfg.background && self.no_activate_at.is_none_or(|t| now.wrapping_sub(t) >= NO_ACTIVATE_MS) {
+            self.no_activate_at = Some(now);
+            no_activate_windows();
+        }
 
         let key = key_pressed(VK_F9);
         let pressed = key && !self.key_was_down;

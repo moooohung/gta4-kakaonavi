@@ -78,5 +78,6 @@ Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연�
   - 공용 크레이트: 저장소 루트에서 `cargo test --workspace`
   - GTA IV (32비트): 저장소 루트에서 `cargo test --workspace --target i686-pc-windows-msvc`
   - GTA 6: `gtaVI/` 폴더에서 `cargo test --workspace`
+- **GTA IV 실주행 테스트**: `gtaIV/tools/PqpNavi-test.bat`을 `GTAIV.exe` 옆에 두고 `_pqpnavi-test/PqpNavi.test.ini`(코스 설정)를 준비해 실행합니다. GTA 6 엔진(`leonida.exe`, `victory.exe`, `Foxhound.exe`)이 실행 중이면 끝날 때까지 기다리고, 게임은 최소화된 채 뒤에서 돌며 포커스를 가져가지 않습니다. 끝나면 사용자 설정 파일을 되돌리고 로그를 `_pqpnavi-test/last-run.log`에 남깁니다. 로그는 `cargo run --example cuecheck`(안내 판정)과 `cargo run --example roadmarks`(분기·차로 데이터)로 확인합니다.
 - **GTA 6 분석 근거**: `gtaVI/docs/gta6-evidence.md`, `gtaVI/docs/gta6-natives.md`
 - **서드파티 고지**: `gtaVI/THIRD_PARTY_NOTICES.md` (`gta6master`, MIT 라이선스)

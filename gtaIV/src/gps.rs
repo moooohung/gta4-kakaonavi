@@ -9,6 +9,7 @@
 //! - 0x8E57C0 queues a phrase (14 entries of token, delay, flag) on the GPS speech entity; tokens index the
 //!   name table at 0x1032FE8. It only copies the phrase into the entity, and both callers ignore its result.
 
+use crate::world::OtherRoad;
 use crate::{marks, mem};
 use pqpnavi_core::guide::{
     Crossing, Junctions, Landmark, RoadPoint, Route, RouteState, SpeedLimit, Toll, V3, dist2d, is_highway,
@@ -36,7 +37,7 @@ const JUNCTION_MIN: u8 = 3;
 const TUNNEL_BIT: u8 = 0x80;
 const FAST_CLASS: u8 = 2;
 /// Path link byte +5 (see world.rs): the lanes towards the linked node, and the traffic-light group.
-const LINK_LANES: u8 = 0x07;
+pub const LINK_LANES: u8 = 0x07;
 const LINK_SIGNAL: u8 = 0xC0;
 /// The toll booths of Liberty City by site, from the positions of the booth objects.
 const TOLL_SITES: &[&[V3]] = &[
@@ -82,6 +83,20 @@ pub struct SlotRoads {
     pub rails: Vec<Landmark>,
     /// The roads at the route's junction groups.
     pub junctions: Junctions,
+    /// The roads out of those groups the route does not take.
+    pub other_roads: Vec<OtherRoad>,
+    /// Where the lanes in the route's direction change along the paths between its points.
+    pub lane_changes: Vec<LaneChange>,
+}
+
+/// The lanes in the route's direction change from `from` to `to` at node `at`, on the path of route segment `seg`
+/// (`at` is its first point when the change is there).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaneChange {
+    pub seg: usize,
+    pub at: V3,
+    pub from: u8,
+    pub to: u8,
 }
 
 /// Whether a path link with byte +5 `link` leads to traffic lights.
@@ -125,7 +140,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &SlotRoads) -> RouteState {
                 junctions: roads.junctions.clone(),
                 ..Route::default()
             };
-            RouteState::Ready(Route { given: marks::given(&route), ..route })
+            RouteState::Ready(Route { given: marks::given(&route, &roads.other_roads), ..route })
         }
         Some(s) => RouteState::Calculating { dest: s.dest },
         None => RouteState::None,
