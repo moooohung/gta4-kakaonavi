@@ -14,7 +14,7 @@
 | 항목 | 상태 | 근거 (`natives` / `게임 파일` / `메모리`) | 세부 내용 |
 | :--- | :--- | :--- | :--- |
 | 실행 구조 (`victory.exe` + `game_scarlett_master.exe`) | `[확인됨]` | `게임 파일` / PE import | 콘솔 리컴파일 x64 PC 포팅 구조. `victory.exe`의 non-KnownDLL import는 `xinput1_4.dll`, `winmm.dll`, `d3dcompiler_47.dll`, `hid.dll`, `dxgi.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`. |
-| 프록시 DLL 진입점 (`xinput1_4.dll` 또는 `winmm.dll`) | `[확인됨]` | `게임 파일` / PE import | GTA IV의 ASI 로더 대신 `xinput1_4.dll`(또는 `winmm.dll`) 프록시 DLL을 게임 디렉터리에 배치하면 `victory.exe` 기동 시 자동 로드된다. 단, 본 DLL이 `game_scarlett_master.exe` 모듈 베이스를 동적으로 조회해야 한다. |
+| 프록시 DLL 진입점 (`xinput1_4.dll` 또는 `winmm.dll`) | `[확인됨]` | `게임 파일` / PE import | GTA IV의 ASI 로더 대신 `xinput1_4.dll`(또는 `winmm.dll`) 프록시 DLL을 `victory.exe` 와 같은 폴더(엔진 폴더로 옮긴 뒤에는 `foxhound\`, 7.7장)에 배치하면 `victory.exe` 기동 시 자동 로드된다. 단, 본 DLL이 `game_scarlett_master.exe` 모듈 베이스를 동적으로 조회해야 한다. |
 | 전통적 GTA V / RDR2 64-bit 네이티브 해시 테이블 | `[없음]` | `natives` / `game_scarlett_master.exe` | 기존 RAGE/GTA5/RDR2 64-bit 네이티브 해시 10종(GPS·차량·날씨·플레이어 관련) 전부 미발견. 네이티브 등록 테이블/스크립트 문자열이 스트립·변형되어 있으므로 메모리 직접 읽기(read-only 포인터 추적) + 최소 설정 오버라이드를 사용한다. |
 | 해시 함수 `atStringHash` (`0x4fc2180`) | `[확인됨]` | `메모리` RVA `0x4fc2180` | `0x165d0f4` 등에서 호출되는 표준 seed-0 JOAAT 해시. |
 | 일시정지 / 메뉴 이벤트 바인딩 | `[추정]` | `메모리` RVA `0x4d64125` (`"onPause"`), `0x4d6412b` (`"onResume"`) | `"onPause"` 문자열 참조는 UI 콜백 등록(`0x4d64110`)에 존재. 프레임 루프 틱 중 실제 Pause 플래그 주소는 런타임 프로브로 확정 필요. |
@@ -509,6 +509,12 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 - 판정 결함 고침 (이 실행 뒤): 차가 그 자리에 가장 가까이 간 때가 항목이 처음 나열된 뒤일 때만 지난 항목으로 본다. 위 두 항목은 차가 이미 그 자리에 있거나 지난 뒤에 나열됐다. 고친 판정으로 `-g` 로그를 다시 읽으면 코스 4 의 두 실행은 차 뒤 경로의 안내 하나(`-g1` turn_right gt 96,453, `-g2` keep_right gt 107,850)로만 FAIL 이다. 나머지 실행의 판정은 같다.
 - 코스 4 의 남은 FAIL: `-p1`(gt 82,547 turn_right 40.7 m)·`-f1`·`-g1`·`-g2` 모두 같다. 경로가 차 뒤에서 시작하고 차가 그 반대로 갈 때, 가이드가 그 경로의 다음 기동을 말했다. 이것은 코어 가이드의 동작이라 커넥터 판정으로는 고칠 수 없다.
 
+**엔진 폴더로 옮긴 뒤의 러너 (`1850153`, 2026-12-02 17:09~17:29)**: 엔진은 게임 폴더 안 자기 폴더로 옮겨졌다(Foxhound `foxhound\victory.exe`, Mandy `mandy\d3d12\target\diag\leonida.exe`, Leila `%LOCALAPPDATA%\Leila\engine\victory.exe`). 그런데 러너는 `xinput1_4.dll` 과 `PqpNavi.test.ini` 를 여전히 게임 폴더 루트에 두었다. 세 실행 파일은 모두 `xinput1_4.dll` 을 import 한다(PE import). KnownDLL 이 아닌 이 DLL 은 실행 파일 폴더에서 찾고, 없으면 System32 에서 찾는다. 루트는 찾는 곳이 아니다. 그래서 17:09 실행의 `victory.exe` 는 `C:\WINDOWS\SYSTEM32\xinput1_4.dll` 을 올렸다. `PqpNavi.log` 는 생기지 않았고, 테스트 패드도 누르지 않았다. PqpNavi 는 `PqpNavi.ini`·`PqpNavi.test.ini`·`_pqpnavi-test\pending`·`PqpNavi\voices` 를 자기 DLL 폴더에서 읽고, `PqpNavi.log` 도 거기에 쓴다(`game.rs` `module_dir`). 그래서 러너는 이 파일들과 실행 표시(`pending`, 같은 토큰)를 엔진 호스트 실행 파일의 폴더에 두고, 실행이 끝나면 되돌린다(`1850153`). 가짜 엔진 시험(세 엔진, 중단·복구 포함)은 모두 통과했다. `c3-right-turns-ds-t1` 에서는 `victory.exe` 가 `G:\…\foxhound\xinput1_4.dll` 을 올렸다. 11초 뒤 `foxhound\PqpNavi.log` 에 `test run started by tools/PqpNavi-test.bat` 가 남았다. README 설치 방법(`game_scarlett_master.exe` 와 같은 폴더)대로 루트에 둔 사용자 설치도 같은 까닭으로 Foxhound 에서 로드되지 않는다.
+
+**주행 스타일 시험 (`c3-right-turns-ds-t1`, `ce4a3b8`, DLL `CC723BB04596D3F8`)**: 코스 키 `drive_style=` 를 더했다(시험 실행만, 10진수나 `0x` 16진수). 키가 없으면 게임 기본값 `0x104083` 이다. GTA V 의 비트 뜻으로 보면 이 값에는 신호 정지(`0x80`)와 도로 제한속도 주행(`0x4000`)이 들어 있다(GTA 6 에서는 확인 안 됨). 이 둘을 빼고 차 피해 돌기(`0x4`)를 넣은 `0x100007` 로 코스 3 을 돌렸다. 도착은 366초였다. 같은 코스를 기본 스타일로 돈 `-p2`·`-g1`·`-f1` 의 258~290초보다 느렸다. 차는 (-165,1880) 교차로에 11~15 m/s 로 들어가 미끄러졌다(1.6초 동안 방향 -42° → +93°). 그 뒤 약 40초 섰고, 경로에서 38.8 m 까지 벗어났다. GPS 는 두 번 다시 계산했고(남은 거리 456 → 778 m), 가지 않은 유턴을 안내했다. 그래서 경로 유지(p90 10.0 m)와 안내(틀린 안내 1)가 FAIL 이다. 다시 계산한 경로의 (-302,1858)에서도 45초 섰다. 이 스타일은 쓰지 않고, 코스는 기본값으로 돈다.
+
+**`-h1` 시도 (2026-12-02 17:31·17:32)**: 코스 1 을 두 번 시작했지만 둘 다 코스 전에 끝났다. Foxhound 로그에는 로드 8초 뒤와 78초 뒤에 `window closed: suspending the title` 이 남았다. 게임 창이 러너 밖에서 닫힌 것이다. 그 무렵 사용자가 Mandy(`leonida.exe`, 17:30:59 시작)를 띄웠다. 두 번 모두 러너가 파일을 되돌렸다(`pending` 없음). 두 번째 뒤 저장 22개 파일은 백업과 같았다. 그 뒤로는 사용자가 Mandy 를 플레이하는 동안 실행을 멈췄다. 두 엔진을 함께 띄우면 메모리가 모자라기 때문이다.
+
 **로그** (SHA-256 앞 16자리, 줄 수):
 
 | 로그 | SHA-256 | 줄 |
@@ -576,6 +582,9 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 | `c2b-amrain-g1.log` | `6AF0AC959BEAE8C3` | 5,789 |
 | `c1-highway-a-g2.log` | `D0232337F94AF7E4` | 3,737 |
 | `c4b-uturn-g2.log` | `9FDD1805EED122B5` | 15,287 |
+| `c3-right-turns-ds-t1.log` | `DAD494975A8EC04A` | 7,999 |
+| `c1-highway-a-h1-aborted.log` | `3F2C1FEBDD19AF91` | 20 |
+| `c1-highway-a-h1-aborted2.log` | `7D6A5A4FF10141C3` | 437 |
 
 ### 7.8 경로점의 도로 노드와 턴 목록 인덱스 (오프라인, 2026-12-02)
 
