@@ -515,6 +515,17 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 
 **`-h1` 시도 (2026-12-02 17:31·17:32)**: 코스 1 을 두 번 시작했지만 둘 다 코스 전에 끝났다. Foxhound 로그에는 로드 8초 뒤와 78초 뒤에 `window closed: suspending the title` 이 남았다. 게임 창이 러너 밖에서 닫힌 것이다. 그 무렵 사용자가 Mandy(`leonida.exe`, 17:30:59 시작)를 띄웠다. 두 번 모두 러너가 파일을 되돌렸다(`pending` 없음). 두 번째 뒤 저장 22개 파일은 백업과 같았다. 그 뒤로는 사용자가 Mandy 를 플레이하는 동안 실행을 멈췄다. 두 엔진을 함께 띄우면 메모리가 모자라기 때문이다.
 
+**Mandy 에서 돌린 `-h1` (2026-12-02 17:41~18:32, `PqpNavi-test.bat mandy`, 러너 기본 설정)**: 사용자 결정으로 엔진을 Mandy 로 바꿨다. 러너 기본 설정은 Series X 프로필, 렌더 배율 0.75 이상, 프레임 생성 2x(F1 메뉴 저장값)다. 코스 1·2·`AM_Rain`·3 은 `ce4a3b8`(DLL `CC723BB04596D3F8`), 코스 4·5 와 코스 1 재시도는 `ea7528c`(DLL `4B6AB94622925586`, 무작위 차 목소리는 한국어 묶음만)로 돌렸다. 첫 실행에서 `leonida.exe` 는 `mandy\d3d12\target\diag\xinput1_4.dll` 을 올렸다. 실행마다 5~11초 뒤 같은 폴더에 `PqpNavi.log` 가 생겼고, 이미지는 `leonida-image-b99f876b74d4a77f.dll` 로 찾았다. 실행마다 저장 28개 파일이 백업과 같았다.
+
+- 코스 3 (`c3-right-turns-h1`): PASS. 도착 10.6 m(315초), 경로 유지 0.1/1.5/4.3, 항목 4개 모두 마지막 안내가 8.0~8.9초 전에 나왔다. 목소리는 일본어 묶음 `20131030-00009` 였다(`ea7528c` 이전). 판정 기준 4초보다 여유가 커서 다시 돌리지 않았다.
+- 코스 5 (`c5-highway-b-h1`): PASS. 도착 12.3 m(296초), 경로 유지 0.2/0.5/4.2, 항목 7개, 늦은 안내와 틀린 안내 0.
+- 코스 1 (`-h1-gpulost` 196초, `-h1` 82초), 코스 2 (`c2b-sharp-right-h1` 55초), `AM_Rain` (`c2b-amrain-h1` 299초), 코스 4 (`c4b-uturn-h1` 400초): 판정 없음. 다섯 번 모두 판정 전에 Mandy 가 D3D12 장치를 잃었다(`0x887A0005 DXGI_ERROR_DEVICE_REMOVED`, `device-removed data; none`, 그 뒤 `Leonida: host GPU failure`). 시스템 로그에 TDR(Display 4101) 기록은 없었다. 코스 2 에서는 장치를 잃기 전 5초 넘게 `hook_hits` 가 늘지 않았다(게임 멈춤).
+- 메모리 (`h1-mandy-memwatch.log`, 5초 간격, 17:59 부터): RAM 32 GB 에서 `leonida.exe` 의 private bytes 는 로드 2분 안에 29~34 GB 가 됐고, 남은 RAM 은 0.1~2.3 GB 였다. 장치를 잃은 두 번(18:20:13, 18:32:02) 직전 남은 RAM 은 0.8 GB·2.3 GB 였다. PASS 한 코스 3·5 도 같은 압박 속에서 끝났으므로, 메모리가 모자란 것만으로 장치를 잃는다고는 아직 말할 수 없다(추정). Mandy 문서(`mandy\d3d12\README.md` 16 GB 항목)는 메모리가 한계에 가까울 때 `0x8007000E` 뒤 드라이버 오류를 적었다. PqpNavi 는 D3D12 를 부르지 않는다.
+- 18:20:21 부터 다른 작업의 `r8_native_train.exe`(`F:\sts2_stack`)가 RAM 22.5 GB 와 GPU 연산을 썼다. 코스 5 는 그 속에서 PASS 했지만 GPU 메모리가 24 GB 로 찼고 커밋 여유는 5.7 GB 까지 줄었다. 코스 1 재시도는 그 속에서 장치를 잃었다.
+- 러너 잠금: Mandy 의 실행 스크립트(`play-d3d12.ps1`)는 `leonida.exe` 가 끝난 뒤에도 잠금 핸들을 물려받은 채 최대 3분 넘게 남았다. 그동안 다음 실행은 `Another PqpNavi GTA 6 test run is in progress` 로 거절됐다. 실행 스크립트는 잠금이 풀릴 때까지 기다린다.
+
+**게임 폴더 한 번 설치 시제품 (`1b841bf`, 엔진 실행 전)**: `gta6-install` 은 `libHttpClient.GDK.dll` 을 프록시로 바꾸고, 원본을 `libHttpClient.GDK.orig.dll` 로 두고, 커넥터를 `PqpNavi6.dll` 로 넣는다. 세 엔진 모두 제목의 DLL 을 게임 폴더에서 자기 로더로 올린다(제목은 이 DLL 에서 38개를 import 한다). 프록시(`title-proxy`, no_std, C 런타임 없음)는 제목과 같은 API set(`api-ms-win-core-libraryloader-l1-2-0.dll`)에서 `LoadLibraryExW`·`GetProcAddress` 만 import 하고 TLS 가 없다. 129개 export 는 각자 슬롯을 거쳐 원본의 같은 이름 export 로 점프한다. 슬롯은 첫 호출 때 채운다. 프록시는 PEB 로 찾은 호스트 `CreateThread` 로 스레드를 띄운다. 그 스레드가 명령줄에 있는 `game_scarlett_master.exe` 의 폴더에서 `PqpNavi6.dll` 을 호스트 로더로 올린다(Foxhound·Mandy 명령줄은 `run "<게임 폴더>\game_scarlett_master.exe"`). 그래서 PqpNavi 의 ini·목소리·로그 폴더는 게임 폴더가 된다. 시험: 가짜 원본으로 모든 export 가 같은 이름으로 가는지, 첫 호출(슬롯 채우기)에서 rcx·rdx·r8·r9·스택 인자 둘·xmm0~3 이 그대로인지(복원 한 줄을 빼면 실패함), 명령줄의 제목 폴더에서 커넥터가 올라오는지 확인했다. 설치기는 다시 돌리기·중간에 멈춘 설치와 제거·게임 업데이트로 바뀐 원본·원본에 프록시에 없는 export 가 있는 경우를 시험했다.
+
 **로그** (SHA-256 앞 16자리, 줄 수):
 
 | 로그 | SHA-256 | 줄 |
@@ -585,6 +596,13 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 | `c3-right-turns-ds-t1.log` | `DAD494975A8EC04A` | 7,999 |
 | `c1-highway-a-h1-aborted.log` | `3F2C1FEBDD19AF91` | 20 |
 | `c1-highway-a-h1-aborted2.log` | `7D6A5A4FF10141C3` | 437 |
+| `c1-highway-a-h1-gpulost.log` | `EF5FFFCB008E0E46` | 3,810 |
+| `c2b-sharp-right-h1.log` | `C7A05110AB6D4A3C` | 863 |
+| `c2b-amrain-h1.log` | `0C8E74BEEAFFF12A` | 5,073 |
+| `c3-right-turns-h1.log` | `E2310EEB249C4053` | 7,085 |
+| `c4b-uturn-h1.log` | `E9E784D1EAF027CB` | 6,746 |
+| `c5-highway-b-h1.log` | `B5B69CF516FF223E` | 7,826 |
+| `c1-highway-a-h1.log` | `62BAD1C8FB598F96` | 1,310 |
 
 ### 7.8 경로점의 도로 노드와 턴 목록 인덱스 (오프라인, 2026-12-02)
 
