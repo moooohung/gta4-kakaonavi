@@ -1354,6 +1354,22 @@ fn a_turn_cue_waiting_when_the_car_turns_around_is_said_once_it_turns_back() {
 }
 
 #[test]
+fn no_turn_cue_while_the_car_starts_driving_against_the_route() {
+    // From a GTA 6 run: a turn cue waiting for the speaker as the car turned around was said a moment later, while
+    // the car drove away from the turn.
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 300.0)]);
+    for cue_ms in [1_000, 2_000, 3_000, 4_000] {
+        for turn_at in (2_000..20_000).step_by(TICK_MS as usize) {
+            let mut voice = book_ms(1_000, &[]);
+            voice.insert(phrase::TURN_LEFT, cue_ms);
+            let (said, away) = turning_around(voice, &route, |t, _| t >= turn_at);
+            let early = said_in(&said, Event::TurnLeft, away + TICK_MS..away + 2_000);
+            assert_eq!(early, [], "{cue_ms} ms cue, turned around at {turn_at} ms: {said:?}");
+        }
+    }
+}
+
+#[test]
 fn a_route_drawn_from_a_node_just_behind_and_beside_the_car_gets_its_turn_cues() {
     // The game may start the route at a junction node 2 m behind and beside the car, its first stretch leading
     // across to the road ahead: the car is on the road the route follows, and heads along it.

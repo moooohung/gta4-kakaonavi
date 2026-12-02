@@ -35,6 +35,8 @@ const LEFT_ROUTE_M: f32 = 7.0;
 const WRONG_WAY_DEG: f32 = 120.0;
 const WRONG_WAY_MS: u32 = 2_000;
 const WRONG_WAY_MIN_SPEED: f32 = 2.0;
+/// The car's way is read from where it moved since the last snapshot once that is at least this far.
+const MOTION_M: f32 = 0.1;
 /// Route segments searched for the car, counted from the node it last passed.
 const SEARCH_SEGMENTS: usize = 3;
 /// Junctions this close along the route are one maneuver.
@@ -1069,9 +1071,11 @@ pub struct Guide {
     notices: Vec<Announcement>,
     wrong_way_since: Option<u32>,
     wrong_way_said: bool,
-    /// The car drives away from its route off its road, or against it as long as it takes to warn of that: the
-    /// maneuver cues wait.
+    /// The car goes against its route or, off its road, away from it: the maneuver cues wait.
     held: bool,
+    /// The car's place in the last snapshot, and the way it moved from the one before.
+    last_pos: Option<V3>,
+    motion: Option<[f32; 2]>,
     /// The car heard the reroute and has not driven along its route since: a game recalculates more than once
     /// for one departure. With since when the car has been driving along it.
     departed: bool,
@@ -1124,6 +1128,8 @@ impl Guide {
             wrong_way_since: None,
             wrong_way_said: false,
             held: false,
+            last_pos: None,
+            motion: None,
             departed: false,
             following_since: None,
             waiting: Vec::new(),
@@ -1453,13 +1459,14 @@ impl Guide {
         } else if now.wrapping_sub(*self.following_since.get_or_insert(now)) >= WRONG_WAY_MS {
             self.departed = false;
         }
-        // Off the road the route follows, however far from it, and driving away from it.
-        let leaving = s.speed > WRONG_WAY_MIN_SPEED
-            && at.off_m > LEFT_ROUTE_M
-            && turn_deg(heading_dir(s.heading_deg), delta(s.pos, at.nearest)).abs() > WRONG_WAY_DEG;
-        // The heading alone may misread for a moment, so driving against the route holds the cues only once it is
-        // warned of; leaving the road shows in the car's place as well.
-        self.held = leaving || self.wrong_way_since.is_some_and(|t| now.wrapping_sub(t) >= WRONG_WAY_MS);
+        // Against the road the route follows, or off it, however far, and away from it.
+        let away = |dir: [f32; 2]| {
+            (on_route && turn_deg(dir, along_route).abs() > WRONG_WAY_DEG)
+                || (at.off_m > LEFT_ROUTE_M && turn_deg(dir, delta(s.pos, at.nearest)).abs() > WRONG_WAY_DEG)
+        };
+        // The heading may misread for a moment, so the way the car moved decides where it moved far enough.
+        let going = self.motion.unwrap_or(heading_dir(s.heading_deg));
+        self.held = s.speed > WRONG_WAY_MIN_SPEED && away(going);
 
         let mut out = Vec::new();
         self.pair = None;
@@ -1595,7 +1602,11 @@ impl Guide {
         if !s.driving {
             self.forget_route();
             self.moved_off = false;
+            self.last_pos = None;
+            self.motion = None;
         } else {
+            self.motion = self.last_pos.filter(|&p| dist2d(p, s.pos) >= MOTION_M).map(|p| delta(p, s.pos));
+            self.last_pos = Some(s.pos);
             if !self.moved_off && s.speed >= MOVED_OFF_SPEED {
                 self.moved_off = true;
                 if s.route == RouteState::None && self.dest.is_none() {
@@ -1658,9 +1669,14 @@ impl Guide {
         }
 
         let waited = std::mem::take(&mut self.waiting);
-        // A cue held back stays unsaid, to come due again once the car turns back.
         for (key, say) in waited {
-            if !self.held && !self.played.contains(&key) && !candidates.iter().any(|c| c.key == Some(key)) {
+            if self.played.contains(&key) || candidates.iter().any(|c| c.key == Some(key)) {
+                continue;
+            }
+            // A cue held back keeps waiting, so it is due again once the car turns back.
+            if self.held {
+                self.waiting.push((key, say));
+            } else {
                 self.played.insert(key);
                 step.dropped.push(say);
             }
