@@ -3,11 +3,12 @@
 
 use crate::gps::{Slot, SlotRoads, pick_slot, route_state};
 use crate::natives as n;
+use crate::rails::Rails;
 use crate::world::{self, Roads};
 use crate::{gps, text};
 use pqpnavi_core::cars::Cars;
 use pqpnavi_core::guide::{
-    Crossing, Guide, Junctions, Landmark, Phrasebook, Route, RouteState, Say, Snapshot, V3, is_highway,
+    Crossing, Guide, Junctions, Landmark, Phrasebook, Route, RouteState, Say, Snapshot, V3, Weather, is_highway,
 };
 use pqpnavi_core::log;
 use pqpnavi_core::settings::Settings;
@@ -16,7 +17,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const GAP_MS: u32 = 250;
-pub const FOGGY: u32 = 6;
+
+/// The weather of eWeatherType `w` (see `natives::current_weather`): rain (4), drizzle (5) and lightning, the
+/// thunderstorm (7), wet the road.
+pub fn weather(w: u32) -> Weather {
+    match w {
+        4 | 5 | 7 => Weather::Rain,
+        6 => Weather::Fog,
+        _ => Weather::Clear,
+    }
+}
 /// The path network is re-read when part of the route is missing from it (areas stream in), at most this often.
 const ROADS_REFRESH_MS: u32 = 5_000;
 const PRUNE_MS: u32 = 10_000;
@@ -58,6 +68,8 @@ struct Segment {
     signals: Vec<V3>,
     /// The toll booth sites its path runs through, by centre.
     tolls: Vec<V3>,
+    /// Where its path crosses a train track at the road's level.
+    rails: Vec<V3>,
 }
 
 /// Road data along the current route, from the path network as last read (with when). It is kept while the
@@ -70,6 +82,7 @@ struct RouteRoads {
     sig: u64,
     roads: SlotRoads,
     complete: bool,
+    rails: Rails,
 }
 
 impl RouteRoads {
@@ -109,11 +122,13 @@ impl RouteRoads {
                 let links = path.as_deref().unwrap_or_default();
                 let mut tolls: Vec<V3> = links.iter().filter_map(|l| gps::toll_site(l.1)).collect();
                 tolls.dedup();
+                let nodes: Vec<V3> = [w[0]].into_iter().chain(links.iter().map(|l| l.1)).collect();
                 Segment {
                     crossings: network.crossings(w[0], w[1]),
                     last_link: links.last().map_or(0, |l| l.0),
                     signals: links.iter().filter(|l| gps::signalled(l.0)).map(|l| l.1).collect(),
                     tolls,
+                    rails: nodes.windows(2).flat_map(|n| self.rails.level_crossings(n[0], n[1])).collect(),
                     path,
                 }
             });
@@ -126,6 +141,7 @@ impl RouteRoads {
                     roads.tolls.push(Landmark { seg, at });
                 }
             }
+            roads.rails.extend(found.rails.iter().map(|&at| Landmark { seg, at }));
         }
         if let RouteState::Ready(route) = route_state(Some(slot), &roads) {
             let paths: Vec<Option<&[(u8, V3)]>> =
@@ -212,19 +228,22 @@ fn junctions_field(route: &Route) -> String {
     groups.join(";")
 }
 
-/// What the ROUTE lines last told of each GPS slot: its points signature and its junction roads, which a later
-/// read of the network can fill in for the same points.
+/// What the ROUTE lines last told of each GPS slot: its points signature, and its junction roads and rail
+/// crossings, which a later read of the network can fill in for the same points.
 #[derive(Default)]
-struct RouteLog([(u64, Junctions); 2]);
+struct RouteLog([(u64, Junctions, Vec<Landmark>); 2]);
 
 impl RouteLog {
-    /// The ROUTE lines of the slots whose points or junction roads changed since their last line; the ready slot
-    /// `picked` gets the road data `roads` along it.
+    /// The ROUTE lines of the slots whose points, junction roads or rail crossings changed since their last line;
+    /// the ready slot `picked` gets the road data `roads` along it.
     fn lines(&mut self, slots: &[Slot], picked: Option<usize>, roads: &SlotRoads) -> Vec<String> {
         let mut out = Vec::new();
         for (i, s) in slots.iter().enumerate() {
             let ready = picked == Some(i) && s.state == 3;
-            let told = (points_sig(s), if ready { roads.junctions.clone() } else { Junctions::default() });
+            let told = match ready {
+                true => (points_sig(s), roads.junctions.clone(), roads.rails.clone()),
+                false => (points_sig(s), Junctions::default(), Vec::new()),
+            };
             if told == self.0[i] {
                 continue;
             }
@@ -249,12 +268,13 @@ impl RouteLog {
                     _ => String::new(),
                 };
                 extra = format!(
-                    " nf=[{}] cross=[{}] ln=[{}] sig=[{}] toll=[{}] jn=[{jn}] st=[{}]",
+                    " nf=[{}] cross=[{}] ln=[{}] sig=[{}] toll=[{}] rail=[{}] jn=[{jn}] st=[{}]",
                     nf.join(" "),
                     cross.join(";"),
                     ln.join(" "),
                     landmarks(&r.signals),
                     landmarks(&r.tolls),
+                    landmarks(&r.rails),
                     r.streets.join(";")
                 );
             }
@@ -286,9 +306,9 @@ fn points_sig(s: &Slot) -> u64 {
 }
 
 impl Navi {
-    /// Lists the voices in `voices_dir`, reads the English text of the GXT file `english`, and opens the audio
-    /// device.
-    pub fn start(ini: &Path, voices_dir: &Path, english: &Path) -> Navi {
+    /// Lists the voices in `voices_dir`, reads the English text of the GXT file `english` and the train tracks
+    /// in the paths directory `paths`, and opens the audio device.
+    pub fn start(ini: &Path, voices_dir: &Path, english: &Path, paths: &Path) -> Navi {
         let speaker = Speaker::open().inspect_err(|e| log!("audio: no output device: {e}")).ok();
         let settings = Settings::load(ini);
         let installed = voice::list(voices_dir);
@@ -307,7 +327,7 @@ impl Navi {
             cars: Cars::default(),
             speaker,
             key_was_down: false,
-            route: RouteRoads::default(),
+            route: RouteRoads { rails: Rails::load(paths), ..RouteRoads::default() },
             route_log: RouteLog::default(),
             last_prune: 0,
             trace: false,
@@ -517,9 +537,10 @@ impl Navi {
             Some(_) => route_state(picked, &self.route.roads),
             None => route_state(picked, &SlotRoads::default()),
         };
-        let foggy = n::current_weather() == FOGGY;
+        let weather = weather(n::current_weather());
         let highway = is_highway(&self.street);
-        let step = self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, foggy, highway });
+        let step =
+            self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, weather, highway });
         for d in &step.dropped {
             log!("DROP gt={now} {}", cue_text(d));
         }
@@ -571,6 +592,33 @@ mod tests {
         route.update(&slot(), 1, 1_000 + ROADS_REFRESH_MS, || roads(true), &english());
         assert_eq!(route.roads.signals, [Landmark { seg: 1, at: [0.0, 200.0, 0.0] }]);
         assert_eq!(route.roads.links, [0, 0x01, 0x41]);
+    }
+
+    #[test]
+    fn a_track_across_the_routes_road_at_its_level_is_a_logged_rail_crossing() {
+        let track = |z| Rails::from_tracks(&[vec![[-50.0, 150.0, z], [50.0, 150.0, z]]]);
+        let crossings = |rails| {
+            let mut route = RouteRoads { rails, ..RouteRoads::default() };
+            route.update(&slot(), 1, 1_000, || roads(true), &english());
+            let lines = RouteLog::default().lines(&[slot()], Some(0), &route.roads);
+            let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
+            let RouteState::Ready(r) = route_state(Some(&logged.slot), &logged.roads) else { panic!("no route") };
+            r.rail_crossings
+        };
+        assert_eq!(crossings(track(0.5)), [Landmark { seg: 1, at: [0.0, 150.0, 0.0] }]);
+        assert_eq!(crossings(track(6.0)), []);
+    }
+
+    #[test]
+    fn a_route_is_logged_again_when_a_later_read_finds_its_rail_crossing() {
+        let rails = Rails::from_tracks(&[vec![[-50.0, 150.0, 0.5], [50.0, 150.0, 0.5]]]);
+        let (mut route, mut log) = (RouteRoads { rails, ..RouteRoads::default() }, RouteLog::default());
+        route.update(&slot(), 1, 1_000, || roads(false), &english());
+        assert_eq!(log.lines(&[slot()], Some(0), &route.roads).len(), 1);
+        route.update(&slot(), 1, 1_000 + ROADS_REFRESH_MS, || roads(true), &english());
+        let lines = log.lines(&[slot()], Some(0), &route.roads);
+        let (_, logged) = crate::replay::parse_slot(&lines[0]).unwrap();
+        assert_eq!(logged.roads.rails, [Landmark { seg: 1, at: [0.0, 150.0, 0.0] }]);
     }
 
     #[test]
@@ -626,7 +674,7 @@ mod tests {
 
     fn events(slot: &Slot, roads: &SlotRoads) -> Vec<Event> {
         let RouteState::Ready(r) = route_state(Some(slot), roads) else { panic!("no route") };
-        maneuvers(&r).iter().map(|m| m.event).collect()
+        maneuvers(&r, |_| true).iter().map(|m| m.event).collect()
     }
 
     #[test]

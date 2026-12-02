@@ -68,21 +68,30 @@ events! {
     /// After a maneuver (or the start) when the next instruction is far away.
     ContinueStraight = "continue_straight",
     SharpCurve = "sharp_curve",
-    /// The route runs under water.
+    /// The route runs under water, or takes a road into or beside a tunnel where the road forks.
     Tunnel = "tunnel",
-    /// The route climbs over another road.
+    /// The route climbs over another road, or takes a road onto or beside an overpass where the road forks.
     Overpass = "overpass",
-    /// The route dips under another road.
+    /// The route dips under another road, or takes a road into or beside an underpass where the road forks.
     Underpass = "underpass",
+    /// The route climbs or comes down steeply ahead.
+    SteepGrade = "steep_grade",
     /// Fog set in while driving.
     Fog = "fog",
+    /// Rain set in while driving, so the road is slippery.
+    Rain = "rain",
     /// The car is above the speed limit for its road.
     Speeding = "speeding",
     /// A signal-controlled junction ahead has a red-light camera.
     RedLightCamera = "red_light_camera",
-    /// The route passes a toll booth ahead.
+    /// The route passes a toll booth ahead; at the booth, its fare where the route knows it.
     Toll = "toll",
-    /// The next maneuver is taken from the left or right lanes.
+    /// The route crosses a railway at the level of the road.
+    RailCrossing = "rail_crossing",
+    /// The route passes a rest area, or the last one before the destination.
+    RestArea = "rest_area",
+    LastRestArea = "last_rest_area",
+    /// The next maneuver, to the left or right, is taken from those lanes, or from the lane the route names.
     LaneLeft = "lane_left",
     LaneRight = "lane_right",
 }
@@ -132,15 +141,42 @@ pub mod phrase {
     pub const NEAR_DESTINATION: u16 = 314;
     pub const STRAIGHT: u16 = 338;
     pub const ENTER_TUNNEL: u16 = 340;
+    /// "터널 옆길입니다".
+    pub const BESIDE_TUNNEL: u16 = 341;
+    /// The roads of a fork before a tunnel, overpass or underpass, in the order into the left one, beside it on
+    /// the left, into the right one, beside it on the right: "왼쪽 터널로 진입하세요", "왼쪽 터널 옆길입니다", ...
+    pub const TUNNEL_FORK: [u16; 4] = [342, 343, 344, 345];
+    pub const OVERPASS_FORK: [u16; 4] = [346, 347, 348, 349];
+    pub const UNDERPASS_FORK: [u16; 4] = [350, 351, 352, 353];
     pub const TOLL: u16 = 400;
+    /// "요금은", then the fare's digits, then "원입니다".
+    pub const FARE: u16 = 401;
+    pub const WON: u16 = 402;
+    /// The phrase of digit `d` (1 to 9) of the tens, hundreds, thousands and ten-thousands of a fare:
+    /// `FARE_DIGITS[place][d - 1]`, "10" to "9만".
+    pub const FARE_DIGITS: [[u16; 9]; 4] = [
+        [411, 412, 413, 414, 415, 416, 417, 418, 419],
+        [421, 422, 423, 424, 425, 426, 427, 428, 429],
+        [431, 432, 433, 434, 435, 436, 437, 438, 439],
+        [441, 442, 443, 444, 445, 446, 447, 448, 449],
+    ];
+    /// "철도 건널목이 있습니다. 일시정지 이후 통과하세요".
+    pub const RAIL_CROSSING: u16 = 1010;
+    /// "경로상 마지막 휴게소입니다" and "휴게소가 있습니다".
+    pub const LAST_REST_AREA: u16 = 9005;
+    pub const REST_AREA: u16 = 9006;
     pub const START: u16 = 900;
     pub const ARRIVE: u16 = 901;
     pub const RECOMPUTE: u16 = 902;
     pub const CHECK_SPEED_LIMIT: u16 = 907;
     pub const SHARP_CURVE: u16 = 1001;
+    /// "급경사 구간입니다. 안전 운행하세요".
+    pub const STEEP_GRADE: u16 = 1013;
     /// "안전운전을 시작합니다".
     pub const SAFE_DRIVING: u16 = 9001;
     pub const FOG: u16 = 1003;
+    /// "미끄러운 도로입니다. 서행하세요".
+    pub const SLIPPERY_ROAD: u16 = 1005;
     /// Same line as `FOG`, recorded again.
     pub const FOG_AGAIN: u16 = 1031;
     pub const RED_LIGHT_CAMERA: u16 = 1090;
@@ -148,6 +184,8 @@ pub mod phrase {
     pub const RIGHT_LANES: u16 = 2102;
     /// Same line as `STRAIGHT`, recorded for lane guidance; every voice has it.
     pub const STRAIGHT_LANE: u16 = 2106;
+    /// "1차로로 주행하세요" to "10차로로 주행하세요": lane `n`, counted from the left, is `LANE_NUMBERS[n - 1]`.
+    pub const LANE_NUMBERS: [u16; 10] = [2200, 2201, 2202, 2203, 2204, 2205, 2206, 2207, 2208, 2209];
     /// Other takes of phrase `id` are `id + TAKE_STEP`, `id + 2 * TAKE_STEP`, ...
     pub const TAKE_STEP: u16 = 10000;
 
@@ -179,18 +217,84 @@ pub mod phrase {
         NEAR_DESTINATION,
         STRAIGHT,
         ENTER_TUNNEL,
+        BESIDE_TUNNEL,
+        342,
+        343,
+        344,
+        345,
+        346,
+        347,
+        348,
+        349,
+        350,
+        351,
+        352,
+        353,
         TOLL,
+        FARE,
+        WON,
+        411,
+        412,
+        413,
+        414,
+        415,
+        416,
+        417,
+        418,
+        419,
+        421,
+        422,
+        423,
+        424,
+        425,
+        426,
+        427,
+        428,
+        429,
+        431,
+        432,
+        433,
+        434,
+        435,
+        436,
+        437,
+        438,
+        439,
+        441,
+        442,
+        443,
+        444,
+        445,
+        446,
+        447,
+        448,
+        449,
+        RAIL_CROSSING,
+        LAST_REST_AREA,
+        REST_AREA,
         START,
         ARRIVE,
         RECOMPUTE,
         CHECK_SPEED_LIMIT,
         SHARP_CURVE,
+        STEEP_GRADE,
         FOG,
         FOG_AGAIN,
+        SLIPPERY_ROAD,
         RED_LIGHT_CAMERA,
         LEFT_LANES,
         RIGHT_LANES,
         STRAIGHT_LANE,
+        2200,
+        2201,
+        2202,
+        2203,
+        2204,
+        2205,
+        2206,
+        2207,
+        2208,
+        2209,
         SAFE_DRIVING,
     ];
 }
@@ -222,6 +326,34 @@ pub mod effect {
 pub enum When {
     Stage(f32),
     Now,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// The road a route takes where the road forks before a tunnel, overpass or underpass.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Fork {
+    /// The road on this side goes into the tunnel or underpass, or onto the overpass.
+    Into(Side),
+    /// The road on this side runs beside it.
+    Beside(Side),
+}
+
+/// What a cue tells beyond its event, where the route knows it; a detail a cue cannot say leaves it as it is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Detail {
+    #[default]
+    None,
+    /// A lane cue's lane, counted from the left from 1.
+    Lane(u8),
+    /// A tunnel, overpass or underpass cue where the road forks before it.
+    Fork(Fork),
+    /// A toll cue's fare in won, said at the booth.
+    Fare(u32),
 }
 
 /// The clips of one utterance in playing order: phrase ids of the voice, and effect ids (see `effect`).
@@ -278,8 +410,22 @@ fn distance(has: &impl Fn(u16) -> bool, remaining: f32) -> Option<u16> {
         .or_else(|| first(has, &[phrase::SOON]))
 }
 
+/// The phrase of a tunnel, overpass or underpass cue: the road of the fork before it the route takes (`forks`
+/// in the order of `phrase::TUNNEL_FORK`), else plainly entering it (`enter`), or the plain road beside it
+/// (`beside`) where the voice has one.
+fn structure(has: &impl Fn(u16) -> bool, detail: Detail, enter: u16, beside: &[u16], forks: [u16; 4]) -> Option<u16> {
+    let (fork, fallback) = match detail {
+        Detail::Fork(Fork::Into(Side::Left)) => (forks[0], &[enter][..]),
+        Detail::Fork(Fork::Beside(Side::Left)) => (forks[1], beside),
+        Detail::Fork(Fork::Into(Side::Right)) => (forks[2], &[enter][..]),
+        Detail::Fork(Fork::Beside(Side::Right)) => (forks[3], beside),
+        _ => return first(has, &[enter]),
+    };
+    first(has, &[fork]).or_else(|| first(has, fallback))
+}
+
 /// The location and maneuver phrases of a place on the route.
-fn maneuver(has: &impl Fn(u16) -> bool, event: Event) -> Option<(Option<u16>, u16)> {
+fn maneuver(has: &impl Fn(u16) -> bool, event: Event, detail: Detail) -> Option<(Option<u16>, u16)> {
     use phrase::*;
     let side = |id| first(has, &[id]);
     Some(match event {
@@ -291,19 +437,28 @@ fn maneuver(has: &impl Fn(u16) -> bool, event: Event) -> Option<(Option<u16>, u1
         Event::HighwayEnter => (None, first(has, &[HIGHWAY_ENTRANCE])?),
         Event::ExitLeft => (side(LEFT_SIDE), first(has, &[HIGHWAY_EXIT])?),
         Event::ExitRight => (side(RIGHT_SIDE), first(has, &[HIGHWAY_EXIT])?),
-        Event::Overpass => (None, first(has, &[ENTER_OVERPASS])?),
-        Event::Underpass => (None, first(has, &[ENTER_UNDERPASS])?),
-        Event::Tunnel => (None, first(has, &[ENTER_TUNNEL])?),
+        Event::Overpass => (None, structure(has, detail, ENTER_OVERPASS, &[], OVERPASS_FORK)?),
+        Event::Underpass => (None, structure(has, detail, ENTER_UNDERPASS, &[], UNDERPASS_FORK)?),
+        Event::Tunnel => (None, structure(has, detail, ENTER_TUNNEL, &[BESIDE_TUNNEL], TUNNEL_FORK)?),
+        Event::SteepGrade => (None, first(has, &[STEEP_GRADE])?),
         Event::RedLightCamera => (None, first(has, &[RED_LIGHT_CAMERA])?),
         Event::Toll => (None, first(has, &[TOLL])?),
+        Event::RailCrossing => (None, first(has, &[RAIL_CROSSING])?),
+        Event::RestArea => (None, first(has, &[REST_AREA])?),
+        Event::LastRestArea => (None, first(has, &[LAST_REST_AREA])?),
         Event::Destination => (None, first(has, &[NEAR_DESTINATION])?),
         _ => return None,
     })
 }
 
 /// The single phrase of a cue that is not about a place ahead.
-fn notice(has: &impl Fn(u16) -> bool, event: Event) -> Option<u16> {
+fn notice(has: &impl Fn(u16) -> bool, event: Event, detail: Detail) -> Option<u16> {
     use phrase::*;
+    // A numbered lane the voice cannot say gets no cue: the maneuver's side may not be the lane's.
+    let lane = |side| match detail {
+        Detail::Lane(n) => n.checked_sub(1).and_then(|i| LANE_NUMBERS.get(i as usize)).copied().filter(|&id| has(id)),
+        _ => first(has, &[side]),
+    };
     match event {
         Event::Start => first(has, &[START]),
         Event::SafeStart => first(has, &[SAFE_DRIVING]),
@@ -312,8 +467,9 @@ fn notice(has: &impl Fn(u16) -> bool, event: Event) -> Option<u16> {
         Event::Speeding => first(has, &[CHECK_SPEED_LIMIT]),
         Event::SharpCurve => first(has, &[SHARP_CURVE]),
         Event::Fog => first(has, &[FOG, FOG_AGAIN]),
-        Event::LaneLeft => first(has, &[LEFT_LANES]),
-        Event::LaneRight => first(has, &[RIGHT_LANES]),
+        Event::Rain => first(has, &[SLIPPERY_ROAD]),
+        Event::LaneLeft => lane(LEFT_LANES),
+        Event::LaneRight => lane(RIGHT_LANES),
         Event::ContinueStraight => first(has, &[STRAIGHT_TO_NEXT, STRAIGHT, STRAIGHT_LANE]),
         _ => None,
     }
@@ -322,8 +478,36 @@ fn notice(has: &impl Fn(u16) -> bool, event: Event) -> Option<u16> {
 /// The utterance for `event` said `when`, from the phrases (and effects) the voice `has`; None when the voice
 /// cannot say it. A stage cue must name a distance that is not longer than the distance left.
 pub fn compose(event: Event, when: When, has: impl Fn(u16) -> bool) -> Option<Utterance> {
+    compose_with(event, when, Detail::None, has)
+}
+
+/// "요금은 2500원입니다": a phrase for each non-zero digit of `won` from its tens to its ten-thousands. None when
+/// it has other digits, too many to fit an utterance, or a phrase the voice lacks.
+fn fare(has: &impl Fn(u16) -> bool, won: u32) -> Option<Utterance> {
+    if !won.is_multiple_of(10) || won >= 100_000 {
+        return None;
+    }
+    let digits: Vec<u16> = (0..phrase::FARE_DIGITS.len())
+        .rev()
+        .filter_map(|place| {
+            let d = won / 10u32.pow(place as u32 + 1) % 10;
+            (d > 0).then(|| phrase::FARE_DIGITS[place][d as usize - 1])
+        })
+        .collect();
+    if digits.is_empty() || digits.len() > Utterance::MAX - 2 {
+        return None;
+    }
+    let ids: Vec<u16> = [phrase::FARE].into_iter().chain(digits).chain([phrase::WON]).collect();
+    ids.iter().all(|&id| has(id)).then(|| Utterance::from_ids(&ids))
+}
+
+/// The utterance for `event` said `when` with `detail`, as `compose`.
+pub fn compose_with(event: Event, when: When, detail: Detail, has: impl Fn(u16) -> bool) -> Option<Utterance> {
+    if let (Event::Toll, When::Now, Detail::Fare(won)) = (event, when, detail) {
+        return fare(&has, won);
+    }
     let mut u = Utterance::default();
-    if let Some(id) = notice(&has, event) {
+    if let Some(id) = notice(&has, event, detail) {
         let lead = match event {
             Event::Start | Event::SafeStart => Some(effect::START),
             Event::Arrive => Some(effect::ARRIVE),
@@ -336,7 +520,7 @@ pub fn compose(event: Event, when: When, has: impl Fn(u16) -> bool) -> Option<Ut
         return Some(u);
     }
     if let Some(next) = event.and_then_of() {
-        let (location, action) = maneuver(&has, next)?;
+        let (location, action) = maneuver(&has, next, Detail::None)?;
         u.push(first(&has, &[phrase::AND_THEN])?);
         if let Some(id) = location {
             u.push(id);
@@ -344,7 +528,7 @@ pub fn compose(event: Event, when: When, has: impl Fn(u16) -> bool) -> Option<Ut
         u.push(action);
         return Some(u);
     }
-    let (location, action) = maneuver(&has, event)?;
+    let (location, action) = maneuver(&has, event, detail)?;
     let lead = match when {
         When::Stage(remaining) => Some(distance(&has, remaining)?),
         When::Now => first(&has, &[phrase::SOON]),
@@ -481,11 +665,15 @@ mod tests {
 
     fn voice(missing: &[u16]) -> impl Fn(u16) -> bool {
         let missing = missing.to_vec();
-        move |id| !missing.contains(&id) && (100..2200).contains(&id)
+        move |id| !missing.contains(&id) && (100..2210).contains(&id)
     }
 
     fn ids(event: Event, when: When, has: impl Fn(u16) -> bool) -> Option<Vec<u16>> {
         compose(event, when, has).map(|u| u.ids().to_vec())
+    }
+
+    fn ids_with(event: Event, when: When, detail: Detail, has: impl Fn(u16) -> bool) -> Option<Vec<u16>> {
+        compose_with(event, when, detail, has).map(|u| u.ids().to_vec())
     }
 
     #[test]
@@ -517,30 +705,97 @@ mod tests {
         assert_eq!(fx(Event::AndThenTurnLeft, When::Now), Some(vec![100, 300]));
     }
 
+    /// Every detail a cue can carry.
+    fn details() -> Vec<Detail> {
+        let lanes = (0..=11).map(Detail::Lane);
+        let forks = [Side::Left, Side::Right].into_iter().flat_map(|s| [Fork::Into(s), Fork::Beside(s)]);
+        let fares = (1..=4).flat_map(|place| (1..=9).map(move |d| d * 10u32.pow(place))).chain([0, 2_500, 12_500]);
+        [Detail::None].into_iter().chain(lanes).chain(forks.map(Detail::Fork)).chain(fares.map(Detail::Fare)).collect()
+    }
+
     #[test]
     fn composed_lists_every_phrase_compose_uses() {
         let listed = |id: u16| phrase::COMPOSED.contains(&id) || id >= effect::EFFECT_BASE;
-        let whens = [When::Now, When::Stage(150.0), When::Stage(250.0)]
-            .into_iter()
-            .chain(phrase::DISTANCES.iter().map(|&(m, _)| When::Stage(m as f32)));
-        for when in whens {
-            for &event in Event::ALL {
-                assert_eq!(compose(event, when, listed), compose(event, when, |_| true), "{event:?} {when:?}");
-            }
+        let whens = || {
+            [When::Now, When::Stage(150.0), When::Stage(250.0)]
+                .into_iter()
+                .chain(phrase::DISTANCES.iter().map(|&(m, _)| When::Stage(m as f32)))
+        };
+        let details = details();
+        let cues =
+            || Event::ALL.iter().flat_map(|&e| details.iter().flat_map(move |&d| whens().map(move |w| (e, w, d))));
+        for (event, when, detail) in cues() {
+            assert_eq!(
+                compose_with(event, when, detail, listed),
+                compose_with(event, when, detail, |_| true),
+                "{event:?} {when:?} {detail:?}"
+            );
         }
         // Fallback phrases show up once the voice lacks the one or two phrases they stand in for.
         let all = phrase::COMPOSED;
         for &id in all {
             let used = all.iter().flat_map(|&a| all.iter().map(move |&b| (a, b))).any(|(a, b)| {
-                Event::ALL.iter().any(|&e| {
-                    [When::Now, When::Stage(150.0)]
-                        .into_iter()
-                        .chain(phrase::DISTANCES.iter().map(|&(m, _)| When::Stage(m as f32)))
-                        .any(|w| compose(e, w, |x| x != a && x != b).is_some_and(|u| u.ids().contains(&id)))
-                })
+                cues()
+                    .any(|(e, w, d)| compose_with(e, w, d, |x| x != a && x != b).is_some_and(|u| u.ids().contains(&id)))
             });
             assert!(used, "phrase {id} is never composed");
         }
+    }
+
+    #[test]
+    fn lane_cue_names_the_lane_it_is_given_or_else_its_side() {
+        let lane = |event, detail, has| ids_with(event, When::Now, detail, has);
+        assert_eq!(lane(Event::LaneRight, Detail::Lane(3), voice(&[])), Some(vec![2202]));
+        assert_eq!(lane(Event::LaneLeft, Detail::Lane(1), voice(&[])), Some(vec![2200]));
+        assert_eq!(lane(Event::LaneLeft, Detail::Lane(10), voice(&[])), Some(vec![2209]));
+        assert_eq!(lane(Event::LaneLeft, Detail::None, voice(&[])), Some(vec![phrase::LEFT_LANES]));
+    }
+
+    #[test]
+    fn a_lane_number_the_voice_cannot_say_gets_no_lane_cue_not_the_side() {
+        let lane = |event, detail, has| ids_with(event, When::Now, detail, has);
+        assert_eq!(lane(Event::LaneRight, Detail::Lane(3), voice(&[2202])), None);
+        assert_eq!(lane(Event::LaneRight, Detail::Lane(11), voice(&[])), None);
+        assert_eq!(lane(Event::LaneLeft, Detail::Lane(0), voice(&[])), None);
+    }
+
+    #[test]
+    fn fork_cue_names_the_road_the_route_takes_and_falls_back_within_the_voice() {
+        let fork = |event, f, missing: &[u16]| ids_with(event, When::Stage(320.0), Detail::Fork(f), voice(missing));
+        assert_eq!(fork(Event::Tunnel, Fork::Into(Side::Left), &[]), Some(vec![102, 342]));
+        assert_eq!(fork(Event::Tunnel, Fork::Beside(Side::Right), &[]), Some(vec![102, 345]));
+        assert_eq!(fork(Event::Overpass, Fork::Into(Side::Right), &[]), Some(vec![102, 348]));
+        assert_eq!(fork(Event::Overpass, Fork::Beside(Side::Left), &[]), Some(vec![102, 347]));
+        assert_eq!(fork(Event::Underpass, Fork::Into(Side::Left), &[]), Some(vec![102, 350]));
+        assert_eq!(fork(Event::Underpass, Fork::Beside(Side::Right), &[]), Some(vec![102, 353]));
+        assert_eq!(fork(Event::Tunnel, Fork::Into(Side::Right), &[344]), Some(vec![102, phrase::ENTER_TUNNEL]));
+        assert_eq!(fork(Event::Tunnel, Fork::Beside(Side::Left), &[343]), Some(vec![102, phrase::BESIDE_TUNNEL]));
+        assert_eq!(fork(Event::Underpass, Fork::Beside(Side::Left), &[351]), None);
+        assert_eq!(fork(Event::Tunnel, Fork::Into(Side::Left), &[342, 340]), None);
+        assert_eq!(ids_with(Event::Overpass, When::Now, Detail::None, voice(&[])), Some(vec![101, 310]));
+    }
+
+    #[test]
+    fn toll_fare_is_said_at_the_booth_digit_by_digit_within_one_utterance() {
+        let toll = |when, won, missing: &[u16]| ids_with(Event::Toll, when, Detail::Fare(won), voice(missing));
+        assert_eq!(toll(When::Now, 2_500, &[]), Some(vec![401, 432, 425, 402]));
+        assert_eq!(toll(When::Now, 1_000, &[]), Some(vec![401, 431, 402]));
+        assert_eq!(toll(When::Now, 50_000, &[]), Some(vec![401, 445, 402]));
+        assert_eq!(toll(When::Now, 990, &[]), Some(vec![401, 429, 419, 402]));
+        assert_eq!(toll(When::Stage(320.0), 2_500, &[]), Some(vec![102, phrase::TOLL]));
+        assert_eq!(toll(When::Now, 12_500, &[]), None);
+        assert_eq!(toll(When::Now, 2_505, &[]), None);
+        assert_eq!(toll(When::Now, 100_000, &[]), None);
+        assert_eq!(toll(When::Now, 0, &[]), None);
+        assert_eq!(toll(When::Now, 2_500, &[425]), None);
+    }
+
+    #[test]
+    fn rail_crossing_and_rest_areas_are_said_with_their_distance() {
+        assert_eq!(ids(Event::RailCrossing, When::Stage(320.0), voice(&[])), Some(vec![102, 1010]));
+        assert_eq!(ids(Event::RestArea, When::Stage(320.0), |id| id != 101), Some(vec![102, 9006]));
+        assert_eq!(ids(Event::LastRestArea, When::Stage(320.0), |id| id != 101), Some(vec![102, 9005]));
+        assert_eq!(ids(Event::RestArea, When::Stage(320.0), |id| id != 9006), None);
     }
 
     #[test]

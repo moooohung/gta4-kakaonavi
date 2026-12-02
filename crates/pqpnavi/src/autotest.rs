@@ -2,8 +2,9 @@
 //! GPS route to targets around the map, logging the car every tick so the spoken cues can be checked against it.
 
 use crate::natives::{self as n, V3};
-use crate::navi::key_pressed;
+use crate::navi::{key_pressed, weather};
 use crate::world;
+use pqpnavi_core::guide::Weather;
 use pqpnavi_core::log;
 use std::path::{Path, PathBuf};
 
@@ -534,13 +535,15 @@ impl AutoTest {
                 let still_ms = now.wrapping_sub(run.last_moving_ms);
                 let (veh, target, reissues, traveled) =
                     (run.veh, run.driving_to.unwrap_or(run.target), run.reissues, run.traveled);
+                let weather = weather(n::current_weather());
                 log!(
-                    "T run={} t={t} gt={now} dist={d:.1} trav={traveled:.1} pos={:.1},{:.1},{:.1} hdg={heading:.1} spd={speed:.1} fog={}",
+                    "T run={} t={t} gt={now} dist={d:.1} trav={traveled:.1} pos={:.1},{:.1},{:.1} hdg={heading:.1} spd={speed:.1} fog={} rain={}",
                     self.run_no,
                     pos[0],
                     pos[1],
                     pos[2],
-                    u8::from(n::current_weather() == crate::navi::FOGGY),
+                    u8::from(weather == Weather::Fog),
+                    u8::from(weather == Weather::Rain),
                 );
                 if self.detour(pos, heading, t, now) {
                     return;

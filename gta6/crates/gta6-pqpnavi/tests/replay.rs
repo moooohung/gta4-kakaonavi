@@ -200,8 +200,8 @@ fn highway_exit_cues_count_down_in_order_from_start_to_arrival() {
             r.said.iter().filter(|(_, s)| s.event == Event::ExitRight).map(|(t, s)| (*t, s.at_m)).collect();
         let stages: Vec<Option<u32>> = exit.iter().map(|e| e.1).collect();
         if speed < kmh(70.0) {
-            // Every KakaoNavi stage fits 12 s apart at this speed.
-            assert_eq!(stages, [Some(2_100), Some(1_100), Some(550), Some(330), None], "{said:?}");
+            // At this speed the 330 m stage would come within 12 s of the last cue, so it is left out.
+            assert_eq!(stages, [Some(2_100), Some(1_100), Some(550), None], "{said:?}");
         }
         assert_eq!((stages.first(), stages.last()), (Some(&Some(2_100)), Some(&None)), "{stages:?}");
         assert!(stages[..stages.len() - 1].windows(2).all(|w| w[0] > w[1]), "{stages:?}");

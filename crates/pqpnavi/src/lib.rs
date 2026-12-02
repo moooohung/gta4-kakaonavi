@@ -6,6 +6,7 @@ mod gps;
 mod mem;
 mod natives;
 mod navi;
+mod rails;
 pub mod replay;
 mod text;
 mod world;
@@ -67,6 +68,7 @@ impl Plugin {
                 &module.with_extension("ini"),
                 &module.with_extension("").join("voices"),
                 &game.join("common").join("text").join("american.gxt"),
+                &game.join("common").join("data").join("paths"),
             )
         });
         if let Some(test) = &mut self.test {
