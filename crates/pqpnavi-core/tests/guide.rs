@@ -316,6 +316,22 @@ fn a_crossing_the_gps_draws_as_a_zigzag_is_one_maneuver_the_way_the_road_goes() 
     assert_eq!(events, [Event::KeepLeft, Event::TurnRight]);
 }
 
+#[test]
+fn the_bend_of_a_jog_is_kept_when_the_map_gives_its_roads() {
+    // GTA IV: the road bends 49 degrees left where its only other road leaves 90 degrees right, 32 m before the
+    // route turns right. Without a cue there, "잠시 후 우회전" came before that first right road.
+    let mut route = logged_route(
+        &[[966.0, -200.0], [966.0, -84.9], [966.0, -7.1], [941.9, 14.4], [949.0, 16.2], [993.5, 95.9], [1020.0, 150.0]],
+        &[2, 3, 4],
+    );
+    let bend = JunctionGeometry::new([0.0, 21.0], [-15.125, 13.125], vec![[18.0, 0.0]]).unwrap();
+    let turn =
+        JunctionGeometry::new([-14.75, 13.0], [9.625, 15.375], vec![[-14.625, 12.75], [14.625, 11.875]]).unwrap();
+    route.junctions = Junctions::for_route(&route, vec![(2, bend), (3, turn)]).unwrap();
+    let events: Vec<Event> = maneuvers(&route, |_| true).iter().map(|m| m.event).collect();
+    assert_eq!(events, [Event::KeepLeft, Event::TurnRight]);
+}
+
 /// The maneuvers of a route that runs north to a junction at its point 1 and leaves it bending `bend` degrees
 /// (positive left), where the map gives the roads there, if any, as bends from the approach: the route's road
 /// and the other roads a car can leave on.

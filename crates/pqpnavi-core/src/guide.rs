@@ -606,6 +606,15 @@ pub fn classify_junction(g: &JunctionGeometry) -> Option<Event> {
     if selected.abs() >= TURN_MIN_DEG {
         return classify(selected);
     }
+    match rival_sides(g) {
+        (false, true) => Some(Event::KeepLeft),
+        (true, false) => Some(Event::KeepRight),
+        _ => None,
+    }
+}
+
+/// Whether rivals of the route's road leave on its left and on its right.
+fn rival_sides(g: &JunctionGeometry) -> (bool, bool) {
     let sides: Vec<f32> = g
         .alternatives
         .iter()
@@ -613,11 +622,7 @@ pub fn classify_junction(g: &JunctionGeometry) -> Option<Event> {
         .map(|a| turn_deg(g.selected.unit(), a.unit()))
         .filter(|side| side.abs() >= KEEP_MIN_DEG)
         .collect();
-    match (sides.iter().any(|&s| s > 0.0), sides.iter().any(|&s| s < 0.0)) {
-        (false, true) => Some(Event::KeepLeft),
-        (true, false) => Some(Event::KeepRight),
-        _ => None,
-    }
+    (sides.iter().any(|&s| s > 0.0), sides.iter().any(|&s| s < 0.0))
 }
 
 /// The side a highway exit leaves on: that of the route's road from the road continuing the approach most
@@ -727,6 +732,11 @@ pub fn maneuvers(route: &Route, has: impl Fn(u16) -> bool) -> Vec<Point> {
         ahead_m: 0.0,
         detail: Detail::None,
     };
+    // Groups this close are the parts of one jog.
+    let jog = |g: usize| {
+        let near = |a: &[usize], b: &[usize]| cum[b[0]] - cum[a[a.len() - 1]] <= SAME_TURN_M;
+        (g > 0 && near(&groups[g - 1], &groups[g])) || groups.get(g + 1).is_some_and(|n| near(&groups[g], n))
+    };
     let mut out: Vec<Point> = match &route.turns {
         Some(turns) => turns
             .iter()
@@ -746,7 +756,14 @@ pub fn maneuvers(route: &Route, has: impl Fn(u16) -> bool) -> Vec<Point> {
                     })
                     .unwrap();
                 let event = match route.junctions.get(g) {
-                    Some(roads) => classify_junction(roads),
+                    // A jog's part that bends alone still goes the way it bends: the next part's cue comes before
+                    // it, and a road there on that cue's side could take the car.
+                    Some(roads) => {
+                        classify_junction(roads).or_else(|| match jog(g) && rival_sides(roads) == (false, false) {
+                            true => classify(roads.bend(roads.selected)),
+                            false => None,
+                        })
+                    }
                     None => classify(turn),
                 }?;
                 Some(at(k, event, turn, route.road(group[0]).lanes))
