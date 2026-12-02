@@ -38,6 +38,7 @@ set "LOCKED="
 2>nul (
     9>"%LOCK_DIR%\test-run.lock" (
         set "LOCKED=1"
+        set "PQPNAVI_GTAIV_RUN=1"
         call :main %*
     )
 )

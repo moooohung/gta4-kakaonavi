@@ -304,9 +304,11 @@ fn launch(game: &Path) -> io::Result<u32> {
 }
 
 fn run() -> io::Result<u32> {
-    if !run_lock_held()? {
+    // The GTA 6 runner takes the same lock, so the lock alone does not show this runner holds it.
+    if std::env::var_os("PQPNAVI_GTAIV_RUN").is_none_or(|v| v != "1") || !run_lock_held()? {
         return Err(io::Error::other(
-            "no test run lock is held: start GTA IV for a test through PqpNavi-test.bat; GTA IV was not started",
+            "GTA IV's PqpNavi-test.bat does not hold the test run lock: start GTA IV for a test through it; GTA IV was \
+             not started",
         ));
     }
     let game = std::env::current_dir()?.join("GTAIV.exe");
