@@ -83,7 +83,7 @@ impl Slot {
             // The junction is what flips, not the entry's own point; stepping back after lets `given` step onto
             // it again. A junction flipped onto the first point has no point before it, so the entry becomes one
             // at its junction; an entry past the route is invalid.
-            for t in self.turns.iter_mut().flatten() {
+            for t in self.turns.iter_mut().flatten().filter(|t| t.flag != 0) {
                 match t.index.checked_add(t.step()).and_then(|j| (last as u32).checked_sub(j)) {
                     Some(junction) if junction >= t.step() => t.index = junction - t.step(),
                     Some(junction) => (t.index, t.flag) = (junction, 1),
@@ -300,6 +300,12 @@ mod tests {
         first.orient();
         let RouteState::Ready(r) = route_state(Some(&first), &[], [1.0, 50.0, 0.0]) else { panic!("not ready") };
         assert_eq!(r.turns, Some(vec![GivenTurn { index: 0, kind: TurnKind::Turn, side: Side::Left }]));
+        // An invalid entry stays invalid wherever its junction flips to.
+        let mut invalid = Slot { turns: Some(vec![turn(4, 0, 5, 2)]), ..s.clone() };
+        invalid.points.reverse();
+        invalid.orient();
+        let RouteState::Ready(r) = route_state(Some(&invalid), &[], [1.0, 50.0, 0.0]) else { panic!("not ready") };
+        assert_eq!(r.turns, Some(vec![]));
         // Without a turn table the guide reads turns from the route's shape.
         let RouteState::Ready(r) = route_state(Some(&slot(&points, [0.0, 510.0, 0.0])), &[], [0.0; 3]) else {
             panic!("not ready")
