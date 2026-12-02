@@ -473,7 +473,7 @@ impl Navi {
                 }
                 None => (Slot::default(), Some("the slot changed under every read; read as empty")),
             };
-            if i == 0 && trouble.is_some() {
+            if (i == 0 || followed == Some(i)) && trouble.is_some() {
                 guidance::gap(now);
             }
             if trouble != *logged {
