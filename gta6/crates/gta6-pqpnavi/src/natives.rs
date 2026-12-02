@@ -122,6 +122,21 @@ pub const SET_POLICE_IGNORE_PLAYER: Command =
 /// 0x4DFA80. Skipped for a ped 0x4E52850 accepts.
 pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: Command =
     Command { name: "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", rva: 0x4BD_5CB0, id: 0x9268_240B_6075_56B2, id_at: 0x4D };
+/// `(u32 weather, bool, bool, bool transition, f32 seconds, i32, bool)`; 0x3E950F0 looks the weather up as a
+/// weather table entry hash (0x1CD5210, after the alias list `[0xAB45ED8]`). With slots 1 and 2 set and no
+/// transition it calls 0x2371E60, which makes the entry both `PREV` and `NEXT` and keeps it (`[0xAB461CC]`); the
+/// weather cycle (0x2370F50) leaves the weather alone while that is set.
+pub const SET_WEATHER_TYPE: Command =
+    Command { name: "SET_WEATHER_TYPE", rva: 0x3E9_20D0, id: 0x01F6_A4A5_A6E8_B0E5, id_at: 0x72 };
+/// `()`; 0x3EB8510 releases a kept weather through 0x2370C10, which ends in 0x2370E70 (`[0xAB461CC] = -1`).
+pub const CLEAR_WEATHER_TYPE_PERSIST: Command =
+    Command { name: "CLEAR_WEATHER_TYPE_PERSIST", rva: 0x3E8_3470, id: 0xECE1_B516_27A2_01A3, id_at: 0x31 };
+/// `()` -> u32: the hash of weather table entry `PREV` (0x3EB0580).
+pub const GET_PREV_WEATHER_TYPE_HASH_NAME: Command =
+    Command { name: "GET_PREV_WEATHER_TYPE_HASH_NAME", rva: 0x3E8_6EC0, id: 0x4358_CD16_B414_BD51, id_at: 0x3F };
+/// `()` -> u32: the hash of weather table entry `NEXT` (0x3EB0CF0).
+pub const GET_NEXT_WEATHER_TYPE_HASH_NAME: Command =
+    Command { name: "GET_NEXT_WEATHER_TYPE_HASH_NAME", rva: 0x3E8_6810, id: 0x09D5_557C_AEFD_E2C9, id_at: 0x3F };
 
 /// The driving style the title's own drive tasks default to.
 pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
@@ -129,7 +144,11 @@ pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
 pub const SEAT_DRIVER: i32 = -1;
 pub const SEAT_ANY_FREE: i32 = -2;
 
-const COMMANDS: [Command; 22] = [
+const COMMANDS: [Command; 26] = [
+    SET_WEATHER_TYPE,
+    CLEAR_WEATHER_TYPE_PERSIST,
+    GET_PREV_WEATHER_TYPE_HASH_NAME,
+    GET_NEXT_WEATHER_TYPE_HASH_NAME,
     SET_PED_CAN_BE_DRAGGED_OUT,
     SET_EVERYONE_IGNORE_PLAYER,
     SET_POLICE_IGNORE_PLAYER,
@@ -641,6 +660,25 @@ impl OnScriptThread {
     /// `ped` is the player's ped, not a player index.
     pub fn set_police_ignore_player(&self, ped: ScriptRef, ignore: bool) {
         self.call(SET_POLICE_IGNORE_PLAYER, &mut [ped.0[0], ped.0[1], u64::from(ignore)]);
+    }
+
+    /// Makes `weather` (`probe::joaat` of a weather type name, e.g. `AM_Rain`) the current weather at once and
+    /// keeps it until `clear_weather_type_persist`. A name the table lacks changes nothing; read the result back
+    /// with `weather_type_hashes`.
+    pub fn set_weather_type_persist(&self, weather: u32) {
+        self.call(SET_WEATHER_TYPE, &mut [u64::from(weather), 1, 1, 0, 0, 0, 0]);
+    }
+
+    pub fn clear_weather_type_persist(&self) {
+        self.call(CLEAR_WEATHER_TYPE_PERSIST, &mut []);
+    }
+
+    /// The hashes of weather table entries `PREV` and `NEXT`.
+    pub fn weather_type_hashes(&self) -> [u32; 2] {
+        [
+            self.call(GET_PREV_WEATHER_TYPE_HASH_NAME, &mut [])[0] as u32,
+            self.call(GET_NEXT_WEATHER_TYPE_HASH_NAME, &mut [])[0] as u32,
+        ]
     }
 
     pub fn set_blocking_of_non_temporary_events(&self, ped: ScriptRef, block: bool) {
@@ -1336,6 +1374,13 @@ mod tests {
         assert_eq!(model_key("swamp"), 0x1064_EA86_4C37_F874);
         assert_eq!(model_key("Digger"), 0xC5D7_B9CD_1CA9_D5DE);
         assert_eq!(model_key("caracara4x4"), 0x72FF_33CB_56CB_AFCB);
+    }
+
+    #[test]
+    fn weather_names_hash_to_the_entry_hashes_the_game_holds() {
+        // Entry hashes read from the weather table at run time (gta6-evidence 7.1), named in common.rpf/#414.
+        assert_eq!(crate::probe::joaat("AM_Shower_Clear_Sp"), 0x8A19_0DDB);
+        assert_eq!(crate::probe::joaat("HIGHPRESSURE"), 0xF5A8_7B65);
     }
 
     #[test]

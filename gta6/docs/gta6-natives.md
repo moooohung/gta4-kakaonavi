@@ -156,6 +156,23 @@ L_id: mov rax,[rsi]; mov rcx, <64비트 id>; mov [rax], rcx; jmp back
 - 문 잠금(`SET_VEHICLE_DOORS_LOCKED`, `0x4A92FE0`, id `F8A2AA2669087595` `+0x49`, 슬롯 0–1 차량 참조, 2 `i32`)도 있다. `0xFC5030` 은 0–0x14 값을 받아 차 `+0xF4C` 에 둔다. 그러나 어느 값이 "다른 보행자가 문을 열 수 없음"인지 정하지 못했다(4 를 보는 곳 `0x36FEAD1`, `0x381E424` 이 있을 뿐이다). 그래서 `natives.rs` 에 넣지 않았다. 잘못된 값은 `SET_PED_INTO_VEHICLE` 까지 막을 수 있다.
 - 시험용 순서 제안: 플레이어 보행자를 차에 태운 뒤 `set_ped_can_be_dragged_out(ped, false)`, `set_everyone_ignore_player(ped, true)`, `set_police_ignore_player(ped, true)`, `set_blocking_of_non_temporary_events(ped, true)`. 코스마다 다시 부른다. 마지막 것은 사건 반응이 주행 작업을 끊지 않게 하려는 것이다(GTA V 의 같은 이름 명령의 뜻, 이 이미지에서는 `[추정]`).
 
+**날씨 고정** (이름은 openrage/ragengineer 목록의 것이고, 인자 뜻은 RDR3 의 같은 이름 명령과 핸들러 코드로 맞췄다. 원본 `E:\nabi\gta6-disasm\weather\`):
+
+| 이름 | RVA | id (`+오프셋`) | 인자 슬롯 | 근거 |
+| :--- | :--- | :--- | :--- | :--- |
+| `SET_WEATHER_TYPE` | `0x3E920D0` | `01F6A4A5A6E8B0E5` (`+0x72`) | 0 `u32` 날씨 해시, 1 불, 2 불, 3 불 전환, 4 `f32` 초, 5 `i32`, 6 불 (7) | `0x3E950F0`, 아래 `[확인됨, 정적]` |
+| `CLEAR_WEATHER_TYPE_PERSIST` | `0x3E83470` | `ECE1B51627A201A3` (`+0x31`) | 없음 | `0x3EB8510`: `[0xAB461CC] >= 0` 이면 `0x2370C10(idx, 1)` → `0x2370E70` 이 `[0xAB461CC] = -1` |
+| `GET_PREV_WEATHER_TYPE_HASH_NAME` | `0x3E86EC0` | `4358CD16B414BD51` (`+0x3F`) | → `u32` | `0x3EB0580`: `[[0xAB45EB8] + [0xAB46190]*0x38]` |
+| `GET_NEXT_WEATHER_TYPE_HASH_NAME` | `0x3E86810` | `09D5557CAEFDE2C9` (`+0x3F`) | → `u32` | `0x3EB0CF0`: 같은 표의 `[0xAB46194]` 항목 |
+
+- 날씨 이름: 날씨는 날씨 표(`world.rs` 의 `w::TABLE` `[0xAB45EB8]`, 항목 `0x38` 바이트, 개수 `[0xAB45E80]`)의 항목 `+0` 해시로 고른다. `0x1CD5210(hash)` 이 먼저 별칭 표(`[0xAB45ED8]`, `[0xAB45ED4]` 쌍, 해시 → 해시)를 거친 뒤 항목 `+0` 과 같은 것의 번호를 돌려준다. 없으면 -1 이고 아무것도 하지 않는다.
+- 그 해시는 날씨 이름(`common.rpf/#414`, 날씨 정의 XML 의 `WeatherTypes` 168개)을 소문자로 바꾼 `joaat` 이다(`probe::joaat`). 실행에서 읽은 항목 해시가 이렇게 풀린다(7.1): `57F53C65` `AM_Sunny`, `631A746F` `AM_HighPressure`, `5C46EF51` `AM_Sunny_Sp`, `03B6A39B` `AM_Clear_Sp`, `8A190DDB` `AM_Shower_Clear_Sp`, `F5A87B65` `HIGHPRESSURE`, `CF3A0F21` `AM_Clear`. 안개 판정에 나오는 `D61BDE01` 은 `Fog` 다.
+- 비 시험용 이름: 각 날씨는 `DataName` 으로 날씨 자료(`WeatherTypeDatas`) 하나를 가리킨다. `Rain` 값이 0 보다 큰 자료를 쓰는 날씨는 `RAIN`(`54A69840`, Rain 0.6, Fog 0), `THUNDERSTORM`(`7C1C4A13`, 1.0), `DRIZZLE`(`995C7F44`, 0.4), `HURRICANE`(`320D0951`, 0.8), `SHOWER`(`E72679D5`, 0.2), `HAIL`(`75A9E268`, 0.3), `AM_Hurricane`(`03653F47`, `CLOUDSCAPE_HURRICANE` 0.8) 이다. `AM_Rain`·`AM_HeavyRain` 같은 계절형은 구름 자료(`CLOUDSCAPE_MIXED_HEAVY`, Rain 0)를 쓰고 비는 변형자(`W_MOD_precip_*`, 비 확률)로만 온다. 그래서 §4 의 판정(항목 `+0x28` → `+0x18` > 0)에는 비로 잡히지 않을 것이다. 항목 `+0x28` 자료의 `+0x18`·`+0x20` 이 XML 의 `Rain`·`Fog` 라는 것은 `[추정]` 이다(안개 판정과 `Fog` 해시가 함께 나오는 것이 근거다).
+- `SET_WEATHER_TYPE` 의 갈래(`0x3E950F0`): 번호가 개수 이상이면 끝낸다. 슬롯 3(전환)이 참이고 슬롯 4 가 0 이 아니면 `0x2370EB0(idx, 초)` 으로 전환 덮어쓰기(`[0xAB461B0]`)만 건다. 그 밖에는 슬롯 1·2 로 고른다.
+  - 1·2 모두 참: `0x2371E60(idx, 슬롯 5)` 가 `[0xAB46190] = [0xAB46194] = idx` 로 즉시 바꾸고, 유지 번호 `[0xAB461CC] = idx` 를 둔다. 날씨 순환 `0x2370F50` 은 `[0xAB461CC] >= 0` 이면 다음 날씨를 고르지 않는다(`0x2370F9B`).
+  - 1 만 참: `0x2370C10(idx, 0)`. 2 만 참: `0x2371FA0` 이 유지 번호만 둔다.
+- 시험용 제안: 코스 시작 전 스크립트 스레드 작업에서 `set_weather_type_persist(probe::joaat("RAIN"))`(= `SET_WEATHER_TYPE(0x54A69840, 1, 1, 0, 0.0, 0, 0)`) 를 부르고, `weather_type_hashes()` 가 `[0x54A69840, 0x54A69840]` 인지 로그에 남긴다. 다르면 이 이름이 실행 중 표에 없는 것이다(표 개수와 항목은 정적으로 알 수 없다). 그다음 `world::weather` 의 `rain`/`classed` 가 0 보다 커지는지 본다. 0 이면 `THUNDERSTORM` 을 쓴다. 코스가 끝나면 `clear_weather_type_persist()`.
+
 **모델 키**: `0xBF810(key, &id, 0)` 은 `u64` 키로 해시 표 `[0x76D5CD0]`(버킷 `0x58` 바이트, `+0xC` 개수, `+0x10` 키 배열, `+0x20` id 배열)에서 22비트 모델 id 를 찾고 `0x4E929D0(id)` 로 모델 정보를 돌려준다. 모델 정보 `+0x60` 에 그 키가 있다(`0x1B95EA2`, `0x4482344` 이 그 자리를 다시 키로 쓴다). 키는 소문자 이름의 MurmurHash3 x64-128(seed 0) 하위 64비트다(gta6master). 우리 이미지의 해시 `0x4F66DE0` 에 MurmurHash3 x64 상수(`0x87C37B91114253D5`, `0x4CF5AD432745937F`, `0x52DCE729`, `0x38495AB5`)가 있다. `natives::model_key` 는 그들이 게임 키와 맞춘 값(`yosemite`, `swamp`, `digger`, `caracara4x4`)을 재현한다.
 
 ### 3.3 차량 생성 경로 (`CreateVehicleRequest`, gta6master)
