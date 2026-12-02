@@ -28,8 +28,9 @@ pub enum Check {
     },
     /// Both read off; nothing was written.
     Off,
-    /// Both read on, 0 was written, and this is what they read after.
+    /// Both read on, writing 0 was tried (`written` when the write went through), and this is what they read after.
     Wrote {
+        written: bool,
         on: bool,
         byte: Option<u8>,
     },
@@ -38,7 +39,7 @@ pub enum Check {
 impl Check {
     /// Whether autosave is confirmed off: `IS_AUTOSAVE_ON` and the byte both read off.
     pub fn off(self) -> bool {
-        matches!(self, Check::Off | Check::Wrote { on: false, byte: Some(0) })
+        matches!(self, Check::Off | Check::Wrote { on: false, byte: Some(0), .. })
     }
 }
 
@@ -61,8 +62,8 @@ pub fn turn_off(img: Image) -> impl FnOnce(&OnScriptThread) -> Check + Send + Cl
             None => Check::Mismatch { on, byte: read },
             Some(false) => Check::Off,
             Some(true) => {
-                mem::write(byte, 0u8);
-                Check::Wrote { on: t.is_autosave_on(), byte: mem::read::<u8>(byte) }
+                let written = mem::write(byte, 0u8);
+                Check::Wrote { written, on: t.is_autosave_on(), byte: mem::read::<u8>(byte) }
             }
         }
     }
@@ -77,8 +78,9 @@ pub fn confirmed_off(when: &str, r: Result<Check, RunError>) -> bool {
             shown(byte)
         ),
         Ok(Check::Off) => log!("AUTOSAVE {when}: IS_AUTOSAVE_ON false, byte 0: off; nothing written"),
-        Ok(Check::Wrote { on, byte }) => {
-            log!("AUTOSAVE {when}: IS_AUTOSAVE_ON true, byte 1; wrote 0 -> IS_AUTOSAVE_ON {on}, byte {}", shown(byte))
+        Ok(Check::Wrote { written, on, byte }) => {
+            let wrote = if written { "wrote 0" } else { "writing 0 failed" };
+            log!("AUTOSAVE {when}: IS_AUTOSAVE_ON true, byte 1; {wrote} -> IS_AUTOSAVE_ON {on}, byte {}", shown(byte))
         }
         Err(e) => log!("AUTOSAVE {when}: the job failed: {e}"),
     }
@@ -120,9 +122,10 @@ mod tests {
             assert_eq!(agreed(on, byte), None, "IS_AUTOSAVE_ON {on}, byte {byte:?}");
         }
         assert!(Check::Off.off());
-        assert!(Check::Wrote { on: false, byte: Some(0) }.off());
-        assert!(!Check::Wrote { on: true, byte: Some(0) }.off());
-        assert!(!Check::Wrote { on: false, byte: Some(1) }.off());
+        assert!(Check::Wrote { written: true, on: false, byte: Some(0) }.off());
+        assert!(!Check::Wrote { written: true, on: true, byte: Some(0) }.off());
+        assert!(!Check::Wrote { written: true, on: false, byte: Some(1) }.off());
+        assert!(!Check::Wrote { written: false, on: true, byte: Some(1) }.off());
         assert!(!Check::Mismatch { on: false, byte: Some(1) }.off());
         assert!(!Check::NoSettings.off());
     }
