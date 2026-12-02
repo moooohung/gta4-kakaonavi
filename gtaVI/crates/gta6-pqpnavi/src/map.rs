@@ -257,6 +257,10 @@ pub fn read(points: &[V3], nodes: &[Option<Node>], g: &mut impl Graph) -> RouteM
         }
     }
     for run in runs(nodes) {
+        // A route that starts on a ring, the game having dropped the points behind the car, names no roundabout.
+        if let Some((_, last)) = around(g, &run, 0) {
+            map.rings.push(Ring { first: run[0].point, last: run[last + 1].point - 1 });
+        }
         for w in run.windows(2) {
             for t in &TOLLS {
                 if !map.tolls.iter().any(|l| l.at == t.at) && t.passed_by(w[0].node.pos, w[1].node.pos) {
@@ -544,17 +548,12 @@ fn rejoins(run: &[Step], k: usize, theirs: &[Node]) -> bool {
 /// A roundabout the route enters at step `k`: the hour of the road it leaves by, the exit that is when it is the
 /// first or second, and the step on that road.
 fn roundabout(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, Option<Lane>, usize)> {
-    let (j, q) = (&run[k].node, &run[k + 1].node);
-    if !circles(j) || !circles(q) || !one_way(j, q) {
-        return None;
-    }
-    let ring = ring(g, j, q)?;
+    let (ring, last) = around(g, run, k)?;
     let on: HashSet<u32> = ring.iter().map(|n| n.addr).collect();
     if on.contains(&run[k - 1].node.addr) {
         return None;
     }
-    let last = k + run[k..].iter().take_while(|s| on.contains(&s.node.addr)).count() - 1;
-    let (exit, after) = (&run[last].node, run.get(last + 1)?.node.clone());
+    let (exit, after) = (&run[last].node, run[last + 1].node.clone());
     let leaving = heading(exit.pos, &follow(g, exit, after, DIRECTION_SPAN_M));
     let clock = Clock::from_turn_deg(turn_deg(approach(run, k), leaving));
     let at = ring.iter().position(|n| n.addr == exit.addr)?;
@@ -564,6 +563,19 @@ fn roundabout(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, O
     }
     let lane = u8::try_from(exits).ok().filter(|e| (1..=2).contains(e)).map(Lane::Exit);
     Some((Maneuver::Roundabout(clock), lane, last + 1))
+}
+
+/// The roundabout's ring the route goes round from step `k` (from its node on), and the last step on it, when the
+/// route leaves it.
+fn around(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Vec<Node>, usize)> {
+    let (j, q) = (&run[k].node, &run.get(k + 1)?.node);
+    if !circles(j) || !circles(q) || !one_way(j, q) {
+        return None;
+    }
+    let ring = ring(g, j, q)?;
+    let last = k + run[k..].iter().take_while(|s| ring.iter().any(|n| n.addr == s.node.addr)).count() - 1;
+    run.get(last + 1)?;
+    Some((ring, last))
 }
 
 /// The shortest ring of one-way links between roundabout nodes from `j` through `q` back to `j`, from `j` on, when

@@ -1063,11 +1063,15 @@ fn the_game_s_turns_around_a_roundabout_are_its_exit_cue_and_no_cues_of_their_ow
     let map = map::read(&points, &matched, &mut g);
     // As the game listed the ring in the Mandy run rbt-oval: left past the first exit, left past the road in from
     // the north-east, right out by the second exit.
-    let listed = |addr, maneuver, side| GameTurn { index: index_of(&nodes, addr) as u32 - 1, flag: 2, maneuver, side };
-    let turns = vec![listed(0x01be_088b, 2, 2), listed(0x01fb_088b, 2, 2), listed(0x01ef_088b, 4, 1)];
-    let (_, r) = turned_drive(&nodes, &map, Some(turns), Weather::Clear, 15.0);
-    let ring: Vec<V3> = (index_of(&nodes, 0x01a6_088b)..=index_of(&nodes, 0x01ef_088b)).map(|i| points[i]).collect();
+    let turns = |nodes: &[Node]| {
+        let listed =
+            |addr, maneuver, side| GameTurn { index: index_of(nodes, addr) as u32 - 1, flag: 2, maneuver, side };
+        Some(vec![listed(0x01be_088b, 2, 2), listed(0x01fb_088b, 2, 2), listed(0x01ef_088b, 4, 1)])
+    };
+    let entry = index_of(&nodes, 0x01a6_088b);
+    let ring: Vec<V3> = (entry..=index_of(&nodes, 0x01ef_088b)).map(|i| points[i]).collect();
     let on_ring = |p: V3| ring.iter().any(|&q| dist2d(p, q) <= 1.0);
+    let (_, r) = turned_drive(&nodes, &map, turns(&nodes), Weather::Clear, 15.0);
     let cues: Vec<_> = r.said.iter().chain(&r.dropped).map(|(_, s)| s).collect();
     for s in &cues {
         assert!(s.node.is_none_or(|p| !on_ring(p) || s.event == Event::Roundabout), "{s:?}");
@@ -1075,6 +1079,15 @@ fn the_game_s_turns_around_a_roundabout_are_its_exit_cue_and_no_cues_of_their_ow
     }
     let mut said = cues.iter().filter(|s| s.event == Event::Roundabout).flat_map(|s| s.utterance.phrases());
     assert!(said.any(|p| p == 2105), "{cues:?}");
+    // The game drops the points the car has passed, so on the ring its route starts at the entry, with no road in
+    // before the ring.
+    let on = &nodes[entry..];
+    let points: Vec<V3> = on.iter().map(|n| n.pos).collect();
+    let matched: Vec<Option<Node>> = on.iter().cloned().map(Some).collect();
+    let map = map::read(&points, &matched, &mut g);
+    let (_, r) = turned_drive(on, &map, turns(on), Weather::Clear, 15.0);
+    let cues: Vec<_> = r.said.iter().chain(&r.dropped).map(|(_, s)| s).collect();
+    assert!(cues.iter().all(|s| s.node.is_none_or(|p| !on_ring(p))), "{cues:?}");
 }
 
 #[test]
