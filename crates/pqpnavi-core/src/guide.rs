@@ -1044,6 +1044,10 @@ pub struct Guide {
     notices: Vec<Announcement>,
     wrong_way_since: Option<u32>,
     wrong_way_said: bool,
+    /// The car heard the reroute and has not driven along its route since: a game recalculates more than once
+    /// for one departure. With since when the car has been driving along it.
+    departed: bool,
+    following_since: Option<u32>,
     waiting: Vec<(Key, Say)>,
     pair: Option<Pair>,
     follow_up: Option<(Key, Say, u32)>,
@@ -1091,6 +1095,8 @@ impl Guide {
             notices: Vec::new(),
             wrong_way_since: None,
             wrong_way_said: false,
+            departed: false,
+            following_since: None,
             waiting: Vec::new(),
             pair: None,
             follow_up: None,
@@ -1127,6 +1133,8 @@ impl Guide {
         self.announcement = None;
         self.wrong_way_since = None;
         self.wrong_way_said = false;
+        self.departed = false;
+        self.following_since = None;
         self.pair = None;
         self.follow_up = None;
         self.forks_into.clear();
@@ -1167,7 +1175,7 @@ impl Guide {
     }
 
     fn recompute(&mut self, now: u32) {
-        if !self.announcement.as_ref().is_some_and(|a| a.say.event == Event::Start) {
+        if !self.departed && !self.announcement.as_ref().is_some_and(|a| a.say.event == Event::Start) {
             self.announce(Event::Recompute, now);
         }
     }
@@ -1397,6 +1405,13 @@ impl Guide {
         } else {
             self.wrong_way_since = None;
             self.wrong_way_said = false;
+        }
+        // Driving along the route as long as it takes to count as driving against it.
+        let following = at.off_m <= LEFT_ROUTE_M && !against && s.speed > WRONG_WAY_MIN_SPEED;
+        if !following {
+            self.following_since = None;
+        } else if now.wrapping_sub(*self.following_since.get_or_insert(now)) >= WRONG_WAY_MS {
+            self.departed = false;
         }
 
         let mut out = Vec::new();
@@ -1651,6 +1666,7 @@ impl Guide {
             None => {
                 self.announcement.take_if(|a| a.say == c.say);
                 self.notices.retain(|n| n.say != c.say);
+                self.departed |= c.say.event == Event::Recompute;
             }
         }
         if let Some(pair) = self.pair.take()
