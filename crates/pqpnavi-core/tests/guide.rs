@@ -440,9 +440,9 @@ fn turn_cue_that_no_longer_fits_gives_up_its_effect_before_its_words() {
 
 #[test]
 fn stage_that_would_repeat_the_next_stage_distance_is_skipped() {
-    // The route appears 390 m before the turn: the 550 m stage could only say "300m 앞", which the 330 m
+    // The route appears 380 m before the turn: the 550 m stage could only say "300m 앞", which the 330 m
     // stage says moments later.
-    let route = build(&[leg(0.0, 390.0), turn(90.0, 300.0)]);
+    let route = build(&[leg(0.0, 380.0), turn(90.0, 300.0)]);
     let said = drive(&route, &book(&[]), CITY);
     assert_eq!(phrases(&said, Event::TurnLeft), [vec![102, 300], vec![101, 300]]);
 }
@@ -1112,15 +1112,17 @@ fn greeting_plays_in_full_when_the_turn_cue_can_wait() {
 }
 
 #[test]
-fn greeting_is_cut_only_when_its_audio_would_make_the_turn_cue_late() {
-    // The 550 m cue is late below 385 m (70 % of its stage). At 10 m/s a 10 s greeting covers 100 m, and the
-    // pause after it 2.5 m more: from 486 m only that pause would make the cue late, from 484 m the audio does.
-    let next = |remaining_m| greeting_drive(remaining_m, 10_000, |_| 10.0)[1];
-    let (t, ..) = next(486.0);
-    assert!(t >= 10_000, "{t}");
-    let (t, event, at_m) = next(484.0);
-    assert!(t < 10_000, "{t}");
-    assert_eq!((event, at_m), (Event::TurnRight, Some(550)));
+fn greeting_waits_only_when_its_audio_would_make_the_turn_cue_late() {
+    // The 550 m cue is late below 400 m, where it could name no more than the 330 m stage's "300m 앞". At 10 m/s a
+    // 10 s greeting and the pause after it cover 102.5 m: from 504 m the greeting plays first, from 501 m the
+    // turn cue does and the greeting follows it.
+    let first_two = |remaining_m| greeting_drive(remaining_m, 10_000, |_| 10.0)[..2].to_vec();
+    let said = first_two(504.0);
+    assert_eq!(said[0].1, Event::Start, "{said:?}");
+    assert!(said[1].0 >= 10_000 && (said[1].1, said[1].2) == (Event::TurnRight, Some(550)), "{said:?}");
+    let said = first_two(501.0);
+    assert_eq!((said[0].1, said[0].2), (Event::TurnRight, Some(550)), "{said:?}");
+    assert_eq!(said[1].1, Event::Start, "{said:?}");
 }
 
 #[test]
