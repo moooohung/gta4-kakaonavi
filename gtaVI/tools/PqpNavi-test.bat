@@ -17,9 +17,12 @@ if "%~1"=="__private" (
 rem Runs GTA 6 once in one of its engines with PqpNavi's test settings and then puts the user's own files back,
 rem whichever way the game ends. Each engine lives in its own folder of the game folder and starts the way its own
 rem README says; its saves and settings are copied first and put back afterwards, so a test drive changes no save.
-rem The engine's host program imports xinput1_4.dll and so loads PqpNavi only from its own folder (the game folder is
-rem not on its DLL search path), and PqpNavi reads its ini files and the pending mark (_pqpnavi-test\pending) and
-rem writes PqpNavi.log beside itself: the test files go to the host's folder.
+rem PqpNavi is installed in the game folder (gta6-install): the title's libHttpClient.GDK.dll is a proxy that loads
+rem PqpNavi6.dll from there in every engine. PqpNavi's test pad answers the host's XInput polls only as the host's own
+rem xinput1_4.dll, which the host loads from its own folder, so a run puts the build there (_pqpnavi-test\xinput1_4.dll,
+rem or the installed PqpNavi6.dll when no build is staged) and moves the installed PqpNavi6.dll aside, so the proxy
+rem loads nothing and each process runs one PqpNavi. PqpNavi reads its ini files and the pending mark
+rem (_pqpnavi-test\pending) and writes PqpNavi.log beside itself: those go to the host's folder too.
 rem   foxhound  foxhound\Foxhound.exe --play: the saved launcher.ini settings and the shader and pipeline caches built
 rem             with them. Host foxhound\victory.exe. Saves %LOCALAPPDATA%\victory\data; settings
 rem             %LOCALAPPDATA%\foxhound\launcher.ini and controls.txt, %LOCALAPPDATA%\victory\victory-settings.txt.
@@ -36,10 +39,15 @@ rem used; the saves as they are then (a normal launch may have saved since) are 
 rem _pqpnavi-test\kept-saves\<date-time>, so no save is lost.
 rem The test files are applied, the game run and the files put back by a supervisor this launcher starts without a
 rem window (its output goes to _pqpnavi-test\supervisor.log, shown here when it ends), so closing or killing this
-rem launcher still restores them when the engine's processes have ended. The supervisor inherits the lock, and the
+rem launcher still restores them when the engine's processes have ended. An engine that starts the game without a
+rem click (mandy) runs it on a desktop of its own (WinSta0\PqpNaviTest), which nobody sees: no window on the user's
+rem screen or taskbar, and no focus taken; a runner-started PqpNavi speaks with its window behind. Leila's PLAY button
+rem needs the user's desktop. The supervisor inherits the lock, and the
 rem game gets this run's token (PQPNAVI_TEST_RUN, also in the pending mark): PqpNavi turns its test behaviour on only
 rem when the two match, so test files left behind do nothing in a normal launch.
-rem   PqpNavi-test.bat [engine]           run with _pqpnavi-test\PqpNavi.test.ini (requires it unless dry-run)
+rem The test files (PqpNavi.test.ini, and xinput1_4.dll and PqpNavi.ini when given) come from _pqpnavi-test, or
+rem from the folder PQPNAVI_TEST_FILES names, so runs of several callers do not take each other's files.
+rem   PqpNavi-test.bat [engine]           run with PqpNavi.test.ini (requires it unless dry-run)
 rem   PqpNavi-test.bat [engine] dry-run   back up, apply and restore the files without starting the game
 rem   PqpNavi-test.bat restore            only put back what an interrupted run left
 rem engine: foxhound (the default), mandy or leila.
@@ -67,7 +75,9 @@ set "STATE=%GAME_DIR%\_pqpnavi-test"
 set "BACKUP=%STATE%\backup"
 set "PENDING=%STATE%\pending"
 
-set "GAME_FILES=xinput1_4.dll winmm.dll PqpNavi6.dll PqpNavi.ini PqpNavi.test.ini PqpNavi.log"
+set "TEST_FILES=xinput1_4.dll PqpNavi.ini PqpNavi.test.ini"
+set "HOST_FILES=%TEST_FILES% PqpNavi.log"
+set "INSTALLED=%BACKUP%\installed\PqpNavi6.dll"
 
 if "%~1"=="__supervise" goto supervise
 
@@ -106,10 +116,10 @@ exit /b 1
 
 :engine_foxhound
 set "ENGINE=foxhound"
+set "GAME_DESKTOP="
 set "ENGINE_DIR=%GAME_DIR%\foxhound"
 set "LAUNCHER=%GAME_DIR%\foxhound\Foxhound.exe"
 set "HOST_DIR=%GAME_DIR%\foxhound"
-set "GAME_EXE=victory.exe"
 set "PROCS=Foxhound.exe victory.exe"
 set "PROC_DIRS=%GAME_DIR%\foxhound"
 set SETTINGS="%LOCALAPPDATA%\foxhound\launcher.ini" "%LOCALAPPDATA%\foxhound\controls.txt" "%LOCALAPPDATA%\victory\victory-settings.txt"
@@ -118,10 +128,10 @@ exit /b 0
 
 :engine_mandy
 set "ENGINE=mandy"
+set "GAME_DESKTOP=PqpNaviTest"
 set "ENGINE_DIR=%GAME_DIR%\mandy"
 set "LAUNCHER=%GAME_DIR%\mandy\scripts\play-d3d12.ps1"
 set "HOST_DIR=%GAME_DIR%\mandy\d3d12\target\diag"
-set "GAME_EXE=leonida.exe"
 set "PROCS=leonida.exe"
 set "PROC_DIRS=%GAME_DIR%\mandy"
 set "SETTINGS="
@@ -131,10 +141,10 @@ exit /b 0
 
 :engine_leila
 set "ENGINE=leila"
+set "GAME_DESKTOP="
 set "ENGINE_DIR=%GAME_DIR%\leila"
 set "LAUNCHER=%GAME_DIR%\leila\leila.exe"
 set "HOST_DIR=%LOCALAPPDATA%\Leila\engine"
-set "GAME_EXE=victory.exe"
 set "PROCS=leila.exe victory.exe"
 set "PROC_DIRS=%GAME_DIR%\leila|%LOCALAPPDATA%\Leila\engine"
 set SETTINGS="%APPDATA%\Leila\config.json" "%LOCALAPPDATA%\Leila\bindings.ini"
@@ -150,24 +160,32 @@ if not exist "%LAUNCHER%" (
     echo Missing "%LAUNCHER%": the %ENGINE% engine goes in "%ENGINE_DIR%".
     exit /b 1
 )
-
-set "DRY_RUN="
-if /i "%MODE%"=="dry-run" set "DRY_RUN=1"
-if not defined DRY_RUN if not exist "%STATE%\PqpNavi.test.ini" (
-    echo Missing "%STATE%\PqpNavi.test.ini".
+if not exist "%GAME_DIR%\libHttpClient.GDK.orig.dll" (
+    echo PqpNavi is not installed in "%GAME_DIR%": run gta6-install install "%GAME_DIR%" first.
     exit /b 1
 )
+
+set "TEST_SOURCE=%STATE%"
+if defined PQPNAVI_TEST_FILES set "TEST_SOURCE=%PQPNAVI_TEST_FILES%"
+set "DRY_RUN="
+if /i "%MODE%"=="dry-run" set "DRY_RUN=1"
+if not defined DRY_RUN if not exist "%TEST_SOURCE%\PqpNavi.test.ini" (
+    echo Missing "%TEST_SOURCE%\PqpNavi.test.ini".
+    exit /b 1
+)
+call :wait_gtaiv
 
 rem Everything is backed up before the pending mark, and nothing changes before it.
 if exist "%BACKUP%" rd /s /q "%BACKUP%"
 if exist "%BACKUP%" goto backup_failed
 md "%BACKUP%\game" || goto backup_failed
 md "%BACKUP%\local" || goto backup_failed
+md "%BACKUP%\installed" || goto backup_failed
 (echo %ENGINE%)>"%BACKUP%\engine.txt" || goto backup_failed
 type nul > "%BACKUP%\absent_game.txt" || goto backup_failed
 type nul > "%BACKUP%\absent_local.txt" || goto backup_failed
 
-for %%F in (%GAME_FILES%) do (
+for %%F in (%HOST_FILES%) do (
     if exist "%HOST_DIR%\%%F" (
         copy /y "%HOST_DIR%\%%F" "%BACKUP%\game\%%F" >nul || goto backup_failed
     ) else (
@@ -186,13 +204,15 @@ if exist "%SAVES%\" (
 set "PQPNAVI_TEST_RUN=%RANDOM%%RANDOM%-%RANDOM%%RANDOM%-%RANDOM%%RANDOM%"
 (echo %PQPNAVI_TEST_RUN%)>"%PENDING%" || goto backup_failed
 
-rem The supervisor runs with no window and no tie to this console (CreateNoWindow), and inherits this launcher's
-rem handles, the lock among them (.NET starts it with handle inheritance on).
+rem The supervisor runs with no window and no tie to this console (CREATE_NO_WINDOW), on the engine's desktop, and
+rem inherits this launcher's handles, the lock among them. The desktop lasts while this launcher or a process on it
+rem runs.
+set "PQPNAVI_LAUNCH_CS=using System; using System.Text; using System.Runtime.InteropServices; public static class PqpLaunch { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SI { public int cb; public string reserved, desktop, title; public int x, y, w, h, cx, cy, fill, flags; public short show, reserved2; public IntPtr reserved3, stdin, stdout, stderr; } [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr process, thread; public int pid, tid; } [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, int flags, uint access, IntPtr sa); [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref SI si, out PI pi); [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms); [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code); public static int Run(string cmd, string desktop) { SI si = new SI(); si.cb = Marshal.SizeOf(si); if (desktop.Length != 0) { if (CreateDesktopW(desktop, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero) == IntPtr.Zero) return -1; si.desktop = @"WinSta0\" + desktop; } PI pi; if (!CreateProcessW(null, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, true, 0x08000000, IntPtr.Zero, null, ref si, out pi)) return -1; WaitForSingleObject(pi.process, 0xFFFFFFFF); uint code; GetExitCodeProcess(pi.process, out code); return (int)code; } }"
 set "PQPNAVI_SELF=%SELF%"
 set "SUPERVISOR_LOG=%STATE%\supervisor.log"
 if exist "%SUPERVISOR_LOG%" del /f /q "%SUPERVISOR_LOG%"
 if /i "%ENGINE%"=="leila" if not defined DRY_RUN echo Leila's window opens: press PLAY there. The files go back once Leila and its game have closed.
-pwsh -NoProfile -NonInteractive -Command "$q = [char]34; $si = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c ' + $q + $q + $env:PQPNAVI_SELF + $q + ' __supervise >' + $q + $env:SUPERVISOR_LOG + $q + ' 2>&1' + $q); $si.UseShellExecute = $false; $si.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($si); $p.WaitForExit(); exit $p.ExitCode"
+pwsh -NoProfile -NonInteractive -Command "Add-Type -TypeDefinition $env:PQPNAVI_LAUNCH_CS; $q = [char]34; exit [PqpLaunch]::Run($q + $env:ComSpec + $q + ' /d /c ' + $q + $q + $env:PQPNAVI_SELF + $q + ' __supervise >' + $q + $env:SUPERVISOR_LOG + $q + ' 2>&1' + $q, [string]$env:GAME_DESKTOP)"
 set "RC=%ERRORLEVEL%"
 if exist "%SUPERVISOR_LOG%" type "%SUPERVISOR_LOG%"
 exit /b %RC%
@@ -226,14 +246,21 @@ if not "%MARK%"=="%PQPNAVI_TEST_RUN%" (
     exit /b 1
 )
 
-rem Apply test files / staged DLLs if present in _pqpnavi-test, mark the run for PqpNavi beside the host, and wipe
-rem stale PqpNavi.log.
+rem Move the installed connector aside, apply the test files present in _pqpnavi-test beside the host (the installed
+rem connector as its xinput1_4.dll when no build is staged), mark the run for PqpNavi there, and wipe a stale
+rem PqpNavi.log.
+if exist "%GAME_DIR%\PqpNavi6.dll" (
+    move "%GAME_DIR%\PqpNavi6.dll" "%INSTALLED%" >nul || goto apply_failed
+)
 if not exist "%HOST_DIR%\_pqpnavi-test\" md "%HOST_DIR%\_pqpnavi-test" || goto apply_failed
 (echo %PQPNAVI_TEST_RUN%)>"%HOST_DIR%\_pqpnavi-test\pending" || goto apply_failed
-for %%F in (xinput1_4.dll winmm.dll PqpNavi6.dll PqpNavi.ini PqpNavi.test.ini) do (
-    if exist "%STATE%\%%F" (
-        copy /y "%STATE%\%%F" "%HOST_DIR%\%%F" >nul || goto apply_failed
+for %%F in (%TEST_FILES%) do (
+    if exist "%TEST_SOURCE%\%%F" (
+        copy /y "%TEST_SOURCE%\%%F" "%HOST_DIR%\%%F" >nul || goto apply_failed
     )
+)
+if not exist "%TEST_SOURCE%\xinput1_4.dll" if exist "%INSTALLED%" (
+    copy /y "%INSTALLED%" "%HOST_DIR%\xinput1_4.dll" >nul || goto apply_failed
 )
 if exist "%HOST_DIR%\PqpNavi.log" del "%HOST_DIR%\PqpNavi.log"
 
@@ -287,6 +314,11 @@ echo Could not apply the test settings; putting the previous files back.
 call :restore
 exit /b 1
 
+rem This PC cannot hold GTA IV and GTA 6 at once: a run waits while GTA IV runs, holding the lock.
+:wait_gtaiv
+pwsh -NoProfile -NonInteractive -Command "$said = $false; while (Get-Process -Name GTAIV, LaunchGTAIV -ErrorAction SilentlyContinue) { if (-not $said) { 'GTA IV is running; this run starts once it has closed.'; $said = $true }; Start-Sleep -Seconds 5 }"
+exit /b 0
+
 rem Waits while one of the engine's processes runs from one of its folders; another install's do not count. One whose
 rem path cannot be read any more (a process being torn down still holds its files) counts until it is gone.
 :wait_game
@@ -304,7 +336,7 @@ call :keep_current || (
 set "FAILED="
 if exist "%HOST_DIR%\PqpNavi.log" copy /y "%HOST_DIR%\PqpNavi.log" "%STATE%\last-run.log" >nul
 
-for %%F in (%GAME_FILES%) do (
+for %%F in (%HOST_FILES%) do (
     if exist "%BACKUP%\game\%%F" (
         copy /y "%BACKUP%\game\%%F" "%HOST_DIR%\%%F" >nul || set "FAILED=1"
     ) else (
@@ -315,6 +347,9 @@ for %%F in (%GAME_FILES%) do (
 if exist "%HOST_DIR%\_pqpnavi-test\pending" del /f /q "%HOST_DIR%\_pqpnavi-test\pending" >nul 2>&1
 if exist "%HOST_DIR%\_pqpnavi-test\pending" set "FAILED=1"
 if exist "%HOST_DIR%\_pqpnavi-test\" rd "%HOST_DIR%\_pqpnavi-test" >nul 2>&1
+if exist "%INSTALLED%" (
+    move /y "%INSTALLED%" "%GAME_DIR%\PqpNavi6.dll" >nul || set "FAILED=1"
+)
 
 if defined SETTINGS for %%F in (%SETTINGS%) do call :restore_one "%%~F" "%BACKUP%\local\%%~nxF"
 if exist "%BACKUP%\saves\" (
