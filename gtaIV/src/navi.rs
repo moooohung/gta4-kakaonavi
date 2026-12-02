@@ -8,7 +8,7 @@ use crate::world::{self, Roads};
 use crate::{gps, text};
 use pqpnavi_core::cars::Cars;
 use pqpnavi_core::guide::{
-    Crossing, Guide, Junctions, Landmark, Phrasebook, Route, RouteState, Say, Snapshot, SpeedLimit, V3, Weather,
+    Crossing, Guide, Junctions, Landmark, Phrasebook, Route, RouteState, Snapshot, SpeedLimit, V3, Weather, cue_text,
     is_highway,
 };
 use pqpnavi_core::log;
@@ -196,21 +196,6 @@ fn game_focused() -> bool {
 pub fn key_pressed(vk: i32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     game_focused() && (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
-}
-
-fn cue_text(s: &Say) -> String {
-    let mut t = format!("event={}", s.event.name());
-    if let Some(m) = s.at_m {
-        t += &format!(" at={m}");
-    }
-    if let Some(r) = s.remaining_m {
-        t += &format!(" rem={r:.1}");
-    }
-    if let Some(p) = s.node {
-        t += &format!(" node={:.1},{:.1},{:.1}", p[0], p[1], p[2]);
-    }
-    let ids: Vec<String> = s.utterance.ids().iter().map(u16::to_string).collect();
-    t + &format!(" dur={} phrases={}", s.duration_ms, ids.join(","))
 }
 
 /// The ROUTE line's `jn` field: for each junction group whose roads are known, its first point index, then the

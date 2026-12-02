@@ -109,6 +109,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &SlotRoads) -> RouteState {
                             .get(i)
                             .filter(|s| !s.is_empty())
                             .map(|s| SpeedLimit::setting(is_highway(s))),
+                        ..RoadPoint::default()
                     }
                 })
                 .collect();

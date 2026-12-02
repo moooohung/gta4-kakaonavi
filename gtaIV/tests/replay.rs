@@ -114,8 +114,11 @@ fn korean_voice_composes_distance_and_soon() {
     let turns: Vec<&[u16]> =
         said.iter().filter(|s| s.say.event == Event::TurnLeft).map(|s| s.say.utterance.ids()).collect();
     assert!(turns.contains(&[effect::LAST_STAGE, phrase::SOON, phrase::TURN_LEFT].as_slice()), "{turns:?}");
-    assert!(turns.iter().any(|t| t.len() == 2 && phrase::DISTANCES.iter().any(|d| d.1 == t[0])), "{turns:?}");
-    assert!(said.iter().any(|s| s.say.utterance.ids().first() == Some(&phrase::AND_THEN)));
+    let staged = |t: &&[u16]| phrase::DISTANCES.iter().any(|d| d.1 == t[0]) && t[1] == phrase::TURN_LEFT;
+    assert!(turns.iter().any(staged), "{turns:?}");
+    // A close next maneuver ends the first one's cue: "이어서" then that maneuver.
+    let chained = |t: &&[u16]| t.windows(2).any(|w| w[0] == phrase::AND_THEN && w[1] >= phrase::TURN_LEFT);
+    assert!(turns.iter().any(chained), "{turns:?}");
     let starts: Vec<&[u16]> =
         said.iter().filter(|s| s.say.event == Event::Start).map(|s| s.say.utterance.ids()).collect();
     assert!(!starts.is_empty() && starts.iter().all(|s| *s == [effect::START, phrase::START]), "{starts:?}");
@@ -130,8 +133,9 @@ fn sparse_voice_says_bare_maneuvers_at_the_turn_and_skips_what_it_cannot_say() {
         .filter(|s| s.say.event == Event::TurnLeft && s.say.at_m.is_none())
         .map(|s| s.say.utterance.ids())
         .collect();
+    let own = |t: &&[u16]| t.iter().take_while(|&&p| p != phrase::AND_THEN).copied().collect::<Vec<u16>>();
     assert!(
-        !at_turn.is_empty() && at_turn.iter().all(|t| t.ends_with(&[phrase::TURN_LEFT]) && t.len() <= 2),
+        !at_turn.is_empty() && at_turn.iter().all(|t| own(t).ends_with(&[phrase::TURN_LEFT]) && own(t).len() <= 2),
         "{at_turn:?}"
     );
     assert!(said.iter().filter(|s| s.say.at_m.is_some()).all(|s| s.say.utterance.distance_m().is_some()));

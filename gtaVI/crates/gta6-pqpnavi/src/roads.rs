@@ -66,6 +66,7 @@ pub fn road_points(nodes: &[Option<Node>]) -> Vec<RoadPoint> {
             tunnel: n.flags & p::NODE_TUNNEL != 0,
             lanes,
             limit: Some(SpeedLimit::Posted(n.speed_limit)),
+            ..RoadPoint::default()
         });
     }
     out

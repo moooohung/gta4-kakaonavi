@@ -3,7 +3,7 @@
 //! while they play.
 
 use crate::guide::Phrasebook;
-use navpack::{Archive, Event, Utterance, When, compose, effect};
+use navpack::{Archive, Event, Utterance, When, compose, effect, phrase};
 use rodio::Source;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,8 @@ impl Voice {
         Ok(Voice { id, name, archive, book })
     }
 
-    /// The audio of every clip of `u`: phrases a random take each, effects from `effects`.
+    /// The audio of every clip of `u`: phrases in the take composed (a random one for those the app says so, the
+    /// first the voice has for a phrase's own id), effects from `effects`.
     pub fn clips(&self, u: &Utterance, effects: &Effects) -> Vec<Vec<u8>> {
         u.ids()
             .iter()
@@ -40,7 +41,8 @@ impl Voice {
                 Some((audio, _)) => Some(audio.clone()),
                 None => {
                     let takes = self.archive.takes(id);
-                    takes.get(random(takes.len().max(1))).and_then(|&t| self.archive.mp3(t)).map(<[u8]>::to_vec)
+                    let pick = if phrase::random_take(id) { random(takes.len().max(1)) } else { 0 };
+                    takes.get(pick).and_then(|&t| self.archive.mp3(t)).map(<[u8]>::to_vec)
                 }
             })
             .collect()

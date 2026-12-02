@@ -8,7 +8,7 @@ use gta6_pqpnavi::navi::{Car, Frame, frame_line, route_line};
 use gta6_pqpnavi::profile;
 use gta6_pqpnavi::replay::{Replayed, parse, replay};
 use gta6_pqpnavi::roads::{self, Link, Node};
-use navpack::{Event, effect};
+use navpack::{Event, effect, phrase};
 use pqpnavi_core::guide::{
     DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Limits, Phrasebook, RoadPoint, RouteState, SpeedLimit,
     V3, Weather, dist2d,
@@ -165,7 +165,7 @@ fn lerp(a: V3, b: V3, t: f32) -> V3 {
 }
 
 fn road(fast: bool, junction: bool, lanes: u8) -> RoadPoint {
-    RoadPoint { junction, fast, tunnel: false, lanes, limit: Some(SpeedLimit::setting(fast)) }
+    RoadPoint { junction, fast, lanes, limit: Some(SpeedLimit::setting(fast)), ..RoadPoint::default() }
 }
 
 /// Interstate 3 km north, an exit to the right onto a street, and 400 m east to the destination.
@@ -204,15 +204,16 @@ fn highway_exit_cues_count_down_in_order_from_start_to_arrival() {
     for speed in [kmh(60.0), kmh(100.0), kmh(140.0)] {
         let r = highway_drive(speed);
         let said = events(&r.said);
-        assert_eq!(said.first(), Some(&Event::Start), "{said:?}");
+        // The first read of the car is the GPS fix, then the route starts.
+        assert_eq!(said[..2], [Event::GpsConnected, Event::Start], "{said:?}");
         assert_eq!(said.last(), Some(&Event::Arrive), "{said:?}");
         assert_eq!(said.iter().filter(|e| **e == Event::Start).count(), 1, "{said:?}");
         let exit: Vec<(u32, Option<u32>)> =
             r.said.iter().filter(|(_, s)| s.event == Event::ExitRight).map(|(t, s)| (*t, s.at_m)).collect();
         let stages: Vec<Option<u32>> = exit.iter().map(|e| e.1).collect();
         if speed < kmh(70.0) {
-            // At this speed the 330 m stage would come within 12 s of the last cue, so it is left out.
-            assert_eq!(stages, [Some(2_100), Some(1_100), Some(550), None], "{said:?}");
+            // The app's fast tier, then the cue timed by the car's speed.
+            assert_eq!(stages, [Some(2_100), Some(1_100), Some(650), None], "{said:?}");
         }
         assert_eq!((stages.first(), stages.last()), (Some(&Some(2_100)), Some(&None)), "{stages:?}");
         assert!(stages[..stages.len() - 1].windows(2).all(|w| w[0] > w[1]), "{stages:?}");
@@ -235,14 +236,14 @@ fn spoken_distance_is_never_more_than_the_distance_left() {
 }
 
 /// Drives a straight 6 km street at `speed` with no route, the road node nearest the car limited to `limit`;
-/// returns what was said, timed from moving off.
+/// returns what was said from moving off, timed from then.
 fn free_drive(speed: f32, limit: SpeedLimit) -> Vec<(u32, Event)> {
     let mut d = Drive::new([0.0, 0.0, 0.0]);
     d.limit = limit;
     d.get_in(0x0202, false);
     let start = d.t;
     d.go(&[[0.0, 0.0, 0.0], [0.0, 6_000.0, 0.0]], speed);
-    d.replay().said.iter().map(|(t, s)| (t - start, s.event)).collect()
+    d.replay().said.iter().filter(|(t, _)| *t >= start).map(|(t, s)| (t - start, s.event)).collect()
 }
 
 fn speeding(said: &[(u32, Event)]) -> Vec<u32> {
@@ -251,8 +252,18 @@ fn speeding(said: &[(u32, Event)]) -> Vec<u32> {
 
 #[test]
 fn moving_off_without_a_destination_says_safe_driving_once() {
-    let said = free_drive(kmh(50.0), SpeedLimit::City);
-    assert_eq!(said, [(0, Event::SafeStart)]);
+    let mut d = Drive::new([0.0, 0.0, 0.0]);
+    d.get_in(0x0202, false);
+    let start = d.t;
+    d.go(&[[0.0, 0.0, 0.0], [0.0, 6_000.0, 0.0]], kmh(50.0));
+    let r = d.replay();
+    let said: Vec<(u32, Event)> = r.said.iter().map(|(t, s)| (*t, s.event)).collect();
+    // The car's first read is the GPS fix; safe driving follows once its words end.
+    let gps_ends = start - 500 + books()[WOMAN][&phrase::GPS_CONNECTED];
+    assert_eq!(said[..1], [(start - 500, Event::GpsConnected)], "{said:?}");
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[1].1, Event::SafeStart, "{said:?}");
+    assert!((gps_ends..gps_ends + TICK_MS).contains(&said[1].0), "{said:?}");
 }
 
 #[test]
@@ -476,8 +487,9 @@ fn the_x_339_tunnel_is_announced_before_its_entrance_and_a_route_short_of_it_has
     // 15 m/s keeps under every limit of the street.
     let (_, r) = street_drive(&nodes, 15.0);
     let tunnel: Vec<_> = r.said.iter().map(|(_, s)| s).filter(|s| s.event == Event::Tunnel).collect();
-    // The 330 m stage, then the cue as the car nears it, both for the entrance and before the car reaches it.
-    assert_eq!(tunnel.iter().map(|s| s.at_m).collect::<Vec<_>>(), [Some(330), None], "{tunnel:?}");
+    // The app's 350 m road-warning stage, then the cue as the car nears it, both for the entrance and before the
+    // car reaches it.
+    assert_eq!(tunnel.iter().map(|s| s.at_m).collect::<Vec<_>>(), [Some(350), None], "{tunnel:?}");
     assert!(tunnel.iter().all(|s| s.node == Some(entrance) && s.remaining_m.is_some_and(|m| m > 0.0)), "{tunnel:?}");
     // The same street up to the node before the tunnel.
     let (_, r) = street_drive(&nodes[..index_of(&nodes, 0x0190_0906)], 15.0);

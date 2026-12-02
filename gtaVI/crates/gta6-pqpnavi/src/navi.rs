@@ -197,14 +197,15 @@ fn v3_text(p: V3) -> String {
     format!("{:.2},{:.2},{:.2}", p[0], p[1], p[2])
 }
 
-/// A route point's road in a log: a hex code (bit 0 junction, 1 fast, 2 tunnel, 3 limit known, 4 highway, lanes
-/// from bit 8), then `/` and the posted limit where the game posts one.
+/// A route point's road in a log: a hex code (bit 0 junction, 1 fast, 2 tunnel, 3 limit known, 4 highway, 5 urban
+/// expressway, lanes from bit 8), then `/` and the posted limit where the game posts one.
 pub fn road_word(r: &RoadPoint) -> String {
     let code = r.junction as u16
         | (r.fast as u16) << 1
         | (r.tunnel as u16) << 2
         | (r.limit.is_some() as u16) << 3
         | ((r.limit == Some(SpeedLimit::Highway)) as u16) << 4
+        | (r.urban as u16) << 5
         | (r.lanes as u16) << 8;
     match r.limit {
         Some(SpeedLimit::Posted(ms)) => format!("{code:X}/{ms}"),
@@ -221,6 +222,7 @@ pub fn road_of(word: &str) -> Option<RoadPoint> {
     Some(RoadPoint {
         junction: code & 1 != 0,
         fast: code & 2 != 0,
+        urban: code & 0x20 != 0,
         tunnel: code & 4 != 0,
         limit: posted.or((code & 8 != 0).then(|| SpeedLimit::setting(code & 0x10 != 0))),
         lanes: (code >> 8) as u8,
@@ -291,19 +293,4 @@ pub fn route_line(i: usize, s: &Slot, nodes: &[u32], roads: &[RoadPoint], revers
         rd.join(" "),
         turns
     )
-}
-
-pub fn cue_text(s: &Say) -> String {
-    let mut t = format!("event={}", s.event.name());
-    if let Some(m) = s.at_m {
-        t += &format!(" at={m}");
-    }
-    if let Some(r) = s.remaining_m {
-        t += &format!(" rem={r:.1}");
-    }
-    if let Some(p) = s.node {
-        t += &format!(" node={:.1},{:.1},{:.1}", p[0], p[1], p[2]);
-    }
-    let ids: Vec<String> = s.utterance.ids().iter().map(u16::to_string).collect();
-    t + &format!(" dur={} phrases={}", s.duration_ms, ids.join(","))
 }

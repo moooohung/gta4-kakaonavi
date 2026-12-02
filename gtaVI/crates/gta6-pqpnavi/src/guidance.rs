@@ -278,14 +278,10 @@ fn v2(p: V3) -> String {
     format!("{:.1},{:.1}", p[0], p[1])
 }
 
-fn base(e: Event) -> Event {
-    e.and_then_of().unwrap_or(e)
-}
-
 fn maneuver(e: Event) -> bool {
     use Event::*;
     matches!(
-        base(e),
+        e,
         TurnLeft
             | TurnRight
             | KeepLeft
@@ -294,20 +290,35 @@ fn maneuver(e: Event) -> bool {
             | ExitLeft
             | ExitRight
             | HighwayEnter
+            | HighwayChangeLeft
+            | HighwayChangeRight
+            | CitywayEnter
+            | CitywayExitLeft
+            | CitywayExitRight
+            | Rotary
+            | Roundabout
+            | Direction
+            | StraightLeft
+            | StraightRight
+            | JoinAfterBranch
+            | UnprotectedLeft
             | LaneLeft
             | LaneRight
     )
 }
 
 fn turn(e: Event) -> bool {
-    matches!(base(e), Event::TurnLeft | Event::TurnRight | Event::UTurn)
+    matches!(e, Event::TurnLeft | Event::TurnRight | Event::UTurn | Event::UnprotectedLeft)
 }
 
 fn side_of(e: Event) -> Option<Side> {
     use Event::*;
-    match base(e) {
-        TurnLeft | KeepLeft | ExitLeft | LaneLeft => Some(Side::Left),
-        TurnRight | KeepRight | ExitRight | LaneRight => Some(Side::Right),
+    match e {
+        TurnLeft | KeepLeft | ExitLeft | LaneLeft | HighwayChangeLeft | CitywayExitLeft | StraightLeft
+        | UnprotectedLeft => Some(Side::Left),
+        TurnRight | KeepRight | ExitRight | LaneRight | HighwayChangeRight | CitywayExitRight | StraightRight => {
+            Some(Side::Right)
+        }
         _ => None,
     }
 }
@@ -427,9 +438,10 @@ impl Judge {
         }
     }
 
-    /// A cue said at `gt` with the car at `speed` m/s; `audible` when it could be heard.
+    /// A cue said at `gt` with the car at `speed` m/s; `audible` when it could be heard. The maneuver it names after
+    /// its own ("이어서") counts as a cue of that maneuver said with it.
     pub fn said(&mut self, gt: u32, say: &Say, speed: f32, audible: bool) {
-        self.cues.push(Cue {
+        let cue = Cue {
             gt,
             event: say.event,
             staged: say.at_m.is_some(),
@@ -437,7 +449,16 @@ impl Judge {
             node: say.node,
             speed,
             audible,
-        });
+        };
+        self.cues.push(cue);
+        if let Some(then) = say.then {
+            self.cues.push(Cue {
+                event: then.event,
+                remaining_m: Some(then.remaining_m),
+                node: Some(then.node),
+                ..cue
+            });
+        }
     }
 
     /// A reading of whether the game's GPS voice is muted; None when it could not be read.
@@ -494,7 +515,7 @@ impl Judge {
             let mut finals = Vec::new();
             for (c, used) in self.cues.iter().zip(used.iter_mut()) {
                 let (event, node) = e.said_at(c.gt);
-                if *used || c.staged || !c.audible || c.gt > at_gt || base(c.event) != event {
+                if *used || c.staged || !c.audible || c.gt > at_gt || c.event != event {
                     continue;
                 }
                 let approach = match c.node {
@@ -608,6 +629,7 @@ mod tests {
     use super::*;
     use crate::gps::GameTurn;
     use crate::replay::parse_route;
+    use pqpnavi_core::guide::Then;
 
     fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         line.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
@@ -666,15 +688,28 @@ mod tests {
                         j.sample(gt, pos);
                     }
                 }
-                Some("CUE") => j.cues.push(Cue {
-                    gt: field(line, "gt").unwrap().parse().unwrap(),
-                    event: Event::from_name(field(line, "event").unwrap()).unwrap(),
-                    staged: field(line, "at").is_some(),
-                    remaining_m: field(line, "rem").map(|r| r.parse().unwrap()),
-                    node: field(line, "node").map(v3),
-                    speed: field(line, "spd").unwrap().parse().unwrap(),
-                    audible: field(line, "audible").map_or(focused, |a| a == "1"),
-                }),
+                Some("CUE") => {
+                    // Logs before "이어서" joined the cue it follows wrote it as a cue of its own.
+                    let event = field(line, "event").unwrap();
+                    let cue = Cue {
+                        gt: field(line, "gt").unwrap().parse().unwrap(),
+                        event: Event::from_name(event.strip_prefix("and_then_").unwrap_or(event)).unwrap(),
+                        staged: field(line, "at").is_some(),
+                        remaining_m: field(line, "rem").map(|r| r.parse().unwrap()),
+                        node: field(line, "node").map(v3),
+                        speed: field(line, "spd").unwrap().parse().unwrap(),
+                        audible: field(line, "audible").map_or(focused, |a| a == "1"),
+                    };
+                    j.cues.push(cue);
+                    if let Some(then) = field(line, "then") {
+                        j.cues.push(Cue {
+                            event: Event::from_name(then).unwrap(),
+                            remaining_m: field(line, "then_rem").map(|r| r.parse().unwrap()),
+                            node: field(line, "then_node").map(v3),
+                            ..cue
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -821,8 +856,22 @@ mod tests {
         assert!(!drive(&TURNED, &[staged]).pass());
         let unheard = Cue { audible: false, ..cue(Event::TurnRight, 80.0, JUNCTION) };
         assert!(!drive(&TURNED, &[unheard]).driven[0].ok());
-        // "And then" names the second of two close turns finally.
-        assert!(drive(&TURNED, &[cue(Event::AndThenTurnRight, 80.0, JUNCTION)]).pass());
+        // The cue of a maneuver 30 m before it that names the turn after it ("이어서") is the turn's final cue.
+        let mut chained = driven(&right_turn(), &TURNED, &[]);
+        let then = Some(Then { event: Event::TurnRight, node: JUNCTION, remaining_m: 80.0 });
+        let node = Some([0.0, 50.0, 0.0]);
+        let utterance = navpack::Utterance::default();
+        let say = Say {
+            event: Event::KeepLeft,
+            at_m: None,
+            duration_ms: 2_000,
+            remaining_m: Some(30.0),
+            node,
+            utterance,
+            then,
+        };
+        chained.said(2_000, &say, 10.0, true);
+        assert!(chained.verdict().pass(), "{:?}", chained.verdict().lines());
         let wrong = drive(&TURNED, &[cue(Event::TurnLeft, 80.0, JUNCTION)]);
         assert!(!wrong.driven[0].ok());
         assert!(matches!(wrong.wrong[..], [Miscue::AgainstEntry { side: Side::Right, .. }]), "{:?}", wrong.wrong);
