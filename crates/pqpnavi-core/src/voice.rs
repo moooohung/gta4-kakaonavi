@@ -5,15 +5,185 @@
 use crate::guide::Phrasebook;
 use navpack::{Archive, Event, Utterance, When, compose, effect, phrase};
 use rodio::Source;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+/// The loudness every voice plays at: the default woman voice's (`snd_default_woman_kor`, -14.91) by `loudness`,
+/// so the volume setting keeps its meaning for that voice, and the shared effects, played as they are, keep the
+/// level the app gives them beside it.
+const TARGET_LUFS: f64 = -14.9;
+/// The phrases a voice's loudness is taken from, each in its first take: "이어서", "잠시 후", distances, left and
+/// right, and the greetings.
+const MEASURED: [u16; 8] = [100, 101, 102, 104, 300, 301, 900, 901];
 
 pub struct Voice {
     pub id: String,
     pub name: String,
-    archive: Archive,
+    archive: Arc<Archive>,
     pub book: Phrasebook,
+    gain: OnceLock<f32>,
+    measuring: Mutex<Option<std::thread::JoinHandle<f32>>>,
+}
+
+/// The audio of one clip of an utterance and the gain it plays at.
+pub struct Clip {
+    audio: Vec<u8>,
+    gain: f32,
+}
+
+impl Clip {
+    /// What the clip plays: its audio decoded at its gain, kept within full scale.
+    pub fn source(self) -> Result<impl Source + Send + 'static, String> {
+        let decoder = rodio::Decoder::new(std::io::Cursor::new(self.audio)).map_err(|e| e.to_string())?;
+        Ok(Limit::new(decoder, self.gain))
+    }
+}
+
+/// A voice's loudness in LUFS: the median over `MEASURED` of each phrase's integrated loudness (EBU R 128).
+fn loudness(archive: &Archive) -> Option<f64> {
+    let mut each: Vec<f64> = MEASURED.iter().filter_map(|&id| integrated_lufs(archive.mp3(id)?)).collect();
+    each.sort_by(f64::total_cmp);
+    let n = each.len();
+    (n > 0).then(|| (each[(n - 1) / 2] + each[n / 2]) / 2.0)
+}
+
+fn integrated_lufs(mp3: &[u8]) -> Option<f64> {
+    let decoder = rodio::Decoder::new(std::io::Cursor::new(mp3.to_vec())).ok()?;
+    let mode = ebur128::Mode::I;
+    let mut meter = ebur128::EbuR128::new(decoder.channels().get().into(), decoder.sample_rate().get(), mode).ok()?;
+    let samples: Vec<f32> = decoder.collect();
+    meter.add_frames_f32(&samples).ok()?;
+    meter.loudness_global().ok().filter(|l| l.is_finite())
+}
+
+/// `input` at `gain`, held within full scale: where a frame would pass it, the gain dips to just what that frame
+/// allows, easing down over the `window` frames before it and back up over the `window` frames after.
+struct Limit<S> {
+    input: S,
+    gain: f32,
+    format: (rodio::ChannelCount, rodio::SampleRate),
+    channels: usize,
+    window: usize,
+    /// Frames read, counting the silent ones that follow the end of the input.
+    read: usize,
+    ended: bool,
+    /// The samples of the frames read and not yet played.
+    samples: VecDeque<f32>,
+    /// For each frame read and not yet played, the most it may be multiplied by.
+    allowed: VecDeque<f32>,
+    /// The least of the last `window` frames' `allowed`, kept as candidates (frame, allowed) in increasing order.
+    least: VecDeque<(usize, f32)>,
+    /// That least for each frame read and not yet played, and their sum.
+    smoothed: VecDeque<f32>,
+    sum: f64,
+    frame: Vec<f32>,
+    at: usize,
+}
+
+impl<S: Source> Limit<S> {
+    fn new(input: S, gain: f32) -> Limit<S> {
+        let format = (input.channels(), input.sample_rate());
+        let window = (format.1.get() / 100).max(1) as usize;
+        Limit {
+            input,
+            gain,
+            format,
+            channels: format.0.get() as usize,
+            window,
+            read: 0,
+            ended: false,
+            samples: VecDeque::new(),
+            allowed: VecDeque::new(),
+            least: VecDeque::new(),
+            smoothed: VecDeque::new(),
+            sum: 0.0,
+            frame: Vec::new(),
+            at: 0,
+        }
+    }
+
+    /// Reads the next frame, or a silent one past the end of the input; false once the input has none left.
+    fn read_frame(&mut self) -> bool {
+        let mut peak = 0.0f32;
+        if !self.ended {
+            match self.input.next() {
+                Some(first) => {
+                    let mut frame: Vec<f32> = vec![first];
+                    frame.extend((1..self.channels).map(|_| self.input.next().unwrap_or(0.0)));
+                    peak = frame.iter().fold(0.0f32, |p, s| p.max(s.abs())) * self.gain;
+                    self.samples.extend(frame);
+                }
+                None => self.ended = true,
+            }
+        }
+        let allowed = if peak > 1.0 { 1.0 / peak } else { 1.0 };
+        while self.least.back().is_some_and(|&(_, a)| a >= allowed) {
+            self.least.pop_back();
+        }
+        self.least.push_back((self.read, allowed));
+        while self.least.front().is_some_and(|&(f, _)| f + self.window <= self.read) {
+            self.least.pop_front();
+        }
+        let least = self.least[0].1;
+        self.smoothed.push_back(least);
+        self.sum += least as f64;
+        self.allowed.push_back(allowed);
+        self.read += 1;
+        !self.ended
+    }
+
+    /// The next frame to play into `frame`; false once every frame has played.
+    fn play_frame(&mut self) -> bool {
+        while self.allowed.len() < self.window {
+            if !self.read_frame() && self.samples.is_empty() {
+                return false;
+            }
+        }
+        if self.samples.is_empty() {
+            return false;
+        }
+        // Each of the `window` leasts averaged spans this frame, so their mean is no more than it allows.
+        let allowed = self.allowed.pop_front().unwrap_or(1.0);
+        let gain = self.gain * (self.sum / self.window as f64).min(allowed as f64) as f32;
+        self.sum -= self.smoothed.pop_front().unwrap_or(0.0) as f64;
+        self.frame.clear();
+        // The clamp only takes up the rounding of the product.
+        let frame = self.samples.drain(..self.channels).map(|s| (s * gain).clamp(-1.0, 1.0));
+        self.frame.extend(frame);
+        self.at = 0;
+        true
+    }
+}
+
+impl<S: Source> Iterator for Limit<S> {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<rodio::Sample> {
+        if self.at == self.frame.len() && !self.play_frame() {
+            return None;
+        }
+        self.at += 1;
+        Some(self.frame[self.at - 1])
+    }
+}
+
+impl<S: Source> Source for Limit<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.format.0
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.format.1
+    }
+
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        self.input.total_duration()
+    }
 }
 
 /// A random index below `n` (n > 0).
@@ -25,24 +195,41 @@ pub fn random(n: usize) -> usize {
 }
 
 impl Voice {
+    /// Reads the voice's archive; its gain is measured meanwhile on a thread of its own, since decoding its long
+    /// greetings takes several times as long as the read.
     pub fn load(path: &Path, id: String, name: String) -> Result<Voice, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let archive = Archive::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let archive = Arc::new(Archive::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?);
         let book = archive.phrasebook();
-        Ok(Voice { id, name, archive, book })
+        let measured = archive.clone();
+        let measuring = std::thread::Builder::new()
+            .name("PqpNavi loudness".into())
+            .spawn(move || loudness(&measured).map_or(1.0, |lufs| 10f64.powf((TARGET_LUFS - lufs) / 20.0) as f32))
+            .inspect_err(|e| crate::log!("voice {id}: loudness not measured: {e}"))
+            .ok();
+        Ok(Voice { id, name, archive, book, gain: OnceLock::new(), measuring: Mutex::new(measuring) })
+    }
+
+    /// What the voice's audio is multiplied by to play at `TARGET_LUFS`, once measured; 1 if it could not be.
+    fn gain(&self) -> f32 {
+        *self.gain.get_or_init(|| {
+            let measuring = self.measuring.lock().map(|mut m| m.take()).unwrap_or_default();
+            measuring.and_then(|m| m.join().ok()).unwrap_or(1.0)
+        })
     }
 
     /// The audio of every clip of `u`: phrases in the take composed (a random one for those the app says so, the
-    /// first the voice has for a phrase's own id), effects from `effects`.
-    pub fn clips(&self, u: &Utterance, effects: &Effects) -> Vec<Vec<u8>> {
+    /// first the voice has for a phrase's own id) at the voice's gain, effects from `effects` as they are.
+    pub fn clips(&self, u: &Utterance, effects: &Effects) -> Vec<Clip> {
         u.ids()
             .iter()
             .filter_map(|&id| match effects.clips.get(&id) {
-                Some((audio, _)) => Some(audio.clone()),
+                Some((audio, _)) => Some(Clip { audio: audio.clone(), gain: 1.0 }),
                 None => {
                     let takes = self.archive.takes(id);
                     let pick = if phrase::random_take(id) { random(takes.len().max(1)) } else { 0 };
-                    takes.get(pick).and_then(|&t| self.archive.mp3(t)).map(<[u8]>::to_vec)
+                    let audio = takes.get(pick).and_then(|&t| self.archive.mp3(t))?.to_vec();
+                    Some(Clip { audio, gain: self.gain() })
                 }
             })
             .collect()
@@ -159,12 +346,12 @@ impl Speaker {
     }
 
     /// Stops what plays and plays `clips` back to back.
-    pub fn play(&self, clips: Vec<Vec<u8>>, volume: f32) {
+    pub fn play(&self, clips: Vec<Clip>, volume: f32) {
         self.player.clear();
         self.player.set_volume(volume);
         for clip in clips {
-            match rodio::Decoder::new(std::io::Cursor::new(clip)) {
-                Ok(d) => self.player.append(d),
+            match clip.source() {
+                Ok(s) => self.player.append(s),
                 Err(e) => crate::log!("audio: clip not decodable: {e}"),
             }
         }
@@ -176,6 +363,20 @@ impl Speaker {
 mod tests {
     use super::*;
     use std::num::NonZero;
+
+    #[test]
+    fn a_boosted_clip_plays_within_full_scale_and_at_its_gain_away_from_its_peaks() {
+        // 10 ms is 10 frames at 1 kHz. Doubled, a stretch at 0.9 would play at 1.8.
+        let level = |i: usize| if (500..600).contains(&i) { 0.9 } else { 0.2 };
+        let samples: Vec<f32> = (0..1100).map(|i| if i % 2 == 0 { level(i) } else { -level(i) }).collect();
+        let clip = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(1000).unwrap(), samples);
+        let played: Vec<f32> = Limit::new(clip, 2.0).collect();
+        assert_eq!(played.len(), 1100);
+        assert!(played.iter().all(|s| s.abs() <= 1.0), "{played:?}");
+        let far: Vec<usize> = (0..1100).filter(|&i| !(480..620).contains(&i)).collect();
+        assert!(far.iter().all(|&i| (played[i].abs() - 0.4).abs() < 1e-6), "{played:?}");
+        assert!(played[520..580].iter().all(|s| (s.abs() - 1.0).abs() < 1e-5), "{:?}", &played[500..600]);
+    }
 
     #[test]
     fn a_cue_paused_midway_plays_on_from_where_it_stopped() {
