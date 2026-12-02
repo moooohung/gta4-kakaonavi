@@ -1444,6 +1444,71 @@ fn start_cue_survives_a_wrong_way_warning_the_voice_cannot_say() {
     assert_eq!(said, [Event::TurnLeft, Event::Start]);
 }
 
+/// What the guide said while a car drove north from the start of `route` at `speed(ms)`, in `weather`, with the
+/// route shown from `route_from_ms`, until it reached the first turn 340 m on.
+fn drive_off(voice: Phrasebook, weather: Weather, route_from_ms: u32, speed: impl Fn(u32) -> f32) -> Vec<(u32, Say)> {
+    let route = build(&[leg(0.0, 340.0), turn(90.0, 600.0)]);
+    let mut guide = Guide::new(voice, limits());
+    let mut said = Vec::new();
+    let mut along = 0.0f32;
+    for t in (0..60_000).step_by(TICK_MS as usize) {
+        let shown = match t < route_from_ms {
+            true => RouteState::None,
+            false => RouteState::Ready(trimmed(&route, (along / STEP_M) as usize)),
+        };
+        let snap = Snapshot {
+            time_ms: 1_000 + t,
+            driving: true,
+            pos: [0.0, along, 0.0],
+            heading_deg: 0.0,
+            speed: speed(t),
+            route: shown,
+            weather,
+            highway: false,
+        };
+        said.extend(guide.step(&snap).say.map(|s| (t, s)));
+        along += speed(t) * TICK_MS as f32 / 1000.0;
+        if along > 340.0 {
+            break;
+        }
+    }
+    said
+}
+
+fn stage_said(said: &[(u32, Say)], event: Event, at_m: u32) -> bool {
+    said.iter().any(|(_, s)| s.event == event && s.at_m == Some(at_m))
+}
+
+#[test]
+fn a_long_greeting_leaves_the_first_turns_stage_cue_when_the_car_moves_off() {
+    // GTA 6: an 11 s greeting while the car stood 320 m before the first turn ran the car under 300 m once it
+    // moved off, and the "300m 앞" cue was dropped.
+    let mut voice = book(&[]);
+    voice.insert(phrase::START, 11_000);
+    let said = drive_off(voice, Weather::Clear, 0, |t| if t < 4_000 { 0.0 } else { 9.0 });
+    assert!(
+        stage_said(&said, Event::TurnLeft, 330),
+        "{:?}",
+        said.iter().map(|s| (s.0, s.1.event, s.1.at_m)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_greeting_after_the_rain_warning_waits_for_the_first_turns_stage_cue() {
+    // GTA 6 hurricane: the rain warning played as the route came, then the greeting took the speaker from the
+    // "300m 앞" cue until the car was under 300 m.
+    let mut voice = book(&[]);
+    voice.insert(phrase::SLIPPERY_ROAD, 5_000);
+    voice.insert(phrase::START, 9_000);
+    let said = drive_off(voice, Weather::Rain, 2_000, |t| if t < 2_000 { 0.0 } else { 3.5 });
+    let order: Vec<_> = said.iter().map(|s| (s.0, s.1.event, s.1.at_m)).collect();
+    assert!(stage_said(&said, Event::TurnLeft, 330), "{order:?}");
+    assert!(said.iter().any(|(_, s)| s.event == Event::Start), "{order:?}");
+    for w in said.windows(2) {
+        assert!(w[1].0 >= w[0].0 + w[0].1.duration_ms, "{:?} cut short: {order:?}", w[0].1.event);
+    }
+}
+
 fn drive_with_config(route: &Route, book: &Phrasebook, d: Drive, config: GuideConfig) -> Vec<(f32, Say)> {
     let p = &route.points;
     let mut cum = vec![0.0];
