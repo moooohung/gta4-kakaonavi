@@ -1522,6 +1522,24 @@ fn no_turn_cue_while_the_car_starts_driving_against_the_route() {
 }
 
 #[test]
+fn a_car_that_backed_away_and_creeps_back_to_the_turn_hears_its_turn_cue() {
+    // Out of a parking space: away from the route at 3 m/s, a stop, then forward to the turn at walking pace.
+    let route = build(&[leg(0.0, 40.0), turn(90.0, 300.0)]);
+    let mut y = 10.0f32;
+    let said = ride(book(&[]), 50_000, |t, _| {
+        let (heading, speed, step) = match t {
+            0..3_000 => (180.0, 3.0, -0.3),
+            3_000..4_000 => (0.0, 0.0, 0.0),
+            _ => (0.0, 1.0, 0.1),
+        };
+        let frame = ([0.0, y, 0.0], heading, speed, shown_from(&route, [0.0, y, 0.0]));
+        y = (y + step).min(39.5);
+        frame
+    });
+    assert_ne!(said_in(&said, Event::TurnLeft, 4_000..50_000), [], "{said:?}");
+}
+
+#[test]
 fn a_route_drawn_from_a_node_just_behind_and_beside_the_car_gets_its_turn_cues() {
     // The game may start the route at a junction node 2 m behind and beside the car, its first stretch leading
     // across to the road ahead: the car is on the road the route follows, and heads along it.

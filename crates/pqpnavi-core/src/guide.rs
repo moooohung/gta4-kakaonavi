@@ -1256,7 +1256,8 @@ pub struct Guide {
     wrong_way_said: bool,
     /// The car goes against its route or, off its road, away from it: the maneuver cues wait.
     held: bool,
-    /// The car last moved faster than `WRONG_WAY_MIN_SPEED` against its route or away from it.
+    /// The car last moved faster than `WRONG_WAY_MIN_SPEED` against its route or away from it, and has not moved
+    /// back toward it since.
     moving_away: bool,
     /// The car's place in the last snapshot, and the way it moved from the one before.
     last_pos: Option<V3>,
@@ -1660,10 +1661,13 @@ impl Guide {
                 || (at.off_m > LEFT_ROUTE_M && turn_deg(dir, delta(s.pos, at.nearest)).abs() > WRONG_WAY_DEG)
         };
         // The heading may misread for a moment, so the way the car moved decides where it moved far enough. Standing,
-        // or with its place read frozen (which reads as no speed), the car keeps what it was last seen doing.
+        // or with its place read frozen (which reads as no speed), the car keeps what it was last seen doing; creeping
+        // back toward the route ends it.
         let going = self.motion.unwrap_or(heading_dir(s.heading_deg));
         if s.speed > WRONG_WAY_MIN_SPEED {
             self.moving_away = away(going);
+        } else if s.speed > 0.0 && !away(going) {
+            self.moving_away = false;
         }
         self.held = self.moving_away;
 
