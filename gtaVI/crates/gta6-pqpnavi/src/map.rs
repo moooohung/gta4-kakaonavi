@@ -140,11 +140,20 @@ pub struct RouteMap {
     pub tolls: Vec<Landmark>,
     /// Where the route crosses a railway at its level (`level_crossings`).
     pub rails: Vec<Landmark>,
+    /// The route points around each roundabout's ring that the map names, the game listing its own turns there.
+    pub rings: Vec<Ring>,
+}
+
+/// The route points from the first on a roundabout's entry node to the last before the road out of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring {
+    pub first: usize,
+    pub last: usize,
 }
 
 impl RouteMap {
     /// The map as a `ROUTE` line ends: ` given=[point:maneuver ...] lanes=[point:lane ...] zones=[point:zone ...]
-    /// cross=[segment:fraction:height ...] toll=[segment:x:y:z ...] rail=[segment:x:y:z ...]`.
+    /// cross=[segment:fraction:height ...] toll=[segment:x:y:z ...] rail=[segment:x:y:z ...] ring=[first:last ...]`.
     pub fn log(&self) -> String {
         let list = |v: Vec<String>| format!("[{}]", v.join(" "));
         let landmarks =
@@ -153,14 +162,16 @@ impl RouteMap {
         let lanes = self.lanes.iter().map(|l| format!("{}:{}", l.index, lane_word(l.lane))).collect();
         let zones = self.zones.iter().map(|z| format!("{}:{}", z.index, zone_word(z.zone))).collect();
         let cross = self.crossings.iter().map(|c| format!("{}:{}:{}", c.seg, c.t, c.z)).collect();
+        let rings = self.rings.iter().map(|r| format!("{}:{}", r.first, r.last)).collect();
         format!(
-            " given={} lanes={} zones={} cross={} toll={} rail={}",
+            " given={} lanes={} zones={} cross={} toll={} rail={} ring={}",
             list(given),
             list(lanes),
             list(zones),
             list(cross),
             landmarks(&self.tolls),
-            landmarks(&self.rails)
+            landmarks(&self.rails),
+            list(rings)
         )
     }
 
@@ -202,13 +213,22 @@ impl RouteMap {
             })?,
             tolls: entries(line, "toll", landmark)?,
             rails: entries(line, "rail", landmark)?,
+            rings: entries(line, "ring", |e| match e {
+                [a, b] => Some(Ring { first: point(a)?, last: point(b)? }),
+                _ => None,
+            })?,
         })
     }
 
-    /// The map of the route from point `first` on, counted from there.
+    /// The map of the route from point `first` on, counted from there; a ring the car is on starts at its point.
     pub fn from_point(&self, first: usize) -> RouteMap {
         let on = |i: usize| i.checked_sub(first);
         RouteMap {
+            rings: self
+                .rings
+                .iter()
+                .filter_map(|r| Some(Ring { first: r.first.saturating_sub(first), last: on(r.last)? }))
+                .collect(),
             given: self.given.iter().filter_map(|g| Some(GivenManeuver { index: on(g.index)?, ..*g })).collect(),
             lanes: self.lanes.iter().filter_map(|l| Some(GivenLane { index: on(l.index)?, ..*l })).collect(),
             zones: self.zones.iter().filter_map(|z| Some(GivenZone { index: on(z.index)?, ..*z })).collect(),
@@ -245,10 +265,11 @@ pub fn read(points: &[V3], nodes: &[Option<Node>], g: &mut impl Graph) -> RouteM
             }
         }
         for k in 1..run.len().saturating_sub(1) {
-            if let Some((maneuver, lane)) = given(g, &run, k) {
+            if let Some((maneuver, lane, out)) = given(g, &run, k) {
                 let index = run[k].point;
                 map.given.push(GivenManeuver { index, maneuver });
                 map.lanes.extend(lane.map(|lane| GivenLane { index, lane }));
+                map.rings.extend(out.map(|out| Ring { first: index, last: run[out].point - 1 }));
             }
             if narrows(&run, k) {
                 map.zones.push(GivenZone { index: run[k].point, zone: Zone::Narrows });
@@ -425,15 +446,17 @@ fn freeway_name(n: &Node) -> Option<&'static str> {
     })
 }
 
-/// The maneuver the map names where the route leaves the junction of step `k`, and the exit it names with it.
-fn given(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, Option<Lane>)> {
+/// The maneuver the map names where the route leaves the junction of step `k`, the exit it names with it, and for a
+/// roundabout the step of the road out of its ring.
+fn given(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, Option<Lane>, Option<usize>)> {
     let (p, j, q) = (&run[k - 1].node, &run[k].node, &run[k + 1].node);
     if !junction(j) {
         return None;
     }
-    if let Some(r) = roundabout(g, run, k) {
-        return Some(r);
+    if let Some((maneuver, lane, out)) = roundabout(g, run, k) {
+        return Some((maneuver, lane, Some(out)));
     }
+    let named = |maneuver| Some((maneuver, None, None));
     let into = approach(run, k);
     let out: Vec<(Node, Vec<Node>)> = ways(g, j)
         .into_iter()
@@ -462,14 +485,14 @@ fn given(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, Option
             .take_while(|s| s.node.class == p::FREEWAY_CLASS && (s.node.street == 0 || freeway_name(&s.node).is_some()))
             .any(|s| freeway_name(&s.node).is_some_and(|next| next != name))
     {
-        return Some((Maneuver::HighwayChange(to_side), None));
+        return named(Maneuver::HighwayChange(to_side));
     }
     match (structure(g, j, mine), structure(g, j, theirs)) {
-        (Some(s), _) => return Some((Maneuver::Fork(s, Fork::Into(to_side)), None)),
-        (None, Some(s)) => return Some((Maneuver::Fork(s, Fork::Beside(to_side)), None)),
+        (Some(s), _) => return named(Maneuver::Fork(s, Fork::Into(to_side))),
+        (None, Some(s)) => return named(Maneuver::Fork(s, Fork::Beside(to_side))),
         (None, None) => {}
     }
-    rejoins(run, k, theirs).then_some((Maneuver::JoinAfterBranch, None))
+    if rejoins(run, k, theirs) { named(Maneuver::JoinAfterBranch) } else { None }
 }
 
 /// The tunnel, overpass or underpass that `road` out of a fork at `j` reaches within `FORK_LOOK_M`, before its next
@@ -518,9 +541,9 @@ fn rejoins(run: &[Step], k: usize, theirs: &[Node]) -> bool {
     false
 }
 
-/// A roundabout the route enters at step `k`: the hour of the road it leaves by, and the exit that is when it is
-/// the first or second.
-fn roundabout(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, Option<Lane>)> {
+/// A roundabout the route enters at step `k`: the hour of the road it leaves by, the exit that is when it is the
+/// first or second, and the step on that road.
+fn roundabout(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, Option<Lane>, usize)> {
     let (j, q) = (&run[k].node, &run[k + 1].node);
     if !circles(j) || !circles(q) || !one_way(j, q) {
         return None;
@@ -540,7 +563,7 @@ fn roundabout(g: &mut impl Graph, run: &[Step], k: usize) -> Option<(Maneuver, O
         exits += usize::from(ways(g, n).iter().any(|w| !on.contains(&w.addr)));
     }
     let lane = u8::try_from(exits).ok().filter(|e| (1..=2).contains(e)).map(Lane::Exit);
-    Some((Maneuver::Roundabout(clock), lane))
+    Some((Maneuver::Roundabout(clock), lane, last + 1))
 }
 
 /// The shortest ring of one-way links between roundabout nodes from `j` through `q` back to `j`, from `j` on, when

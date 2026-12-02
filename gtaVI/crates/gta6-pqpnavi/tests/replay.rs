@@ -3,7 +3,7 @@
 //! of the app's archives (`tests/data/phrasebooks/<voice id>.tsv`: phrase id, longest take in ms), so no
 //! audio is needed.
 
-use gta6_pqpnavi::gps::Slot;
+use gta6_pqpnavi::gps::{GameTurn, Slot};
 use gta6_pqpnavi::map::{self, RouteMap, Table};
 use gta6_pqpnavi::navi::{Car, Frame, frame_line, route_line};
 use gta6_pqpnavi::profile;
@@ -133,12 +133,26 @@ impl Drive {
 
     /// `route`, with what the map shows of it.
     fn mapped_route(&mut self, points: &[V3], roads: &[RoadPoint], map: &RouteMap, dest: V3, calculating: bool) {
+        self.turned_route(points, roads, map, None, dest, calculating);
+    }
+
+    /// `mapped_route`, with the game's turn table `turns`.
+    fn turned_route(
+        &mut self,
+        points: &[V3],
+        roads: &[RoadPoint],
+        map: &RouteMap,
+        turns: Option<Vec<GameTurn>>,
+        dest: V3,
+        calculating: bool,
+    ) {
         let slot = Slot {
             state: 1,
             active: 1,
             calc: if calculating { 2 } else { 0 },
             dest,
             points: points.to_vec(),
+            turns,
             ..Slot::default()
         };
         self.log += &route_line(0, &slot, &[], roads, map, false);
@@ -640,12 +654,23 @@ fn street_drive(nodes: &[Node], speed: f32) -> (Drive, Replayed) {
 
 /// `street_drive` with `map` of the route, in `weather`.
 fn mapped_drive(nodes: &[Node], map: &RouteMap, weather: Weather, speed: f32) -> (Drive, Replayed) {
+    turned_drive(nodes, map, None, weather, speed)
+}
+
+/// `mapped_drive` with the game's turn table `turns`.
+fn turned_drive(
+    nodes: &[Node],
+    map: &RouteMap,
+    turns: Option<Vec<GameTurn>>,
+    weather: Weather,
+    speed: f32,
+) -> (Drive, Replayed) {
     let points: Vec<V3> = nodes.iter().map(|n| n.pos).collect();
     let matched: Vec<Option<Node>> = nodes.iter().cloned().map(Some).collect();
     let mut d = Drive::new(points[0]);
     d.weather = weather;
     d.get_in(0x0404, true);
-    d.mapped_route(&points, &roads::road_points(&matched), map, *points.last().unwrap(), false);
+    d.turned_route(&points, &roads::road_points(&matched), map, turns, *points.last().unwrap(), false);
     d.wait(17_000);
     d.go(&points, speed);
     d.wait(3_000);
@@ -1027,6 +1052,29 @@ fn the_route_through_the_ma_mar_toll_plaza_hears_400_before_it() {
             && s.utterance.phrases().any(|p| p == phrase::TOLL)),
         "{toll:?}"
     );
+}
+
+#[test]
+fn the_game_s_turns_around_a_roundabout_are_its_exit_cue_and_no_cues_of_their_own() {
+    let mut g = graph("nodes-roundabout-oval.tsv");
+    let nodes = gps_route(&g, 0x009b_088b, 0x035f_088b);
+    let points: Vec<V3> = nodes.iter().map(|n| n.pos).collect();
+    let matched: Vec<Option<Node>> = nodes.iter().cloned().map(Some).collect();
+    let map = map::read(&points, &matched, &mut g);
+    // As the game listed the ring in the Mandy run rbt-oval: left past the first exit, left past the road in from
+    // the north-east, right out by the second exit.
+    let listed = |addr, maneuver, side| GameTurn { index: index_of(&nodes, addr) as u32 - 1, flag: 2, maneuver, side };
+    let turns = vec![listed(0x01be_088b, 2, 2), listed(0x01fb_088b, 2, 2), listed(0x01ef_088b, 4, 1)];
+    let (_, r) = turned_drive(&nodes, &map, Some(turns), Weather::Clear, 15.0);
+    let ring: Vec<V3> = (index_of(&nodes, 0x01a6_088b)..=index_of(&nodes, 0x01ef_088b)).map(|i| points[i]).collect();
+    let on_ring = |p: V3| ring.iter().any(|&q| dist2d(p, q) <= 1.0);
+    let cues: Vec<_> = r.said.iter().chain(&r.dropped).map(|(_, s)| s).collect();
+    for s in &cues {
+        assert!(s.node.is_none_or(|p| !on_ring(p) || s.event == Event::Roundabout), "{s:?}");
+        assert!(s.then.is_none_or(|t| !on_ring(t.node)), "{s:?}");
+    }
+    let mut said = cues.iter().filter(|s| s.event == Event::Roundabout).flat_map(|s| s.utterance.phrases());
+    assert!(said.any(|p| p == 2105), "{cues:?}");
 }
 
 #[test]

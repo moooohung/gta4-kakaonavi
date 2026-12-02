@@ -117,12 +117,25 @@ pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], map: &RouteMap, pos
             segment_dist(points[a], points[a + 1], pos).total_cmp(&segment_dist(points[b], points[b + 1], pos))
         })
         .unwrap_or(0);
-    let RouteMap { given, lanes, zones, crossings, tolls, rails } = map.from_point(nearest);
+    let RouteMap { given, lanes, zones, crossings, tolls, rails, rings } = map.from_point(nearest);
+    let turns = s.turns.as_ref().filter(|t| !t.is_empty()).map(|t| {
+        let mut turns: Vec<GivenTurn> = t.iter().filter_map(|t| t.given(nearest)).collect();
+        // The game lists a roundabout as the turns around its ring; the map names it as one maneuver at its entry,
+        // which stands for them all, and none once the car is on the ring.
+        for r in &rings {
+            let on = |t: &GivenTurn| (r.first..=r.last).contains(&t.index);
+            let Some(k) = turns.iter().position(on) else { continue };
+            let entry = given.iter().any(|g| g.index == r.first).then_some(GivenTurn { index: r.first, ..turns[k] });
+            turns.retain(|t| !on(t));
+            turns.splice(k..k, entry);
+        }
+        turns
+    });
     RouteState::Ready(Route {
         dest: s.dest,
         points: points.split_off(nearest),
         roads: roads.split_off(nearest),
-        turns: s.turns.as_ref().filter(|t| !t.is_empty()).map(|t| t.iter().filter_map(|t| t.given(nearest)).collect()),
+        turns,
         given,
         lanes,
         zones,
