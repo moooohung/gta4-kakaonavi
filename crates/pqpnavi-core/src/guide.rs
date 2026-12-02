@@ -942,10 +942,12 @@ struct Progress {
     seg: usize,
     along_m: f32,
     off_m: f32,
+    /// The point of the route nearest the car.
+    nearest: V3,
 }
 
 fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
-    let mut best = Progress { seg: 0, along_m: 0.0, off_m: dist2d(points[0], pos) };
+    let mut best = Progress { seg: 0, along_m: 0.0, off_m: dist2d(points[0], pos), nearest: points[0] };
     for i in 0..(points.len() - 1).min(SEARCH_SEGMENTS) {
         let (a, ab, ap) = (points[i], delta(points[i], points[i + 1]), delta(points[i], pos));
         let len2 = ab[0] * ab[0] + ab[1] * ab[1];
@@ -953,7 +955,7 @@ fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
         let proj = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2]];
         let off = dist2d(proj, pos);
         if i == 0 || off < best.off_m {
-            best = Progress { seg: i, along_m: cum[i] + t * len2.sqrt(), off_m: off };
+            best = Progress { seg: i, along_m: cum[i] + t * len2.sqrt(), off_m: off, nearest: proj };
         }
     }
     best
@@ -1067,6 +1069,9 @@ pub struct Guide {
     notices: Vec<Announcement>,
     wrong_way_since: Option<u32>,
     wrong_way_said: bool,
+    /// The car drives away from its route off its road, or against it as long as it takes to warn of that: the
+    /// maneuver cues wait.
+    held: bool,
     /// The car heard the reroute and has not driven along its route since: a game recalculates more than once
     /// for one departure. With since when the car has been driving along it.
     departed: bool,
@@ -1118,6 +1123,7 @@ impl Guide {
             notices: Vec::new(),
             wrong_way_since: None,
             wrong_way_said: false,
+            held: false,
             departed: false,
             following_since: None,
             waiting: Vec::new(),
@@ -1447,12 +1453,13 @@ impl Guide {
         } else if now.wrapping_sub(*self.following_since.get_or_insert(now)) >= WRONG_WAY_MS {
             self.departed = false;
         }
-        // Before the route's first point, however far from it, the car heads toward the route only if it heads
-        // toward that point.
-        let leaving_start = at.seg == 0
-            && at.along_m == 0.0
-            && s.speed > WRONG_WAY_MIN_SPEED
-            && turn_deg(heading_dir(s.heading_deg), delta(s.pos, p[0])).abs() > WRONG_WAY_DEG;
+        // Off the road the route follows, however far from it, and driving away from it.
+        let leaving = s.speed > WRONG_WAY_MIN_SPEED
+            && at.off_m > LEFT_ROUTE_M
+            && turn_deg(heading_dir(s.heading_deg), delta(s.pos, at.nearest)).abs() > WRONG_WAY_DEG;
+        // The heading alone may misread for a moment, so driving against the route holds the cues only once it is
+        // warned of; leaving the road shows in the car's place as well.
+        self.held = leaving || self.wrong_way_since.is_some_and(|t| now.wrapping_sub(t) >= WRONG_WAY_MS);
 
         let mut out = Vec::new();
         self.pair = None;
@@ -1495,11 +1502,10 @@ impl Guide {
             }
         }
 
-        // A car driving against its route or away from its start is not heading toward its maneuvers: their cues
-        // wait until it turns back.
+        // A car driving against its route or away from it is not heading toward its maneuvers: their cues wait
+        // until it turns back.
         if let (Some(m), Some(rem)) = (ahead.first(), next_m)
-            && !wrong_way
-            && !leaving_start
+            && !self.held
         {
             let stages = self.maneuver_stages(route, m.event, m.index);
             let cue = (m.event, m.detail);
@@ -1585,6 +1591,7 @@ impl Guide {
         let mut candidates = Vec::new();
         self.pair = None;
         self.maneuver_cue_in_m = None;
+        self.held = false;
         if !s.driving {
             self.forget_route();
             self.moved_off = false;
@@ -1643,14 +1650,17 @@ impl Guide {
             if now.wrapping_sub(since) > ANNOUNCE_STALE_MS || !s.driving {
                 step.dropped.push(say);
             } else {
-                candidates.push(Candidate::new(Rank::AndThen, say, Some(key)));
+                if !self.held {
+                    candidates.push(Candidate::new(Rank::AndThen, say, Some(key)));
+                }
                 self.follow_up = Some((key, say, since));
             }
         }
 
         let waited = std::mem::take(&mut self.waiting);
+        // A cue held back stays unsaid, to come due again once the car turns back.
         for (key, say) in waited {
-            if !self.played.contains(&key) && !candidates.iter().any(|c| c.key == Some(key)) {
+            if !self.held && !self.played.contains(&key) && !candidates.iter().any(|c| c.key == Some(key)) {
                 self.played.insert(key);
                 step.dropped.push(say);
             }

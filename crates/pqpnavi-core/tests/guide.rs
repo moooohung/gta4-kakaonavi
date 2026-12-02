@@ -1246,53 +1246,152 @@ fn a_wrong_way_warning_cuts_a_long_start_cue() {
     assert!(said.iter().any(|&(t, e)| e == Event::UTurn && t < 3_000), "{said:?}");
 }
 
-/// The times and cues said while a car drove south from (0, -10) for 10 s, away from a route north that starts at
-/// `start_y(car y)`, then turned back and drove the route to its left turn 320 m north of (0, 0).
-fn driving_away_then_back(start_y: impl Fn(f32) -> f32) -> Vec<(u32, Event, Option<u32>)> {
-    let ahead = build(&[leg(0.0, 320.0), turn(90.0, 300.0)]);
-    let from = |start: V3| {
-        let rest = ahead.points.iter().position(|p| p[0] < 0.0 || p[1] > start[1]).unwrap();
-        let mut r = trimmed(&ahead, rest);
-        r.points.insert(0, start);
-        r.roads.insert(0, RoadPoint::default());
-        r
-    };
-    let mut guide = Guide::new(book(&[]), limits());
+/// `route`, whose first leg runs north along x = 0, as the game shows it from `start` on that leg.
+fn shown_from(route: &Route, start: V3) -> Route {
+    let rest = route.points.iter().position(|p| p[0] < -1.0 || p[1] > start[1]).unwrap();
+    let mut r = trimmed(route, rest);
+    r.points.insert(0, start);
+    r.roads.insert(0, RoadPoint::default());
+    r
+}
+
+/// What the guide said, by time, while `frame(time, said so far)` gave the car's place, heading, speed and route.
+fn ride(
+    voice: Phrasebook,
+    ms: u32,
+    mut frame: impl FnMut(u32, &[(u32, Say)]) -> (V3, f32, f32, Route),
+) -> Vec<(u32, Say)> {
+    let mut guide = Guide::new(voice, limits());
     let mut said = Vec::new();
-    let mut y = -10.0f32;
-    for t in (0..50_000).step_by(TICK_MS as usize) {
-        let away = t < 10_000;
-        let (heading_deg, start) = if away { (180.0, [0.0, start_y(y), 0.0]) } else { (0.0, [0.0, y, 0.0]) };
+    for t in (0..ms).step_by(TICK_MS as usize) {
+        let (pos, heading_deg, speed, route) = frame(t, &said);
         let snap = Snapshot {
             time_ms: 1_000 + t,
             driving: true,
-            pos: [0.0, y, 0.0],
+            pos,
             heading_deg,
-            speed: 12.0,
-            route: RouteState::Ready(from(start)),
+            speed,
+            route: RouteState::Ready(route),
             weather: Weather::Clear,
             highway: false,
         };
-        said.extend(guide.step(&snap).say.map(|s| (t, s.event, s.at_m)));
-        y += if away { -1.2 } else { 1.2 };
-        if y > 310.0 {
-            break;
-        }
+        said.extend(guide.step(&snap).say.map(|s| (t, s)));
     }
     said
 }
 
+/// The cues of `event` said in `times`, with their stages.
+fn said_in(said: &[(u32, Say)], event: Event, times: std::ops::Range<u32>) -> Vec<(u32, Option<u32>)> {
+    said.iter().filter(|(t, s)| s.event == event && times.contains(t)).map(|(t, s)| (*t, s.at_m)).collect()
+}
+
 #[test]
 fn a_route_starting_behind_a_car_driving_away_gets_its_turn_cues_once_the_car_turns_back() {
-    // From GTA 6 runs: the game kept routing from a node 9 m behind a car driving away from it, or kept the route
-    // that starts where the car turned away, and the guide counted down the route's next maneuver, "300m 앞",
-    // while the distance to it grew.
-    let rerouted = driving_away_then_back(|y| y + 9.0);
-    assert!(rerouted.iter().any(|s| s.1 == Event::UTurn && s.0 < 10_000), "{rerouted:?}");
-    for said in [rerouted, driving_away_then_back(|_| -1.0)] {
-        assert!(!said.iter().any(|s| s.1 == Event::TurnLeft && s.0 < 10_000), "{said:?}");
-        assert!(said.iter().any(|s| s.1 == Event::TurnLeft && s.2.is_none() && s.0 >= 10_000), "{said:?}");
-    }
+    // From GTA 6 runs: the game rerouted a car driving away from its route from a node 9 m behind it every few
+    // seconds, and the guide counted down the route's next maneuver, "300m 앞", while the distance to it grew.
+    let route = build(&[leg(0.0, 300.0), turn(90.0, 300.0)]);
+    let (mut y, mut start) = (20.0f32, 29.0f32);
+    let said = ride(book(&[]), 65_000, |t, _| {
+        let away = t < 9_000;
+        if away && t % 3_000 == 0 {
+            start = y + 9.0;
+        }
+        let frame = match away {
+            true => ([0.0, y, 0.0], 180.0, 6.0, shown_from(&route, [0.0, start, 0.0])),
+            false => ([0.0, y, 0.0], 0.0, 6.0, shown_from(&route, [0.0, y, 0.0])),
+        };
+        y = (y + if away { -0.6 } else { 0.6 }).min(295.0);
+        frame
+    });
+    assert_eq!(said_in(&said, Event::TurnLeft, 0..9_000), [], "{said:?}");
+    assert!(said_in(&said, Event::TurnLeft, 9_000..65_000).iter().any(|c| c.1.is_none()), "{said:?}");
+}
+
+/// A car that drives north on `route` from the origin at 12 m/s, south from when `turns(time, said so far)` first
+/// holds for 10 s, then north again, shown the route from where it is: what the guide said in `voice`.
+fn turning_around(
+    voice: Phrasebook,
+    route: &Route,
+    mut turns: impl FnMut(u32, &[(u32, Say)]) -> bool,
+) -> (Vec<(u32, Say)>, u32) {
+    let (mut y, mut away_from) = (0.0f32, None);
+    let said = ride(voice, 60_000, |t, said| {
+        if away_from.is_none() && turns(t, said) {
+            away_from = Some(t);
+        }
+        let away = away_from.is_some_and(|a| t < a + 10_000);
+        let frame = ([0.0, y, 0.0], if away { 180.0 } else { 0.0 }, 12.0, shown_from(route, [0.0, y, 0.0]));
+        y = (y + if away { -1.2 } else { 1.2 }).min(395.0);
+        frame
+    });
+    (said, away_from.expect("the car turned around"))
+}
+
+#[test]
+fn and_then_waits_while_the_car_drives_against_the_route() {
+    // The first turn's long cue played as the car turned around, and "이어서 우회전" followed it while the car drove
+    // the other way.
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 60.0), turn(0.0, 300.0)]);
+    let mut voice = book(&[]);
+    voice.insert(phrase::TURN_LEFT, 4_000);
+    let (said, away) = turning_around(voice, &route, |_, said| said.iter().any(|(_, s)| s.event == Event::TurnLeft));
+    assert_eq!(said_in(&said, Event::AndThenTurnRight, away..away + 10_000), [], "{said:?}");
+    assert_ne!(said_in(&said, Event::AndThenTurnRight, away + 10_000..60_000), [], "{said:?}");
+}
+
+#[test]
+fn a_turn_cue_waiting_when_the_car_turns_around_is_said_once_it_turns_back() {
+    // "300m 앞 좌회전" waited for the long "500m 앞" cue when the car turned around; turning away consumed it for good.
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 300.0)]);
+    let mut voice = book_ms(1_000, &[]);
+    voice.insert(phrase::TURN_LEFT, 8_000);
+    let (said, away) = turning_around(voice, &route, |t, _| t >= 7_000);
+    assert_eq!(said_in(&said, Event::TurnLeft, 0..away), [(0, Some(550))], "{said:?}");
+    assert_eq!(said_in(&said, Event::TurnLeft, away..away + 10_000), [], "{said:?}");
+    assert_ne!(said_in(&said, Event::UTurn, away..away + 10_000), [], "{said:?}");
+    let back = said_in(&said, Event::TurnLeft, away + 10_000..60_000);
+    assert_eq!(back.first().map(|c| c.1), Some(Some(330)), "{said:?}");
+}
+
+#[test]
+fn a_route_drawn_from_a_node_just_behind_and_beside_the_car_gets_its_turn_cues() {
+    // The game may start the route at a junction node 2 m behind and beside the car, its first stretch leading
+    // across to the road ahead: the car is on the road the route follows, and heads along it.
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 300.0)]);
+    let mut y = 0.0f32;
+    let said = ride(book(&[]), 33_000, |_, _| {
+        let car = [0.0, y, 0.0];
+        let mut shown = shown_from(&route, [0.0, y + 10.0, 0.0]);
+        shown.points.splice(0..1, [[1.5, y - 1.5, 0.0], [3.0, y - 1.0, 0.0]]);
+        shown.roads.insert(0, RoadPoint::default());
+        y += 1.2;
+        (car, 0.0, 12.0, shown)
+    });
+    assert!(said_in(&said, Event::TurnLeft, 0..33_000).iter().any(|c| c.1.is_none()), "{said:?}");
+}
+
+#[test]
+fn a_heading_misread_for_under_2_s_does_not_move_a_turn_cue() {
+    // Near a junction the game's heading may read the other way for a moment; the car keeps driving to the turn.
+    let route = build(&[leg(0.0, 400.0), turn(90.0, 300.0)]);
+    let at_turn = |misread: std::ops::Range<u32>| {
+        let mut y = 0.0f32;
+        let said = ride(book(&[]), 33_000, |t, _| {
+            let frame = (
+                [0.0, y, 0.0],
+                if misread.contains(&t) { 180.0 } else { 0.0 },
+                12.0,
+                shown_from(&route, [0.0, y, 0.0]),
+            );
+            y += 1.2;
+            frame
+        });
+        said_in(&said, Event::TurnLeft, 0..33_000).into_iter().filter(|c| c.1.is_none()).collect::<Vec<_>>()
+    };
+    let steady = at_turn(0..0);
+    assert_eq!(steady.len(), 1, "{steady:?}");
+    // From 115 m before the turn, just before its cue at the junction comes due 9 s ahead.
+    assert_eq!(at_turn(23_700..25_200), steady);
 }
 
 #[test]
