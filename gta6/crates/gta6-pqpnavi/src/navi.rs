@@ -26,7 +26,7 @@ pub struct Frame {
     pub heading_deg: f32,
     pub speed: f32,
     pub route: RouteState,
-    pub foggy: bool,
+    pub weather: Weather,
     pub highway: bool,
     /// The voice switch key is down.
     pub key: bool,
@@ -182,7 +182,7 @@ impl Brain {
             heading_deg: f.heading_deg,
             speed: f.speed,
             route: f.route.clone(),
-            weather: if f.foggy { Weather::Fog } else { Weather::Clear },
+            weather: f.weather,
             highway: f.highway,
         });
         (out.say, out.dropped) = (step.say, step.dropped);
@@ -223,12 +223,13 @@ pub fn frame_line(f: &Frame) -> String {
     };
     let car = f.car.map_or("0".to_owned(), |c| format!("{:08X} own={}", c.guid, own(&c)));
     format!(
-        "T gt={} car={car} pos={} hdg={:.1} spd={:.2} fog={} hw={} key={}",
+        "T gt={} car={car} pos={} hdg={:.1} spd={:.2} fog={} rain={} hw={} key={}",
         f.time_ms,
         v3_text(f.pos),
         f.heading_deg,
         f.speed,
-        f.foggy as u8,
+        (f.weather == Weather::Fog) as u8,
+        (f.weather == Weather::Rain) as u8,
         f.highway as u8,
         f.key as u8
     )

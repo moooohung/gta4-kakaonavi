@@ -3,7 +3,7 @@
 
 use crate::mem::{self, Image};
 use crate::offsets::{path as p, ped, vehicle as veh, weather as w};
-use pqpnavi_core::guide::V3;
+use pqpnavi_core::guide::{self, V3};
 
 #[derive(Clone, Debug)]
 pub struct Vehicle {
@@ -24,21 +24,31 @@ pub struct Player {
     pub vehicle: Option<Vehicle>,
 }
 
-/// The ped's vehicle component (0x4DD7540).
-pub fn vehicle_component(img: &Image, guid: u32) -> Option<usize> {
+/// The ped's component `component` (0x4DD7540, 0x4FA1860).
+fn ped_component(img: &Image, guid: u32, component: usize) -> Option<usize> {
     if guid & ped::GUID_TYPE_MASK != ped::GUID_TYPE_PED {
         return None;
     }
     let stride = mem::read::<u32>(img.at(ped::COMPONENT_STRIDE))?;
     let indices = mem::ptr(img.at(ped::COMPONENT_INDICES))?;
-    let slot = ((guid & ped::GUID_INDEX_MASK).wrapping_mul(stride)).wrapping_add(ped::VEHICLE_COMPONENT as u32);
+    let slot = ((guid & ped::GUID_INDEX_MASK).wrapping_mul(stride)).wrapping_add(component as u32);
     let index = mem::read::<u16>(indices + slot as usize * 2)?;
     if index == 0xFFFF {
         return None;
     }
-    let pool = mem::ptr(img.at(ped::COMPONENT_POOL))?;
-    let size = mem::read::<usize>(pool + ped::POOL_STRIDE)?;
-    Some(mem::ptr(pool + ped::POOL_BASE)? + index as usize * size)
+    let storage = mem::ptr(img.at(ped::COMPONENT_POOL))? + component * ped::POOL_ENTRY;
+    let size = mem::read::<usize>(storage + 8)?;
+    Some(mem::ptr(storage)? + index as usize * size)
+}
+
+pub fn vehicle_component(img: &Image, guid: u32) -> Option<usize> {
+    ped_component(img, guid, ped::VEHICLE_COMPONENT)
+}
+
+/// Whether the ped is marked as one that cannot be dragged out of a vehicle.
+pub fn no_drag_out(img: &Image, guid: u32) -> Option<bool> {
+    let comp = ped_component(img, guid, ped::DRAG_COMPONENT)?;
+    Some(mem::read::<u64>(comp + ped::NO_DRAG_OUT)? & ped::NO_DRAG_OUT_BIT != 0)
 }
 
 /// The car the ped is in (0x4DD7510).
@@ -194,11 +204,27 @@ pub struct Weather {
     pub lerp: f32,
     pub fog: f32,
     pub rain: f32,
+    /// Fog and rain of the one entry 0x245EEF0 classes the weather from.
+    pub classed: [f32; 2],
 }
 
 impl Weather {
     pub fn foggy(&self) -> bool {
         self.fog > w::FOGGY
+    }
+
+    /// Rain as 0x245EEF0 classes it: the entry it reads is not foggy and has rain.
+    pub fn rainy(&self) -> bool {
+        let [fog, rain] = self.classed;
+        fog <= w::FOGGY && rain > w::RAINY
+    }
+
+    pub fn kind(&self) -> guide::Weather {
+        match (self.foggy(), self.rainy()) {
+            (true, _) => guide::Weather::Fog,
+            (false, true) => guide::Weather::Rain,
+            (false, false) => guide::Weather::Clear,
+        }
     }
 }
 
@@ -210,12 +236,14 @@ pub fn weather(img: &Image) -> Option<Weather> {
     let entry = |i: u32| table + i as usize * w::ENTRY_SIZE;
     let param = |i: u32, off: usize| mem::read::<f32>(mem::ptr(entry(i) + w::PARAMS)? + off);
     let blend = |off| Some(param(prev, off)? * (1.0 - lerp) + param(next, off)? * lerp);
+    let classed = if lerp > w::SELECT_NEXT { next } else { prev };
     Some(Weather {
         prev: mem::read(entry(prev))?,
         next: mem::read(entry(next))?,
         lerp,
         fog: blend(w::FOG)?,
         rain: blend(w::RAIN)?,
+        classed: [param(classed, w::FOG)?, param(classed, w::RAIN)?],
     })
 }
 
@@ -382,6 +410,16 @@ mod tests {
         assert_eq!(link_at(0x1000, 0, 0, 0), None);
         assert_eq!(link_at(usize::MAX - 8, 2, 0, 1), None);
         assert_eq!(link_at(usize::MAX - 8, u16::MAX, i16::MAX, 255), None);
+    }
+
+    #[test]
+    fn rain_is_any_rain_in_the_entry_the_game_classes_and_fog_comes_first() {
+        let weather = |fog, rain, classed| Weather { prev: 0, next: 0, lerp: 0.0, fog, rain, classed };
+        assert_eq!(weather(0.0, 0.0, [0.0, 0.0]).kind(), guide::Weather::Clear);
+        assert_eq!(weather(0.0, 0.01, [0.0, 0.01]).kind(), guide::Weather::Rain);
+        // Blending towards a rainy entry that the game does not read yet is not rain.
+        assert_eq!(weather(0.0, 0.4, [0.0, 0.0]).kind(), guide::Weather::Clear);
+        assert_eq!(weather(0.6, 0.8, [0.6, 0.8]).kind(), guide::Weather::Fog);
     }
 
     #[test]

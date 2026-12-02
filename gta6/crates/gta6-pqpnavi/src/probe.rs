@@ -299,13 +299,15 @@ impl Probe {
         let line = match world::weather(img) {
             None => "unreadable".to_owned(),
             Some(w) => format!(
-                "prev={} next={} lerp={:.3} fog={:.3} rain={:.3} foggy={}",
+                "prev={} next={} lerp={:.3} fog={:.3} rain={:.3} classed fog={:.3} rain={:.3} weather={:?}",
                 weather_name(w.prev),
                 weather_name(w.next),
                 w.lerp,
                 w.fog,
                 w.rain,
-                w.foggy()
+                w.classed[0],
+                w.classed[1],
+                w.kind()
             ),
         };
         self.emit("weather", line);

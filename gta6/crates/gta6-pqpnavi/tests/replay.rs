@@ -9,7 +9,8 @@ use gta6_pqpnavi::profile;
 use gta6_pqpnavi::replay::{Replayed, parse, replay};
 use navpack::{Event, effect};
 use pqpnavi_core::guide::{
-    DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Limits, Phrasebook, RoadPoint, RouteState, V3, dist2d,
+    DEFAULT_HIGHWAY_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH, Limits, Phrasebook, RoadPoint, RouteState, V3, Weather,
+    dist2d,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -51,11 +52,12 @@ struct Drive {
     pos: V3,
     heading: f32,
     highway: bool,
+    weather: Weather,
 }
 
 impl Drive {
     fn new(pos: V3) -> Drive {
-        Drive { log: String::new(), t: 1_000, car: None, pos, heading: 0.0, highway: false }
+        Drive { log: String::new(), t: 1_000, car: None, pos, heading: 0.0, highway: false, weather: Weather::Clear }
     }
 
     fn line(&mut self, key: bool, speed: f32) {
@@ -66,7 +68,7 @@ impl Drive {
             heading_deg: self.heading,
             speed,
             route: RouteState::None,
-            foggy: false,
+            weather: self.weather,
             highway: self.highway,
             key,
         };
@@ -242,6 +244,17 @@ fn speeding(said: &[(u32, Event)]) -> Vec<u32> {
 fn moving_off_without_a_destination_says_safe_driving_once() {
     let said = free_drive(kmh(50.0), false);
     assert_eq!(said, [(0, Event::SafeStart)]);
+}
+
+#[test]
+fn rain_the_game_reports_in_the_log_is_warned_on_the_drive() {
+    let mut d = Drive::new([0.0, 0.0, 0.0]);
+    d.weather = Weather::Rain;
+    d.get_in(0x0202, false);
+    d.go(&[[0.0, 0.0, 0.0], [0.0, 2_000.0, 0.0]], kmh(50.0));
+    let r = d.replay();
+    let all: Vec<Event> = r.said.iter().chain(&r.dropped).map(|(_, s)| s.event).collect();
+    assert_eq!(all.iter().filter(|e| **e == Event::Rain).count(), 1, "{all:?}");
 }
 
 #[test]

@@ -2,10 +2,9 @@
 //! 84760FFBBA83E5AF queues a save that ignores the setting (evidence 7.7). Normal play never touches the byte.
 
 use crate::mem::{self, Image};
-use crate::natives;
+use crate::natives::{OnScriptThread, RunError};
 use crate::offsets::save;
 use pqpnavi_core::log;
-use std::time::Duration;
 
 /// The autosave byte, once the settings object exists.
 fn setting(img: &Image) -> Option<usize> {
@@ -17,29 +16,73 @@ fn shown<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or("?".to_owned(), |v| v.to_string())
 }
 
-/// In a script-thread job: reads the setting through `IS_AUTOSAVE_ON`, writes 0 to its byte when it is on, and
-/// reads it again. Logs both reads with the byte itself as `AUTOSAVE {when} …`.
-pub fn turn_off(img: &Image, when: &str, timeout: Duration) {
-    let job_img = img.clone();
-    let r = natives::run(
-        move |t| {
-            let byte = setting(&job_img)?;
-            let before = (t.is_autosave_on(), mem::read::<u8>(byte));
-            let wrote = before.0 && mem::write(byte, 0u8);
-            Some((before, wrote, (t.is_autosave_on(), mem::read::<u8>(byte))))
-        },
-        timeout,
-    );
+/// What the autosave job read, and what it did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Check {
+    NoSettings,
+    /// `IS_AUTOSAVE_ON` and the byte disagree, so the chain does not lead to the setting the game reads; nothing
+    /// was written.
+    Mismatch {
+        on: bool,
+        byte: Option<u8>,
+    },
+    /// Both read off; nothing was written.
+    Off,
+    /// Both read on, 0 was written, and this is what they read after.
+    Wrote {
+        on: bool,
+        byte: Option<u8>,
+    },
+}
+
+impl Check {
+    /// Whether autosave is confirmed off: `IS_AUTOSAVE_ON` and the byte both read off.
+    pub fn off(self) -> bool {
+        matches!(self, Check::Off | Check::Wrote { on: false, byte: Some(0) })
+    }
+}
+
+/// The setting when `IS_AUTOSAVE_ON` and the byte agree on it; the byte is written only when both read on.
+fn agreed(on: bool, byte: Option<u8>) -> Option<bool> {
+    match (on, byte) {
+        (true, Some(1)) => Some(true),
+        (false, Some(0)) => Some(false),
+        _ => None,
+    }
+}
+
+/// The script-thread job that turns autosave off: reads `IS_AUTOSAVE_ON` and the byte, writes 0 only when both
+/// read on, then reads both again.
+pub fn turn_off(img: Image) -> impl FnOnce(&OnScriptThread) -> Check + Send + Clone + 'static {
+    move |t| {
+        let Some(byte) = setting(&img) else { return Check::NoSettings };
+        let (on, read) = (t.is_autosave_on(), mem::read::<u8>(byte));
+        match agreed(on, read) {
+            None => Check::Mismatch { on, byte: read },
+            Some(false) => Check::Off,
+            Some(true) => {
+                mem::write(byte, 0u8);
+                Check::Wrote { on: t.is_autosave_on(), byte: mem::read::<u8>(byte) }
+            }
+        }
+    }
+}
+
+/// Logs what the `turn_off` job found as `AUTOSAVE {when} …`; true when autosave is confirmed off.
+pub fn confirmed_off(when: &str, r: Result<Check, RunError>) -> bool {
     match r {
-        Ok(Some(((on, byte), wrote, (on_after, byte_after)))) => log!(
-            "AUTOSAVE {when}: IS_AUTOSAVE_ON {on} (byte {}){} -> IS_AUTOSAVE_ON {on_after} (byte {})",
-            shown(byte),
-            if wrote { ", wrote 0" } else { "" },
-            shown(byte_after)
+        Ok(Check::NoSettings) => log!("AUTOSAVE {when}: the settings object is not there; nothing read or written"),
+        Ok(Check::Mismatch { on, byte }) => log!(
+            "AUTOSAVE {when}: IS_AUTOSAVE_ON {on} but the byte reads {}: the settings chain leads elsewhere; nothing written",
+            shown(byte)
         ),
-        Ok(None) => log!("AUTOSAVE {when}: the settings object is not there; nothing read or written"),
+        Ok(Check::Off) => log!("AUTOSAVE {when}: IS_AUTOSAVE_ON false, byte 0: off; nothing written"),
+        Ok(Check::Wrote { on, byte }) => {
+            log!("AUTOSAVE {when}: IS_AUTOSAVE_ON true, byte 1; wrote 0 -> IS_AUTOSAVE_ON {on}, byte {}", shown(byte))
+        }
         Err(e) => log!("AUTOSAVE {when}: the job failed: {e}"),
     }
+    r.is_ok_and(Check::off)
 }
 
 /// The save message number, the slot save flow's state, the type-0x10 save job's state and the autosave byte, as
@@ -62,5 +105,25 @@ impl Watch {
             );
             self.0 = Some(seen);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_byte_is_written_only_when_it_and_the_native_read_on_and_counts_as_off_only_when_both_then_read_off() {
+        assert_eq!(agreed(true, Some(1)), Some(true));
+        assert_eq!(agreed(false, Some(0)), Some(false));
+        for (on, byte) in [(true, Some(0)), (false, Some(1)), (true, Some(2)), (true, None), (false, None)] {
+            assert_eq!(agreed(on, byte), None, "IS_AUTOSAVE_ON {on}, byte {byte:?}");
+        }
+        assert!(Check::Off.off());
+        assert!(Check::Wrote { on: false, byte: Some(0) }.off());
+        assert!(!Check::Wrote { on: true, byte: Some(0) }.off());
+        assert!(!Check::Wrote { on: false, byte: Some(1) }.off());
+        assert!(!Check::Mismatch { on: false, byte: Some(1) }.off());
+        assert!(!Check::NoSettings.off());
     }
 }
