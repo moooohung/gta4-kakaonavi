@@ -4,7 +4,7 @@
 use crate::gps::Slot;
 use navpack::{Event, Utterance, When, compose, effect};
 use pqpnavi_core::cars::Cars;
-use pqpnavi_core::guide::{Guide, GuideConfig, Phrasebook, RoadPoint, RouteState, Say, Snapshot, V3};
+use pqpnavi_core::guide::{Guide, GuideConfig, Phrasebook, RoadPoint, RouteState, Say, Snapshot, V3, Weather};
 use std::collections::{HashMap, HashSet};
 
 /// Pause after a voice preview before the guide may speak.
@@ -182,7 +182,7 @@ impl Brain {
             heading_deg: f.heading_deg,
             speed: f.speed,
             route: f.route.clone(),
-            foggy: f.foggy,
+            weather: if f.foggy { Weather::Fog } else { Weather::Clear },
             highway: f.highway,
         });
         (out.say, out.dropped) = (step.say, step.dropped);
