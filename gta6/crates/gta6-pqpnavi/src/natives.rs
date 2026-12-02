@@ -103,6 +103,9 @@ pub const SET_ENTITY_INVINCIBLE: Command =
 /// (0x350210). 0x3501B0 turns the position row `+0x70` into world coordinates (0x4DC3790).
 pub const GET_ENTITY_COORDS: Command =
     Command { name: "GET_ENTITY_COORDS", rva: 0x3C0_9D00, id: 0x6C66_0BB2_5792_A0F9, id_at: 0x64 };
+/// `()` -> bool: the autosave byte of the settings object (0x447F5E0, `offsets::save`).
+pub const IS_AUTOSAVE_ON: Command =
+    Command { name: "IS_AUTOSAVE_ON", rva: 0x446_1D20, id: 0x3CFB_9100_DA26_9303, id_at: 0x40 };
 
 /// The driving style the title's own drive tasks default to.
 pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
@@ -110,8 +113,9 @@ pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
 pub const SEAT_DRIVER: i32 = -1;
 pub const SEAT_ANY_FREE: i32 = -2;
 
-const COMMANDS: [Command; 17] = [
+const COMMANDS: [Command; 18] = [
     GET_ENTITY_COORDS,
+    IS_AUTOSAVE_ON,
     GET_PLAYER_PED,
     SET_ENTITY_COORDS,
     SET_WAYPOINT,
@@ -595,6 +599,10 @@ impl OnScriptThread {
     pub fn entity_coords(&self, entity: ScriptRef) -> [f32; 3] {
         let [xy, z] = self.call(GET_ENTITY_COORDS, &mut [entity.0[0], entity.0[1], 1]);
         [f32::from_bits(xy as u32), f32::from_bits((xy >> 32) as u32), f32::from_bits(z as u32)]
+    }
+
+    pub fn is_autosave_on(&self) -> bool {
+        self.call(IS_AUTOSAVE_ON, &mut [])[0] & 0xFF != 0
     }
 
     pub fn set_entity_invincible(&self, entity: ScriptRef, on: bool) {

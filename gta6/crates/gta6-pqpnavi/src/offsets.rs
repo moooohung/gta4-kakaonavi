@@ -37,6 +37,23 @@ pub mod gps {
     pub const MUTE_ALL: u32 = 3;
 }
 
+/// The save flow (evidence 7.7).
+pub mod save {
+    /// `[[SETTINGS] + SETTINGS_INNER] + SETTINGS_OBJECT` is the settings object: 0x447F5E0 calls vtable `+0x48` on
+    /// `[[SETTINGS] + SETTINGS_INNER]`, which is 0x5073A10, `lea rax,[rcx+848h]`.
+    pub const SETTINGS: usize = 0xAAD_3CE0;
+    pub const SETTINGS_INNER: usize = 0x8;
+    pub const SETTINGS_OBJECT: usize = 0x848;
+    /// Byte of the settings object: autosave on (1) or off (0). The autosave request command queues nothing at 0.
+    pub const AUTOSAVE: usize = 0x410;
+    /// `u32`: the save message number 0x2897670 shows; 9, 10, 20 and 21 are "Couldn't Save".
+    pub const MESSAGE: usize = 0x692_CF10;
+    /// `u32`: the state of the slot save flow 0x289A590.
+    pub const FLOW_STATE: usize = 0x78C_CD78;
+    /// `u32`: the state of the type-0x10 save job (0x289FC60), which the autosave byte does not gate.
+    pub const JOB10_STATE: usize = 0x78B_2C88;
+}
+
 pub mod ped {
     /// Local player `CPed*`.
     pub const PLAYER: usize = 0xAB5_6E38;

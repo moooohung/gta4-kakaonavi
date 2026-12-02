@@ -2,6 +2,7 @@
 //! speaks its cues in the voice of the car the player drives.
 
 use crate::autodrive::{self, AutoDrive, Seen};
+use crate::autosave;
 use crate::course::{self, Course};
 use crate::gps::{self, Slot};
 use crate::mem::{self, Image};
@@ -146,7 +147,8 @@ pub fn run(module: usize) {
     log!("==== PqpNavi6 {} loaded, unix={unix}, dir={}", env!("CARGO_PKG_VERSION"), dir.display());
     let token = std::env::var(RUN_TOKEN_VAR).ok();
     let pending = std::fs::read_to_string(dir.join(RUNNER_STATE).join("pending")).ok();
-    let test = match launch(token.as_deref(), pending.as_deref()) {
+    let launched = launch(token.as_deref(), pending.as_deref());
+    let test = match launched {
         Launch::Normal => TestIni::OFF,
         Launch::Test => {
             log!("test run started by tools/PqpNavi-test.bat");
@@ -181,10 +183,14 @@ pub fn run(module: usize) {
     let mut drive = AutoDrive::default();
     let mut turns = test.turns.then(probe::TurnLog::default);
     let mut course = test.course.filter(|_| course::install(&img));
+    let mut saves = (launched == Launch::Test).then(autosave::Watch::default);
     while !STOP.load(Ordering::Relaxed) {
         std::thread::sleep(TICK);
         let now = clock.elapsed().as_millis() as u32;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(s) = &mut saves {
+                s.tick(&img, now);
+            }
             if pad != PadPhase::Done {
                 pad = test_pad(&img, pad, &mut drive, now);
             }
