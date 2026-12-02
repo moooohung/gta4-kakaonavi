@@ -432,10 +432,11 @@ fn placed_back(prev: V3, p: V3, loaded: V3) -> bool {
 /// either way.
 fn placement(img: &Image, clock: &Clock, loaded: V3, moved_to: V3) -> Option<V3> {
     let within = PLACEMENT_WITHIN.saturating_sub(clock.start.elapsed());
-    let mut prev = moved_to;
+    // Jumps are measured between observed samples only; the first sample just sets where the player stands.
+    let mut prev: Option<V3> = None;
     let seen = clock.wait_for(within, || {
         let p = world::player(img)?.pos;
-        let from = std::mem::replace(&mut prev, p);
+        let from = prev.replace(p)?;
         placed_back(from, p, loaded).then_some((from, p))
     });
     match seen {
