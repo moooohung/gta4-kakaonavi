@@ -1923,18 +1923,26 @@ impl Guide {
         let greeted = matches!(self.playing, Playing::Extra) && now >= self.speaking_until;
         let idle = now >= self.busy_until || greeted;
         let protected: Vec<Candidate> = candidates.iter().filter(|c| c.level() < 2).copied().collect();
-        let in_the_way = |c: &Candidate| {
-            let (ms, level) = (c.say.duration_ms + GAP_MS, c.level());
-            (matches!(
-                c.rank,
-                Rank::Lane
+        // The cues of level `l` that come due soon a cue waits for.
+        let waits_for = |c: &Candidate, l: u8| {
+            l < c.level()
+                && match c.rank {
+                    Rank::Lane
                     | Rank::Speeding
                     | Rank::ContextNow
                     | Rank::ContextDistance
                     | Rank::Continue
                     | Rank::Destination
-                    | Rank::Notice
-            ) && self.cues_in_m.iter().any(|&(l, m)| l < level && s.speed * ms as f32 / 1000.0 > m))
+                    | Rank::Notice => true,
+                    // A maneuver cue cuts an announcement short when it comes due; a structure's cue cannot.
+                    Rank::Announce => l > 0,
+                    _ => false,
+                }
+        };
+        let in_the_way = |c: &Candidate| {
+            let ms = c.say.duration_ms + GAP_MS;
+            let level = c.level();
+            self.cues_in_m.iter().any(|&(l, m)| waits_for(c, l) && s.speed * ms as f32 / 1000.0 > m)
                 // Any cue but the arrival, the greeting included, also waits while it would hold a due cue of a
                 // lower level until it is late.
                 || (c.rank != Rank::Arrive && protected.iter().any(|p| p.level() < level && p.late_after(ms, s.speed)))

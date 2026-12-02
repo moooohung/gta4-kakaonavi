@@ -785,6 +785,19 @@ fn overpass_and_underpass_follow_which_road_is_on_top() {
     assert!(level.iter().all(|(_, s)| !matches!(s.event, Event::Overpass | Event::Underpass)), "{:?}", events(&level));
 }
 
+#[test]
+fn a_greeting_waits_for_the_stage_of_an_overpass_it_would_run_into() {
+    // The overpass's 330 m stage comes due some 105 m on. A 20 s greeting started at once plays until the car is
+    // 240 m on, under the 231 m below which that stage would name too little, and an overpass cue cannot cut it.
+    let route = grade_separated(8.0, 0.0);
+    let mut voice = book(&[]);
+    voice.insert(phrase::START, 20_000);
+    let said = drive(&route, &voice, CITY);
+    let over: Vec<Option<u32>> = said.iter().filter(|(_, s)| s.event == Event::Overpass).map(|(_, s)| s.at_m).collect();
+    assert_eq!(over, [Some(330), None], "{:?}", events(&said));
+    assert!(events(&said).contains(&(Event::Start, None)), "{:?}", events(&said));
+}
+
 /// 500 m on the level, then `rise` metres up (down when negative) over 200 m, then level again.
 fn hill(rise: f32) -> Route {
     let mut legs = vec![leg(0.0, 500.0)];
