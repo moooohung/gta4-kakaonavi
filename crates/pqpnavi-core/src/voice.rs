@@ -45,8 +45,8 @@ pub struct Clip {
 }
 
 impl Clip {
-    /// What the clip plays: its audio decoded at its gain, kept within full scale. A gain still being measured is
-    /// waited for when the clip starts to play, on the audio thread.
+    /// What the clip plays: its audio decoded at its gain, kept within full scale, after silence while its gain is
+    /// still being measured.
     pub fn source(self) -> Result<impl Source + Send + 'static, String> {
         let decoder = rodio::Decoder::new(std::io::Cursor::new(self.audio)).map_err(|e| e.to_string())?;
         Ok(Limit::new(decoder, self.gain))
@@ -74,7 +74,8 @@ fn integrated_lufs(mp3: &[u8]) -> Option<f64> {
 /// allows, easing down over the `window` frames before it and back up over the `window` frames after.
 struct Limit<S> {
     input: S,
-    /// The gain until the first frame is read, then `gain`.
+    /// The gain until it is measured, then `gain`. The audio thread plays silence meanwhile rather than wait for
+    /// it: a new cue clears the player, and that waits for the audio thread.
     pending: Option<Gain>,
     gain: f32,
     format: (rodio::ChannelCount, rodio::SampleRate),
@@ -121,9 +122,6 @@ impl<S: Source> Limit<S> {
 
     /// Reads the next frame, or a silent one past the end of the input; false once the input has none left.
     fn read_frame(&mut self) -> bool {
-        if let Some(gain) = self.pending.take() {
-            self.gain = *gain.wait();
-        }
         let mut peak = 0.0f32;
         if !self.ended {
             match self.input.next() {
@@ -154,6 +152,20 @@ impl<S: Source> Limit<S> {
 
     /// The next frame to play into `frame`; false once every frame has played.
     fn play_frame(&mut self) -> bool {
+        if let Some(gain) = &self.pending {
+            match gain.get() {
+                Some(&gain) => {
+                    self.gain = gain;
+                    self.pending = None;
+                }
+                None => {
+                    self.frame.clear();
+                    self.frame.resize(self.channels, 0.0);
+                    self.at = 0;
+                    return true;
+                }
+            }
+        }
         while self.allowed.len() < self.window {
             if !self.read_frame() && self.samples.is_empty() {
                 return false;
@@ -417,15 +429,45 @@ mod tests {
     }
 
     #[test]
-    fn a_clip_asked_for_before_its_gain_is_measured_plays_at_that_gain() {
+    fn a_clip_asked_for_before_its_gain_is_measured_plays_silence_and_then_all_of_itself_at_that_gain() {
         let gain = Gain::default();
         let clip = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(1000).unwrap(), [0.2; 100]);
-        let source = Limit::new(clip, gain.clone());
-        let playing = std::thread::spawn(move || source.collect::<Vec<f32>>());
+        let mut source = Limit::new(clip, gain.clone());
+        let waiting: Vec<f32> = (&mut source).take(10).collect();
         let _ = gain.set(2.0);
-        let played = playing.join().unwrap();
+        let played: Vec<f32> = source.collect();
+        assert_eq!(waiting, [0.0; 10]);
         assert_eq!(played.len(), 100);
         assert!(played.iter().all(|s| (s - 0.4).abs() < 1e-6), "{played:?}");
+    }
+
+    #[test]
+    fn a_new_cue_stops_one_still_waiting_for_its_voices_gain_at_once() {
+        // GTA IV plays cues from the game's frame, and a new cue first clears the player, which waits for the audio
+        // thread to drop what plays.
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let (player, mut out) = rodio::Player::new();
+        let speaker = Speaker { player };
+        let gain = Gain::default();
+        let clip = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(1000).unwrap(), [0.2; 100]);
+        speaker.player.append(Limit::new(clip, gain.clone()));
+        speaker.player.play();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        std::thread::spawn(move || {
+            while !stopped.load(Relaxed) {
+                out.next();
+            }
+        });
+        let (done, cleared) = mpsc::channel();
+        std::thread::spawn(move || {
+            speaker.play(Vec::new(), 1.0);
+            let _ = done.send(());
+        });
+        let waited = cleared.recv_timeout(std::time::Duration::from_secs(2));
+        stop.store(true, Relaxed);
+        let _ = gain.set(1.0);
+        assert_eq!(waited, Ok(()));
     }
 
     #[test]
