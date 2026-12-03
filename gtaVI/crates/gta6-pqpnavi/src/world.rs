@@ -12,7 +12,7 @@ pub struct Vehicle {
     pub pos: V3,
     /// Right, forward and up rows of the entity matrix.
     pub axes: [V3; 3],
-    /// The game's personal-vehicle bit for the car's guid; None when its flag byte is unreadable.
+    /// SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER's marker; None when its component cannot be read.
     pub personal: Option<bool>,
 }
 
@@ -103,12 +103,20 @@ pub fn driver_handle(img: &Image, car_guid: u32) -> Option<u32> {
     mem::read::<u32>(seats + veh::SEAT_HANDLES)
 }
 
-pub fn entity_flags(img: &Image, guid: u32) -> Option<u8> {
-    let index = guid & ped::GUID_INDEX_MASK;
-    if index == ped::GUID_INDEX_MASK {
-        return None;
-    }
-    mem::read::<u8>(mem::ptr(img.at(veh::ENTITY_FLAGS))? + index as usize)
+fn owned_marker(flags: u32) -> bool {
+    flags & veh::OWNED_BIT != 0
+}
+
+pub fn owned_by_player(img: &Image, guid: u32) -> Option<bool> {
+    let kind = ((guid >> veh::GUID_TYPE_SHIFT) & veh::GUID_TYPE_BITS) as usize;
+    let table = img.at(veh::COMPONENT_TYPES + kind * veh::COMPONENT_TYPE_SIZE);
+    let slots = mem::read::<u32>(table + veh::TYPE_SLOTS).filter(|&s| s != 0)?;
+    let slot = u32::from(veh::OWNED_COMPONENT);
+    let at = (guid & ped::GUID_INDEX_MASK).wrapping_mul(slots).wrapping_add(slot);
+    let index = mem::read::<u16>(mem::ptr(table + veh::TYPE_INDICES)? + at as usize * 2).filter(|&i| i != 0xFFFF)?;
+    let pool = mem::ptr(table + veh::TYPE_POOLS)? + slot as usize * 0x10;
+    let component = mem::ptr(pool)? + index as usize * mem::read::<usize>(pool + 8)?;
+    Some(owned_marker(mem::read::<u32>(component + veh::OWNED_FLAGS)?))
 }
 
 /// An entity's position row: x, y, z within its 32 m cell, then the cell's x and y index.
@@ -176,7 +184,7 @@ pub fn vehicle(img: &Image, ptr: usize) -> Option<Vehicle> {
         guid,
         pos: position(ptr)?,
         axes: [mem::v3(m)?, mem::v3(m + 0x10)?, mem::v3(m + 0x20)?],
-        personal: entity_flags(img, guid).map(|f| f & veh::PERSONAL_BIT != 0),
+        personal: owned_by_player(img, guid),
     })
 }
 
@@ -417,6 +425,14 @@ pub fn nodes_near(img: &Image, pos: V3) -> Vec<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_owned_marker_is_bit_one_of_the_vehicle_ownership_component() {
+        assert!(!owned_marker(0));
+        assert!(owned_marker(2));
+        assert!(owned_marker(3));
+        assert!(!owned_marker(0xFFFF_FFFD));
+    }
 
     #[test]
     fn regions_follow_the_512_m_grid_of_the_node_files() {

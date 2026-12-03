@@ -89,9 +89,11 @@ pub mod ped {
 }
 
 pub mod vehicle {
-    /// 0x4E238F0: `[ENTITY_FLAGS][guid & 0x1FFFF] & 2`, read here as the personal-vehicle bit.
-    pub const ENTITY_FLAGS: usize = 0x7C3_31C8;
-    pub const PERSONAL_BIT: u8 = 0x02;
+    /// SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER (0x213B6F0) reads and writes bit 1 of `[component + 0xE0]`.
+    /// Component slot 0x56 is resolved by 0x5000130 from the vehicle guid.
+    pub const OWNED_COMPONENT: u8 = 0x56;
+    pub const OWNED_FLAGS: usize = 0xE0;
+    pub const OWNED_BIT: u32 = 0x02;
     /// 0x4EB3780: an entity's seat component. One `COMPONENT_TYPE_SIZE` entry per guid type (`(guid >> 17) & 0x1F`)
     /// holds the per-entity slot count, the seat component's slot (0xFF: none), the u16 index table and the pools
     /// (base, element size) by slot.

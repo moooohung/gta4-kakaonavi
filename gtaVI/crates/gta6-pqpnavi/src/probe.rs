@@ -263,6 +263,8 @@ impl Probe {
         let Some(player) = world::player(img) else { return self.emit("ped", "player=null".into()) };
         let comp = world::vehicle_component(img, player.guid);
         let flag = comp.and_then(|c| mem::read::<u8>(c + ped::IN_VEHICLE));
+        let ownership = player.vehicle.as_ref().map(|v| (v.guid, v.personal));
+        log!("PROBE ownership car={ownership:?}");
         let axes = [0, 0x10, 0x20].map(|o| mem::v3(player.ped + ped::MATRIX + o).unwrap_or_default());
         self.emit(
             "ped",
@@ -280,10 +282,9 @@ impl Probe {
         let line = match &player.vehicle {
             None => "none".to_owned(),
             Some(v) => format!(
-                "ptr={:X} guid={:08X} entity_flags={:X?} personal={:?} pos={:.1},{:.1},{:.1} cell={:?} {}",
+                "ptr={:X} guid={:08X} owned={:?} pos={:.1},{:.1},{:.1} cell={:?} {}",
                 v.ptr,
                 v.guid,
-                world::entity_flags(img, v.guid),
                 v.personal,
                 v.pos[0],
                 v.pos[1],
