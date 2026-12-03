@@ -51,47 +51,70 @@ const TOLL_LANE_M: f32 = 4.0;
 
 /// A toll booth, plaza or gantry reader by a road: where the map places its model (`levels.rpf`, read with SixNG's
 /// `placements`), its rotation about the vertical as stored (the quaternion's z and w), and the model's extent in
-/// plan view about that place.
+/// plan view about that place; and where only one way pays, that way in the model's frame.
 struct TollStructure {
     at: V3,
     rot_zw: [f32; 2],
     min: [f32; 2],
     max: [f32; 2],
+    paid_way: Option<[f32; 2]>,
 }
 
 /// Every toll structure the map places by a road cars drive. The port's booths and the pay machines of car parks
 /// and of a boat ramp's gate are left out: their lanes are not car nodes (`roads::car_node`) or they have no booth.
 const TOLLS: [TollStructure; 6] = [
     // ma_mar_01_toll: a plaza of six lanes under one roof.
-    TollStructure { at: [-2483.75, -3961.38, 7.114], rot_zw: [0.0, 1.0], min: [-20.632, -9.977], max: [20.385, 9.593] },
+    TollStructure {
+        at: [-2483.75, -3961.38, 7.114],
+        rot_zw: [0.0, 1.0],
+        min: [-20.632, -9.977],
+        max: [20.385, 9.593],
+        paid_way: None,
+    },
     // ds_18_tollbooth: across Barentine Dr's eastbound lanes.
     TollStructure {
         at: [-894.471, -1635.136, 10.672],
         rot_zw: [-0.986_441, -0.164_115],
         min: [-5.699, -21.091],
         max: [5.908, 21.147],
+        paid_way: None,
     },
     // nb_road_tollbooth_01: between the lanes of Delamore Dr.
-    TollStructure { at: [723.870, 2976.905, 8.019], rot_zw: [0.0, 1.0], min: [-1.948, -2.952], max: [1.948, 2.944] },
-    // vi_10_entry_toll_01: an entry toll booth between the two lanes of its road.
-    TollStructure { at: [658.485, 360.647, 6.205], rot_zw: [0.0, 1.0], min: [-1.472, -3.105], max: [1.470, 3.105] },
+    TollStructure {
+        at: [723.870, 2976.905, 8.019],
+        rot_zw: [0.0, 1.0],
+        min: [-1.948, -2.952],
+        max: [1.948, 2.944],
+        paid_way: None,
+    },
+    // vi_10_entry_toll_01: an entry booth between the two lanes of its road, a barrier across each. The southbound
+    // one stays shut for a car until it is let in; the northbound one, the way out, opens by itself (evidence 7.15).
+    TollStructure {
+        at: [658.485, 360.647, 6.205],
+        rot_zw: [0.0, 1.0],
+        min: [-1.472, -3.105],
+        max: [1.470, 3.105],
+        paid_way: Some([0.0, -1.0]),
+    },
     // prop_am_gantry_toll_led_01a: the readers of the I-404 toll gantry, one over each carriageway.
     TollStructure {
         at: [-1917.671, 243.514, 24.267],
         rot_zw: [-0.656, 0.754_761],
         min: [-8.047, -0.004],
         max: [8.047, 0.0],
+        paid_way: None,
     },
     TollStructure {
         at: [-1919.458, 264.563, 24.267],
         rot_zw: [0.754_761, 0.656],
         min: [-8.047, -0.004],
         max: [8.047, 0.0],
+        paid_way: None,
     },
 ];
 
 impl TollStructure {
-    /// Whether the link from `a` to `b` runs within `TOLL_LANE_M` of the structure in plan view.
+    /// Whether the link from `a` to `b` runs within `TOLL_LANE_M` of the structure in plan view, the way that pays.
     fn passed_by(&self, a: V3, b: V3) -> bool {
         let (s, c) = (2.0 * self.rot_zw[0].atan2(self.rot_zw[1])).sin_cos();
         let local = |q: V3| {
@@ -99,6 +122,9 @@ impl TollStructure {
             [dx * c + dy * s, dy * c - dx * s, 0.0]
         };
         let (a, b, lo, hi) = (local(a), local(b), self.min, self.max);
+        if self.paid_way.is_some_and(|w| (b[0] - a[0]) * w[0] + (b[1] - a[1]) * w[1] <= 0.0) {
+            return false;
+        }
         let off = |q: V3| (lo[0] - q[0]).max(q[0] - hi[0]).max(0.0).hypot((lo[1] - q[1]).max(q[1] - hi[1]).max(0.0));
         let corners = [[lo[0], lo[1], 0.0], [hi[0], lo[1], 0.0], [hi[0], hi[1], 0.0], [lo[0], hi[1], 0.0]];
         enters(a, b, lo, hi)

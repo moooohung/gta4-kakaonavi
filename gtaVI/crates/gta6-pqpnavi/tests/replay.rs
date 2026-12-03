@@ -871,6 +871,11 @@ fn mapped_routes() -> Vec<Mapped> {
             zones: vec![([-1929.62, 223.07], Zone::Narrows)],
             ..at("nodes-toll-i404.tsv", 0x01e3_0979, 0x030a_097a)
         },
+        // vi_10_entry_toll_01: southbound in by the lane whose barrier stays shut for a car until it is let in (the
+        // Mandy runs toll-vi10, toll-vi10-south-i1); northbound out by the lane whose barrier opens by itself
+        // (toll-vi10-north-i1).
+        Mapped { tolls: vec![[658.485, 360.647]], ..at("nodes-toll-vi10.tsv", 0x00ea_097f, 0x00c5_097f) },
+        at("nodes-toll-vi10.tsv", 0x00c7_097f, 0x00ec_097f),
         // An oval roundabout around (-1177, -1886), every ring node flagged a roundabout by the game though its radii
         // vary by a third: entered from the south-east at (-1158.5, -1881.8), left by its second exit, to the north.
         Mapped {
