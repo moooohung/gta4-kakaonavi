@@ -1181,36 +1181,43 @@ fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
 struct Placed {
     seg: usize,
     off_m: f32,
+    /// The height between the point and the route there.
+    rise_m: f32,
     along_m: f32,
     /// The point lies beyond the route's last point, where the route says nothing about the road.
     past_end: bool,
 }
 
-/// The nearest place to `p` on the route from segment `from` on; with `same_level`, only where the route passes at
-/// `p`'s height, so a road above or below is never taken for it (infinitely far where none does).
-fn place(points: &[V3], cum: &[f32], from: usize, p: V3, same_level: bool) -> Placed {
+impl Placed {
+    fn on_road(&self) -> bool {
+        self.off_m < SAME_ROAD_M && self.rise_m < LEVEL_M
+    }
+}
+
+/// The nearest place to `p` on the route from segment `from` on. Across and up count against what still is the
+/// same road, a road's width across and a level up, so a road above or below is not taken for the one beside.
+fn place(points: &[V3], cum: &[f32], from: usize, p: V3) -> Placed {
     let last = points.len() - 2;
-    let mut best = Placed { seg: from, off_m: f32::INFINITY, along_m: 0.0, past_end: false };
+    let mut best = Placed { seg: from, off_m: f32::INFINITY, rise_m: 0.0, along_m: 0.0, past_end: false };
+    let mut best_d = f32::INFINITY;
     for j in from..=last {
         let (a, ab, ap) = (points[j], delta(points[j], points[j + 1]), delta(points[j], p));
         let len2 = ab[0] * ab[0] + ab[1] * ab[1];
         let t = if len2 > 0.0 { ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
         let q = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + (points[j + 1][2] - a[2]) * t];
-        let off_m = dist2d(q, p);
-        if off_m < best.off_m && (!same_level || (q[2] - p[2]).abs() < LEVEL_M) {
-            best = Placed { seg: j, off_m, along_m: cum[j] + t * len2.sqrt(), past_end: j == last && t >= 1.0 };
+        let (off_m, rise_m) = (dist2d(q, p), (q[2] - p[2]).abs());
+        let d = (off_m / SAME_ROAD_M).hypot(rise_m / LEVEL_M);
+        if d < best_d {
+            best_d = d;
+            best = Placed { seg: j, off_m, rise_m, along_m: cum[j] + t * len2.sqrt(), past_end: j == last && t >= 1.0 };
         }
     }
     best
 }
 
-/// The segment of a route of at least two `points` the car at `pos` is on: the nearest on its level where the road
-/// there passes at the car's height, else the nearest of all, as beside a bridge the car fell from. A stretch at
-/// the car's height but farther than a road's width is another part of the route.
+/// The segment of a route of at least two `points` the car at `pos` is on.
 pub fn nearest_segment(points: &[V3], pos: V3) -> usize {
-    let cum = cumulative(points);
-    let level = place(points, &cum, 0, pos, true);
-    if level.off_m < SAME_ROAD_M { level.seg } else { place(points, &cum, 0, pos, false).seg }
+    place(points, &cumulative(points), 0, pos).seg
 }
 
 /// The game rerouted the car: `new` does not lead it on along route `old`'s road. A replacement that starts beside
@@ -1224,14 +1231,14 @@ fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
     }
     let cum = cumulative(&old.points);
     let ahead = cumulative(&new.points).into_iter().take_while(|&c| c <= REROUTE_LOOK_M).count();
-    let placed: Vec<Placed> = new.points[..ahead].iter().map(|&p| place(&old.points, &cum, 0, p, true)).collect();
-    let on = |p: &Placed| p.off_m < SAME_ROAD_M;
+    let placed: Vec<Placed> = new.points[..ahead].iter().map(|&p| place(&old.points, &cum, 0, p)).collect();
+    let on = Placed::on_road;
     let Some(join) = placed.windows(2).position(|w| on(&w[0]) && on(&w[1]) && w[1].along_m > w[0].along_m) else {
         return true;
     };
     // The route's first point is where the game puts the car: on a node that may lie off the road the car is on, or
     // on the car itself, wherever beside the road it stands.
-    let start_on_road = on(&placed[0]) || on(&place(&old.points, &cum, 0, pos, true));
+    let start_on_road = on(&placed[0]) || on(&place(&old.points, &cum, 0, pos));
     let approach_left_road = !start_on_road || placed[..join].iter().skip(1).any(|p| !on(p));
     // A U-turn at the first point is the one the car is already making.
     let turned_around =
@@ -1243,7 +1250,7 @@ fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
     // for it.
     let mut at = placed[join];
     for &p in &new.points[join + 1..ahead] {
-        let next = place(&old.points, &cum, at.seg, p, true);
+        let next = place(&old.points, &cum, at.seg, p);
         if next.past_end {
             break;
         }
