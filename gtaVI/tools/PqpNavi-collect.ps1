@@ -84,12 +84,12 @@ function Read-Values {
 function Test-EngineProcess {
     param($Process, [string]$Names, [string]$Directories)
 
-    $names = @($Names -split ' ' | Where-Object { $_ })
+    $wanted = @($Names -split ' ' | Where-Object { $_ })
     $dirs = @($Directories -split '\|' | Where-Object { $_ } | ForEach-Object {
         [IO.Path]::GetFullPath($_).TrimEnd('\') + '\'
     })
     $path = $Process.ExecutablePath
-    return $names -contains $Process.Name -and $path -and @($dirs | Where-Object {
+    return $wanted -contains $Process.Name -and $path -and @($dirs | Where-Object {
         $path.StartsWith($_, [StringComparison]::OrdinalIgnoreCase)
     }).Count -gt 0
 }

@@ -189,7 +189,7 @@ $env:PQPNAVI_COLLECT_TOKEN = 'token'
 $env:PQPNAVI_COLLECT_LOG = Join-Path $watchRoot 'PqpNavi.log'
 $env:PQPNAVI_COLLECT_STOP = Join-Path $watchRoot 'stop'
 $env:PQPNAVI_COLLECT_RESULT = Join-Path $watchRoot 'result'
-$env:PQPNAVI_COLLECT_PROCS = 'cmd.exe'
+$env:PQPNAVI_COLLECT_PROCS = 'victory.exe cmd.exe'
 $env:PQPNAVI_COLLECT_PROC_DIRS = $watchRoot
 Set-Content -LiteralPath $env:PQPNAVI_COLLECT_PENDING -Value 'token'
 Set-Content -LiteralPath $env:PQPNAVI_COLLECT_LOG -Value ''
