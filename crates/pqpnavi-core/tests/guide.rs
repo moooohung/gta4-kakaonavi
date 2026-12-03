@@ -1619,6 +1619,10 @@ fn reroute_fixture(points: &[[f32; 3]], turns: &[(usize, TurnKind, Side)], dest:
 }
 
 fn recompute_between(old: Route, new: Route, pos: V3) -> Vec<Event> {
+    recompute_between_driving(old, new, pos, 0.0, 0.0)
+}
+
+fn recompute_between_driving(old: Route, new: Route, pos: V3, heading_deg: f32, speed: f32) -> Vec<Event> {
     let mut guide = Guide::new(book(&[]), limits());
     let mut said = Vec::new();
     for i in 0..120 {
@@ -1627,8 +1631,8 @@ fn recompute_between(old: Route, new: Route, pos: V3) -> Vec<Event> {
             time_ms: 1_000 + i * TICK_MS,
             driving: true,
             pos,
-            heading_deg: 0.0,
-            speed: 0.0,
+            heading_deg,
+            speed,
             route: RouteState::Ready(route),
             weather: Weather::Clear,
             limit: SpeedLimit::City,
@@ -1684,7 +1688,7 @@ fn a_real_short_uturn_rejoin_is_announced() {
 
 #[test]
 fn a_real_short_detour_with_an_added_turn_is_announced() {
-    // GTA 6 c2b-sharp-right-p1, ROUTE lines 5009 and 5016: the game adds a left at (-566.92, 1137.82)
+    // GTA 6 c2b-sharp-right-p1, ROUTE lines 5009 and 5016: the game adds a right at (-566.92, 1137.82)
     // before the existing right, only a short distance from the old line.
     let old = reroute_fixture(
         &[
@@ -1711,7 +1715,7 @@ fn a_real_short_detour_with_an_added_turn_is_announced() {
             [-537.72, 1121.01, 0.95],
             [-524.24, 1125.61, 0.87],
         ],
-        &[(2, TurnKind::Turn, Side::Left), (6, TurnKind::Turn, Side::Right)],
+        &[(2, TurnKind::Turn, Side::Right), (6, TurnKind::Turn, Side::Right)],
         [-361.50, 1274.70, 1.90],
     );
     let said = recompute_between(old, new, [-580.07, 1133.23, 1.30]);
@@ -1751,6 +1755,90 @@ fn a_real_same_roads_redraw_is_silent() {
         [29.00, 4458.20, 2.80],
     );
     let said = recompute_between(old, new, [131.85, 3968.41, 4.17]);
+    assert!(!said.contains(&Event::Recompute), "{said:?}");
+}
+
+#[test]
+fn a_short_same_road_approach_rejoin_is_silent() {
+    // GTA 6 c5-highway-b-s3, ROUTE lines 4335 and 4413: the replacement prepends a right-turn entry and rejoins
+    // the same road in its original direction. The next 29 points and every later maneuver are unchanged.
+    let old = reroute_fixture(
+        &[
+            [-1942.23, 378.72, 2.25],
+            [-1931.93, 379.73, 2.29],
+            [-1927.18, 380.40, 2.32],
+            [-1920.48, 381.30, 2.40],
+            [-1912.58, 381.92, 2.39],
+            [-1908.00, 382.27, 2.40],
+            [-1903.38, 382.65, 2.40],
+            [-1889.09, 383.95, 2.40],
+            [-1874.80, 385.26, 2.41],
+            [-1861.86, 386.46, 2.46],
+            [-1846.28, 387.69, 2.58],
+            [-1836.28, 388.58, 2.65],
+            [-1826.04, 387.42, 2.64],
+            [-1820.80, 378.97, 2.47],
+            [-1820.11, 373.79, 2.40],
+            [-1819.38, 368.55, 2.39],
+            [-1818.27, 362.25, 2.39],
+            [-1817.19, 356.19, 2.38],
+            [-1816.01, 350.15, 2.35],
+            [-1814.75, 345.09, 2.33],
+            [-1813.54, 339.94, 2.34],
+            [-1811.90, 334.13, 2.34],
+            [-1809.83, 326.93, 2.35],
+            [-1807.57, 319.80, 2.35],
+            [-1805.75, 315.03, 2.33],
+            [-1802.21, 305.91, 2.32],
+            [-1798.41, 296.87, 2.38],
+            [-1792.67, 285.16, 2.36],
+            [-1787.66, 274.42, 2.35],
+            [-1783.36, 266.83, 2.37],
+            [-1777.74, 257.90, 2.41],
+        ],
+        &[(12, TurnKind::Turn, Side::Right)],
+        [-1776.00, 259.20, 2.40],
+    );
+    let new = reroute_fixture(
+        &[
+            [-1941.43, 373.04, 2.22],
+            [-1941.72, 375.39, 2.14],
+            [-1937.68, 378.84, 2.19],
+            [-1931.93, 379.73, 2.29],
+            [-1927.18, 380.40, 2.32],
+            [-1920.48, 381.30, 2.40],
+            [-1912.58, 381.92, 2.39],
+            [-1908.00, 382.27, 2.40],
+            [-1903.38, 382.65, 2.40],
+            [-1889.09, 383.95, 2.40],
+            [-1874.80, 385.26, 2.41],
+            [-1861.86, 386.46, 2.46],
+            [-1846.28, 387.69, 2.58],
+            [-1836.28, 388.58, 2.65],
+            [-1826.04, 387.42, 2.64],
+            [-1820.80, 378.97, 2.47],
+            [-1820.11, 373.79, 2.40],
+            [-1819.38, 368.55, 2.39],
+            [-1818.27, 362.25, 2.39],
+            [-1817.19, 356.19, 2.38],
+            [-1816.01, 350.15, 2.35],
+            [-1814.75, 345.09, 2.33],
+            [-1813.54, 339.94, 2.34],
+            [-1811.90, 334.13, 2.34],
+            [-1809.83, 326.93, 2.35],
+            [-1807.57, 319.80, 2.35],
+            [-1805.75, 315.03, 2.33],
+            [-1802.21, 305.91, 2.32],
+            [-1798.41, 296.87, 2.38],
+            [-1792.67, 285.16, 2.36],
+            [-1787.66, 274.42, 2.35],
+            [-1783.36, 266.83, 2.37],
+            [-1777.83, 258.05, 2.41],
+        ],
+        &[(2, TurnKind::Turn, Side::Right), (14, TurnKind::Turn, Side::Right)],
+        [-1776.00, 259.20, 2.40],
+    );
+    let said = recompute_between_driving(old, new, [-1938.85, 364.52, 2.94], -120.9, 2.63);
     assert!(!said.contains(&Event::Recompute), "{said:?}");
 }
 

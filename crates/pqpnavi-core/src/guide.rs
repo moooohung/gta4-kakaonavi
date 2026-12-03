@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 pub type V3 = [f32; 3];
 
+/// A bend smaller than this keeps to the road rather than taking a new way.
 const KEEP_MIN_DEG: f32 = 25.0;
 const TURN_MIN_DEG: f32 = 60.0;
 const UTURN_MIN_DEG: f32 = 150.0;
@@ -28,6 +29,8 @@ const GAP_MS: u32 = 250;
 const SAME_DEST_M: f32 = 5.0;
 /// How far ahead a replacement route can change what the driver must do.
 const REROUTE_LOOK_M: f32 = 1_000.0;
+/// The first stretch this long establishes a replacement route's travel direction; shorter approaches are resnaps.
+const DIRECTION_SAMPLE_M: f32 = 20.0;
 /// Nodes this close along the old and new routes are the same maneuver after a redraw.
 const SAME_MANEUVER_M: f32 = 40.0;
 /// A different carriageway leaves this corridor; lanes and same-road resnaps stay inside it.
@@ -35,6 +38,7 @@ const SAME_PATH_M: f32 = 30.0;
 /// A car farther than this from its route has left the road the route follows: two 3.5 m highway lanes, so a
 /// car in any lane of a three-lane road is nearer, wherever across it the game draws the route.
 const LEFT_ROUTE_M: f32 = 7.0;
+/// A car facing back along its route is more than this far from the route's direction.
 const WRONG_WAY_DEG: f32 = 120.0;
 const WRONG_WAY_MS: u32 = 2_000;
 const WRONG_WAY_MIN_SPEED: f32 = 2.0;
@@ -1181,6 +1185,35 @@ fn segment_dist(a: V3, b: V3, p: V3) -> f32 {
     dist2d([a[0] + dx * t, a[1] + dy * t, 0.0], [p[0], p[1], 0.0])
 }
 
+/// An added turn only leads back onto the old road in the direction it already went.
+fn same_road_approach(old: &Route, new: &Route, index: usize) -> bool {
+    let Some(&next) = new.points.get(index + 2) else { return false };
+    new.points[..=index + 2].iter().all(|&p| {
+        let nearest = (0..old.points.len() - 1)
+            .min_by(|&a, &b| {
+                segment_dist(old.points[a], old.points[a + 1], p).total_cmp(&segment_dist(
+                    old.points[b],
+                    old.points[b + 1],
+                    p,
+                ))
+            })
+            .unwrap();
+        segment_dist(old.points[nearest], old.points[nearest + 1], p) < LEFT_ROUTE_M
+    }) && {
+        let nearest = (0..old.points.len() - 1)
+            .min_by(|&a, &b| {
+                segment_dist(old.points[a], old.points[a + 1], next).total_cmp(&segment_dist(
+                    old.points[b],
+                    old.points[b + 1],
+                    next,
+                ))
+            })
+            .unwrap();
+        turn_deg(delta(old.points[nearest], old.points[nearest + 1]), delta(new.points[index + 1], next)).abs()
+            < KEEP_MIN_DEG
+    }
+}
+
 /// The game rerouted the car: the replacement changes an upcoming maneuver, reverses the way it leads, or takes
 /// another carriageway. Node inserts, lane cuts and resnaps change none of those and stay silent.
 fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
@@ -1201,18 +1234,25 @@ fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
     let same = |a: &Point, b: &Point| a.event == b.event && dist2d(a.node, b.node) <= SAME_MANEUVER_M;
     let mut matched = vec![false; before.len()];
     for b in &after {
-        let Some(i) = (0..before.len()).find(|&i| !matched[i] && same(&before[i], b)) else { return true };
+        let Some(i) = (0..before.len()).find(|&i| !matched[i] && same(&before[i], b)) else {
+            if b.event != Event::UTurn && same_road_approach(old, new, b.index) {
+                continue;
+            }
+            return true;
+        };
         matched[i] = true;
     }
-    if before.len() != after.len() {
+    if matched.iter().any(|&matched| !matched) {
         return true;
     }
     let direction = |route: &Route| {
-        let end = (1..route.points.len()).find(|&i| dist2d(route.points[0], route.points[i]) >= 20.0).unwrap_or(1);
+        let end = (1..route.points.len())
+            .find(|&i| dist2d(route.points[0], route.points[i]) >= DIRECTION_SAMPLE_M)
+            .unwrap_or(1);
         delta(route.points[0], route.points[end])
     };
     let (a, b) = (direction(old), direction(new));
-    if a[0].hypot(a[1]).is_normal() && b[0].hypot(b[1]).is_normal() && a[0] * b[0] + a[1] * b[1] < -0.5 {
+    if a[0].hypot(a[1]).is_normal() && b[0].hypot(b[1]).is_normal() && turn_deg(a, b).abs() > WRONG_WAY_DEG {
         return true;
     }
     let (mut previous, mut look) = (new.points[0], 0.0);
@@ -1238,9 +1278,10 @@ fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
                 .unwrap();
             let distance = segment_dist(old.points[nearest], old.points[nearest + 1], *p);
             let (before, after) = (old.road(nearest + 1), new.road(i));
-            (distance >= SAME_PATH_M)
-                || (distance < SAME_PATH_M
-                    && (before.fast != after.fast || before.urban != after.urban || before.tunnel != after.tunnel))
+            distance >= SAME_PATH_M
+                || before.fast != after.fast
+                || before.urban != after.urban
+                || before.tunnel != after.tunnel
         })
 }
 
@@ -1260,6 +1301,7 @@ impl Key {
 /// Lower rank speaks first when several cues are due at once.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Rank {
+    Recompute,
     AtManeuver,
     Arrive,
     Announce,
@@ -1297,6 +1339,7 @@ impl Candidate {
     /// the route, then the rest. A cue waits rather than make one of a lower level late.
     fn level(&self) -> u8 {
         match self.say.event {
+            Event::Recompute => 0,
             _ if self.maneuver() => 0,
             e if structure_event(e) => 1,
             _ => 2,
@@ -1974,7 +2017,11 @@ impl Guide {
             {
                 step.dropped.push(a.say);
             } else {
-                let rank = if a.say.event == Event::Arrive { Rank::Arrive } else { Rank::Announce };
+                let rank = match a.say.event {
+                    Event::Arrive => Rank::Arrive,
+                    Event::Recompute => Rank::Recompute,
+                    _ => Rank::Announce,
+                };
                 candidates.push(Candidate::new(rank, a.say, None));
                 self.announcement = Some(a);
             }

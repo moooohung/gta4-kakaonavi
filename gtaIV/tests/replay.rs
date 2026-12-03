@@ -84,6 +84,22 @@ fn all_said(root: &Path, id: &str) -> Vec<Said> {
 }
 
 #[test]
+fn a_replacement_routes_recompute_precedes_its_already_due_turn() {
+    // Session 1796119728 run 1, ROUTE line 3357: the seven-point replacement was ready with the right turn
+    // 66 m away. The guide used to say that turn first and delay the reroute by 4.16 s.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let session = Session::parse(&std::fs::read_to_string(root.join("tests/data/session-1796119728.log")).unwrap());
+    let (said, _) = session.replay(&load(root, "snd_default_woman_kor"));
+    let after_ready: Vec<_> = said
+        .iter()
+        .filter(|s| s.run == 1 && s.time_ms >= 3_109_106)
+        .take(2)
+        .map(|s| (s.time_ms, s.say.event))
+        .collect();
+    assert_eq!(after_ready, [(3_109_122, Event::Recompute), (3_109_138, Event::TurnRight)]);
+}
+
+#[test]
 fn every_completed_run_gets_its_start_greeting() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for id in VOICES {

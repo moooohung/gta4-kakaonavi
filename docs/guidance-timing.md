@@ -31,15 +31,115 @@
   회전·유턴·진입·이탈 안내가 추가되거나 사라지거나 다른 회전으로 바뀌면 재탐색 안내를 낸다. 같은 장소(40 m
   이내)의 같은 회전은 노드를 다시 놓아도 같은 회전으로 본다. 회전이 같아도 도로 종류(고속도로·도시고속도로·터널)가
   달라지거나 경로가 반대 방향으로 뒤집히거나 옛 길의 30 m 통로를 벗어나면 다른 도로로 가는 것이다.
-- 실제 GTA 6 기록 `c3-right-turns-ds-t1`의 gt 267783은 40 m짜리 U-turn 재합류이고, `c2b-sharp-right-p1`의
-  gt 327196은 짧은 우회에 왼쪽 회전이 추가된 사례다. 둘 다 옛 선에서 30 m 이상 벗어나지 않았지만 회전이 추가되어
-  안내한다. 반대로 `rail-sr120-north-m2`의 gt 86795는 같은 도로의 첫 점을 차 쪽으로 다시 놓은 것이고,
+- 추가된 회전이 유턴이 아니고, 그 진입 전체가 옛 길의 7 m 차로 통로 안에 머무르며, 재합륙 뒤의 진행 방향이
+  옛 길과 25도 이내로 같으면 같은 길의 재그리기로 조용하다. `c5-highway-b-s3`의 gt 229321은 이 경우다.
+  반대로 `c3-right-turns-ds-t1`의 gt 267783은 유턴 재합륙이고, `c2b-sharp-right-p1`의 gt 327196은 7 m
+  통로를 벗어난 우회이므로 안내한다. `rail-sr120-north-m2`의 gt 86795는 같은 도로의 재그리기이고,
   `c5-highway-b-g1`의 gt 178264은 실제로 반대 방향의 새 경로이므로 전자는 조용하고 후자는 안내한다.
-- GTA 6 스위치 기록 121개(한 음성)에서는 이전 80회가 82회가 됐다. 59회는 같은 시각의 실제 이탈로 유지됐고,
-  7회는 더 이른 실제 이탈, 9회는 새 경로 준비 후 늦춰진 실제 이탈이다. 같은 길의 재그리기였던 5회는 사라졌고,
-  그 자리에 실제 이탈 5회와 이전에 놓친 실제 이탈 1회가 더 들렸다. 실제 이탈이 유실된 경우는 0회다.
-  GTA IV 기록 12개에서는 이전 5회 중 4회가 새 경로 준비 뒤로 늦춰졌고, 같은 경로의 계산 중이던 1회는 사라졌다.
-  새로 실제 이탈 4회가 들려 총 8회가 됐으며 유실된 실제 이탈은 없다.
+- 재탐색 안내는 새 경로의 회전 안내보다 먼저 선택된다. 경로가 준비된 틱에 이미 회전 안내가 나와도 재탐색 안내가
+  먼저 시작된다. 다만 끝까지 기다리면 늦는 회전 안내는 기존처럼 재탐색 안내를 끊을 수 있다.
+- 이전 문자의 "121개 기록, 80→82회, 9회 늦음"은 음성과 입력 파일 목록이 정해져 있지 않아 재현되지 않았다.
+  아래는 2026-12-04에 복사한 185개 GTA 6 기록을 같은 입력으로 쓴 결과다. 뽀로로와 여성 음성을 모두 적었다.
+
+| 게임 | 음성 | `fb837a7` | `8717af5` | 이번 수정 |
+| --- | --- | ---: | ---: | ---: |
+| GTA 6 | `snd_default_woman_kor` | 73 | 82 | 83 |
+| GTA 6 | `20150514-00033` | 74 | 82 | 82 |
+| GTA IV | `snd_default_woman_kor` | 5 | 8 | 8 |
+| GTA IV | `20150514-00033` | 5 | 8 | 8 |
+
+- `8717af5`에서 이번 수정으로 달라진 GTA 6 여성 음성 재탐색 82회는 같은 시각 67회, 이동 14회, 제거 1회,
+  추가 2회다. 제거된 `c5-highway-b-s3` gt 229321은 같은 길 재그리기다. 추가된
+  `c5-highway-b-p1` gt 489925와 `toll-barentine-east` gt 153046은 실제 유턴 이탈이다. 이동한 14회도 모두
+  실제 이탈을 유지한 것이며 실제 이탈이 사라진 경우는 없다. 뽀로로는 같은 시각 70회, 이동 11회, 제거 1회,
+  추가 1회이며 제거는 같은 길 재그리기이고 추가는 실제 유턴 이탈이다.
+- `fb837a7`과 비교하면 GTA 6 여성 음성은 같은 시각 36회, 이동 34회, 제거 3회, 추가 13회다. 제거된
+  `c4b-uturn-g2` gt 110388, `c4b-uturn-h2` gt 154400, `c4b-uturn-s2` gt 104476은 계산 중에 나온 거짓
+  안내다. 추가 13회는 모두 실제 이탈이며, `c4b-uturn-as1` gt 445984은 더 이른 실제 이탈
+  gt 407554로 대체됐다. 뽀로로는 같은 시각 44회, 이동 27회, 제거 3회, 추가 11회이며 제거된 세 회도 같은
+  계산 중 거짓 안내와 그 실제 이탈의 중복이다. 실제 이탈 유실은 없다.
+- GTA IV는 12개 기록에서 `fb837a7`의 5회가 8회가 됐다. `session-1796113736` gt 3302271은 실제 이탈
+  gt 3207031로 앞당겨졌고, 나머지 네 회는 새로 실제 이탈을 안내한다. `8717af5`과 비교하면 여성 음성은
+  같은 시각 5회와 이동 3회, 뽀로로는 같은 시각 7회와 이동 1회이며 제거된 실제 이탈은 없다.
+
+재현 명령은 다음과 같다. GTA 6 입력은 위에서 복사한 185개 디렉터리를 그대로 쓴다.
+
+```powershell
+$suite = 'C:\Users\Administrator\.mixdog\data\scratch\s.8bebd27669afa6ff\suite-185'
+cd E:\nabi\clones\pqpnavi-compose\gtaVI
+cargo run --release -p gta6-pqpnavi --example replay_suite -- $suite snd_default_woman_kor
+cargo run --release -p gta6-pqpnavi --example replay_suite -- $suite 20150514-00033
+cd E:\nabi\clones\pqpnavi-compose
+cargo run --release -p pqpnavi --example replay_suite -- snd_default_woman_kor
+cargo run --release -p pqpnavi --example replay_suite -- 20150514-00033
+```
+
+이전 두 커밋의 수는 같은 예제를 각 worktree에 복사해 다시 셌다. 아래 명령은 현재 저장소에서 실행한다.
+
+```powershell
+foreach ($rev in 'fb837a7', '8717af5') {
+  $dir = Join-Path 'C:\Users\Administrator\.mixdog\data\scratch\s.8bebd27669afa6ff' "reroute-$rev"
+  git worktree add --detach $dir $rev
+  $gta6Examples = Join-Path $dir 'gtaVI\crates\gta6-pqpnavi\examples'
+  $gta4Examples = Join-Path $dir 'gtaIV\examples'
+  New-Item -ItemType Directory -Path $gta6Examples, $gta4Examples -Force | Out-Null
+  Copy-Item gtaVI\crates\gta6-pqpnavi\examples\replay_suite.rs $gta6Examples
+  Copy-Item gtaIV\examples\replay_suite.rs $gta4Examples
+  Push-Location (Join-Path $dir 'gtaVI')
+  cargo run --release -p gta6-pqpnavi --example replay_suite -- $suite snd_default_woman_kor
+  cargo run --release -p gta6-pqpnavi --example replay_suite -- $suite 20150514-00033
+  Pop-Location
+  Push-Location $dir
+  cargo run --release -p pqpnavi --example replay_suite -- snd_default_woman_kor
+  cargo run --release -p pqpnavi --example replay_suite -- 20150514-00033
+  Pop-Location
+}
+```
+
+각 `RECOMPUTE` 줄의 `delay`는 그 틱의 경로 점 목록이 준비된 뒤 재탐색 안내가 시작될 때까지의 시간이다.
+현재 여성 음성에서 0보다 큰 GTA 6 지연은 다음과 같다. 단위는 ms다.
+
+```text
+c1-highway-a-run1 402813 303
+c1-highway-a-run1 523948 202
+c1-highway-a-run2 199133 606
+c5-highway-b-g1 115895 617
+c6-x339-tunnel-h1 68451 305
+c6-x339-tunnel-h1 109332 509
+c6-x339-tunnel-x1 71694 304
+rail-sr120-west2-m2 69665 911
+```
+
+현재 뽀로로 음성의 0보다 큰 GTA 6 지연은 다음과 같다. 단위는 ms다.
+
+```text
+c1-highway-a-run1 405044 606
+c1-highway-a-run1 523948 202
+c1-highway-a-run2 201370 101
+c2-city-sharp-run1 327973 2638
+c4b-uturn-as1 71653 509
+c4b-uturn-as2 73454 407
+c4b-uturn-f1 74525 607
+c4b-uturn-g2 82030 7341
+c4b-uturn-h1 80879 109
+c4b-uturn-noad-run2 77449 6786
+c4b-uturn-run3 75583 6697
+c4b-uturn-s2 67123 102
+c4b-uturn-x1 113022 511
+c5-highway-b-g1 117518 405
+c5-highway-b-p1 695611 405
+c6-x339-tunnel-h1 68552 406
+c6-x339-tunnel-h1 109332 509
+c6-x339-tunnel-x1 71795 405
+rail-sr120-west2-m2 70778 2024
+rail-sr120-west2-m2 75748 507
+```
+
+GTA IV 여성 음성 지연은 `session-1796113736` gt 3207031이 2064ms, `session-1796115291` gt 3153836이
+1392ms다. 뽀로로는 `session-1796104950` gt 24950이 3120ms, `session-1796113736` gt 3207664가
+2697ms, `session-1796115291` gt 3156060이 3616ms, `session-1796116593` gt 3147778이 3171ms,
+`session-1796222093` gt 3773478이 2082ms다. 나머지 세 회는 0ms다.
+
 - "새 경로" 안내는 출발 인사처럼 스피커가 빌 때까지 기다린다. 더 새로운 경로 변경만 이 안내를 대신한다. 전에는
   6 초 뒤 버려져서 운전자가 경로가 바뀐 것을 듣지 못했다(`be8dcb9`).
 - 게임이 경로를 바꿀 때 옛 경로의 안내가 재생 중이면, 기다릴 수 없는 새 경로의 회전 안내가 끊고 들어간다.
