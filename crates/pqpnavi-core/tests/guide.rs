@@ -1759,6 +1759,116 @@ fn a_real_same_roads_redraw_is_silent() {
 }
 
 #[test]
+fn reroute_news_that_a_turn_would_cut_waits_for_the_turn_and_is_heard_whole() {
+    // The car, beside its lane at 12 m/s, is rerouted 120 m before a junction. The new route's 8 s cue at the
+    // junction must start 108 m before it to end a second ahead, so it comes due 1 s into the 4 s news and cannot
+    // wait for its end.
+    let right = build(&[leg(0.0, 600.0), turn(-90.0, 300.0)]);
+    let left = Route { dest: right.dest, ..build(&[leg(0.0, 600.0), turn(90.0, 300.0)]) };
+    let mut y = 0.0f32;
+    let said = ride(book_ms(4_000, &[]), 56_000, |_, _| {
+        let car = [8.5, y, 0.0];
+        let shown = trimmed(if y < 480.0 { &right } else { &left }, (y / STEP_M) as usize);
+        y += 12.0 * TICK_MS as f32 / 1000.0;
+        (car, 0.0, 12.0, shown)
+    });
+    let brief: Vec<_> = said.iter().map(|(t, s)| (*t, s.event, s.at_m, s.duration_ms)).collect();
+    let news = said.iter().position(|(_, s)| s.event == Event::Recompute).unwrap_or_else(|| panic!("{brief:?}"));
+    let (at, s) = said[news];
+    assert!(said.get(news + 1).is_none_or(|(next, _)| *next >= at + s.duration_ms), "the news was cut: {said:?}");
+    let at_junction = said.iter().find(|(_, s)| s.event == Event::TurnLeft && s.at_m.is_none());
+    assert!(at_junction.is_some_and(|(t, _)| *t < 50_000 && *t + 1_000 < 600 * 1_000 / 12), "{said:?}");
+}
+
+#[test]
+fn a_replacement_around_the_block_is_a_reroute_though_the_car_is_still_on_the_old_road() {
+    // GTA 6 c3-right-turns-run1, ROUTE lines 3398 and 3401 (gt 209402): the car stood 4.7 m from its northbound
+    // route when the game replaced it with one that turns off east and comes back three turns later, 136 m longer.
+    let old = reroute_fixture(
+        &[
+            [-425.17, 1351.28, 2.08],
+            [-422.67, 1367.15, 2.11],
+            [-420.12, 1383.00, 1.90],
+            [-415.66, 1400.50, 1.88],
+            [-413.37, 1408.86, 1.86],
+            [-411.72, 1415.09, 1.85],
+            [-410.15, 1421.34, 1.86],
+            [-407.35, 1432.58, 1.88],
+            [-405.54, 1439.39, 1.89],
+            [-400.28, 1458.07, 1.91],
+            [-399.15, 1461.60, 1.89],
+            [-396.74, 1468.58, 1.89],
+            [-394.96, 1473.95, 1.94],
+            [-392.39, 1480.95, 1.90],
+            [-387.09, 1494.14, 2.06],
+            [-381.23, 1507.09, 2.05],
+            [-377.88, 1514.23, 1.93],
+            [-373.83, 1523.00, 1.90],
+            [-369.26, 1531.70, 1.90],
+            [-364.77, 1540.44, 1.87],
+            [-362.58, 1545.50, 1.85],
+            [-360.95, 1549.58, 1.83],
+            [-359.42, 1553.71, 1.81],
+            [-353.22, 1563.14, 1.76],
+            [-345.68, 1571.69, 1.65],
+            [-341.84, 1577.10, 1.56],
+            [-338.27, 1583.20, 1.40],
+            [-334.65, 1589.42, 1.49],
+            [-331.02, 1595.64, 1.57],
+            [-322.17, 1613.19, 1.51],
+            [-313.50, 1630.84, 1.44],
+        ],
+        &[],
+        [-7.60, 2301.20, 2.00],
+    );
+    let new = reroute_fixture(
+        &[
+            [-430.95, 1363.17, 2.07],
+            [-411.25, 1364.85, 1.88],
+            [-395.26, 1360.63, 1.81],
+            [-385.32, 1358.01, 1.77],
+            [-375.40, 1355.37, 1.58],
+            [-365.54, 1352.63, 1.46],
+            [-354.67, 1349.47, 1.41],
+            [-342.54, 1349.76, 1.47],
+            [-336.07, 1360.03, 1.54],
+            [-332.94, 1371.55, 1.51],
+            [-330.47, 1381.06, 1.63],
+            [-328.89, 1387.17, 1.68],
+            [-327.60, 1391.61, 1.71],
+            [-326.32, 1396.01, 1.78],
+            [-323.81, 1405.45, 1.89],
+            [-321.80, 1413.13, 1.90],
+            [-319.79, 1420.78, 1.90],
+            [-318.04, 1427.16, 1.89],
+            [-316.28, 1433.55, 1.88],
+            [-313.91, 1442.68, 1.91],
+            [-311.53, 1451.80, 1.95],
+            [-311.97, 1466.47, 2.02],
+            [-324.04, 1474.68, 1.84],
+            [-325.56, 1475.14, 1.86],
+            [-331.03, 1476.69, 1.86],
+            [-336.52, 1478.27, 1.92],
+            [-341.38, 1479.73, 1.92],
+            [-349.03, 1482.21, 1.93],
+            [-356.60, 1484.85, 1.90],
+            [-363.39, 1487.26, 1.88],
+            [-372.70, 1490.87, 1.91],
+            [-381.51, 1496.81, 2.04],
+            [-381.23, 1507.09, 2.05],
+            [-377.88, 1514.23, 1.93],
+            [-373.83, 1523.00, 1.90],
+            [-369.26, 1531.70, 1.90],
+            [-364.77, 1540.44, 1.87],
+        ],
+        &[(7, TurnKind::Turn, Side::Left), (21, TurnKind::Turn, Side::Left), (31, TurnKind::Turn, Side::Right)],
+        [-7.60, 2301.20, 2.00],
+    );
+    let said = recompute_between_driving(old, new, [-418.86, 1361.20, 2.46], -43.9, 1.54);
+    assert!(said.contains(&Event::Recompute), "{said:?}");
+}
+
+#[test]
 fn a_short_same_road_approach_rejoin_is_silent() {
     // GTA 6 c5-highway-b-s3, ROUTE lines 4335 and 4413: the replacement prepends a right-turn entry and rejoins
     // the same road in its original direction. The next 29 points and every later maneuver are unchanged.

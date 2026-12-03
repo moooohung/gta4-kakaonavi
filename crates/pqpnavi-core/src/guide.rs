@@ -1177,7 +1177,9 @@ fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
 }
 
 /// Where a point lies against a route: the nearest place on it.
+#[derive(Clone, Copy)]
 struct Placed {
+    seg: usize,
     off_m: f32,
     along_m: f32,
     /// The point lies beyond the route's last point, where the route says nothing about the road.
@@ -1186,10 +1188,11 @@ struct Placed {
     rise_m: f32,
 }
 
-fn place(points: &[V3], cum: &[f32], p: V3) -> Placed {
+/// The nearest place to `p` on the route from segment `from` on.
+fn place(points: &[V3], cum: &[f32], from: usize, p: V3) -> Placed {
     let last = points.len() - 2;
-    let mut best = Placed { off_m: f32::INFINITY, along_m: 0.0, past_end: false, rise_m: 0.0 };
-    for j in 0..=last {
+    let mut best = Placed { seg: from, off_m: f32::INFINITY, along_m: 0.0, past_end: false, rise_m: 0.0 };
+    for j in from..=last {
         let (a, ab, ap) = (points[j], delta(points[j], points[j + 1]), delta(points[j], p));
         let len2 = ab[0] * ab[0] + ab[1] * ab[1];
         let t = if len2 > 0.0 { ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
@@ -1197,6 +1200,7 @@ fn place(points: &[V3], cum: &[f32], p: V3) -> Placed {
         let off_m = dist2d(q, p);
         if off_m < best.off_m {
             best = Placed {
+                seg: j,
                 off_m,
                 along_m: cum[j] + t * len2.sqrt(),
                 past_end: j == last && t >= 1.0,
@@ -1207,33 +1211,46 @@ fn place(points: &[V3], cum: &[f32], p: V3) -> Placed {
     best
 }
 
-/// The game rerouted the car that left route `old`: `new` does not lead it on along the old route's road. A
-/// replacement that starts beside the car on that road, drops passed nodes, adds nodes or snaps back from a lane
-/// or the wrong side joins the old road and follows it on, so it is silent. One that first leads the car over
-/// other ground, turns it around, never takes the old road onward, or leaves it again ahead, is a reroute.
+/// The game rerouted the car: `new` does not lead it on along route `old`'s road. A replacement that starts beside
+/// the car on that road, drops passed nodes, adds nodes or snaps back from a lane or the wrong side joins the old
+/// road and follows it on, so it is silent. One that first leads the car over other ground, turns it around, never
+/// takes the old road onward, or leaves it again ahead, is a reroute, also where the car at `pos` is still on the
+/// old road, as just past a turn it missed.
 fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
     if old.points.len() < 2 || new.points.len() < 2 || old.points == new.points {
         return false;
     }
     let cum = cumulative(&old.points);
-    if progress(&old.points, &cum, pos).off_m <= LEFT_ROUTE_M {
-        return false;
-    }
-    let placed: Vec<Placed> = new
-        .points
-        .iter()
-        .zip(cumulative(&new.points))
-        .take_while(|&(_, c)| c <= REROUTE_LOOK_M)
-        .map(|(&p, _)| place(&old.points, &cum, p))
-        .collect();
+    let ahead = cumulative(&new.points).into_iter().take_while(|&c| c <= REROUTE_LOOK_M).count();
+    let placed: Vec<Placed> = new.points[..ahead].iter().map(|&p| place(&old.points, &cum, 0, p)).collect();
     let on = |p: &Placed| p.off_m < SAME_ROAD_M && p.rise_m < LEVEL_M;
-    let forward = |w: &[Placed]| on(&w[1]) && w[1].along_m >= w[0].along_m;
-    let Some(join) = placed.windows(2).position(|w| on(&w[0]) && forward(w) && w[1].along_m > w[0].along_m) else {
+    let Some(join) = placed.windows(2).position(|w| on(&w[0]) && on(&w[1]) && w[1].along_m > w[0].along_m) else {
         return true;
     };
-    placed[..join].iter().any(|p| !on(p))
-        || maneuvers(new, |_| true).iter().any(|m| m.event == Event::UTurn && m.index <= join)
-        || placed[join..].windows(2).take_while(|w| !w[1].past_end).any(|w| !forward(w))
+    // The route's first point is where the game puts the car: on a node that may lie off the road the car is on, or
+    // on the car itself, wherever beside the road it stands.
+    let start_on_road = on(&placed[0]) || on(&place(&old.points, &cum, 0, pos));
+    let approach_left_road = !start_on_road || placed[..join].iter().skip(1).any(|p| !on(p));
+    // A U-turn at the first point is the one the car is already making.
+    let turned_around =
+        maneuvers(new, |_| true).iter().any(|m| m.event == Event::UTurn && (1..=join).contains(&m.index));
+    if approach_left_road || turned_around {
+        return true;
+    }
+    // Followed from the join on, so a stretch of the old route that passes the same place again is not mistaken
+    // for it.
+    let mut at = placed[join];
+    for &p in &new.points[join + 1..ahead] {
+        let next = place(&old.points, &cum, at.seg, p);
+        if next.past_end {
+            break;
+        }
+        if !on(&next) || next.along_m < at.along_m {
+            return true;
+        }
+        at = next;
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -2035,7 +2052,9 @@ impl Guide {
                     | Rank::ContextDistance
                     | Rank::Continue
                     | Rank::Destination
-                    | Rank::Notice => true,
+                    | Rank::Notice
+                    // The news of a new route is heard whole: it waits for a turn that would cut it.
+                    | Rank::Recompute => true,
                     // A maneuver cue cuts an announcement short when it comes due; a structure's cue cannot.
                     Rank::Announce => l > 0,
                     _ => false,
