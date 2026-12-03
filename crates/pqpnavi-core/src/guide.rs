@@ -26,9 +26,11 @@ const ARRIVE_ON_CLEAR_M: f32 = 80.0;
 const ANNOUNCE_STALE_MS: u32 = 6_000;
 const GAP_MS: u32 = 250;
 const SAME_DEST_M: f32 = 5.0;
-const SAME_NODE_M: f32 = 1.0;
-/// A reroute changes the path near the car, so only the route's first points are compared.
-const REROUTE_WINDOW: usize = 8;
+/// A reroute changes the path near the car, so only the route's first 500 m are compared.
+const REROUTE_LOOK_M: f32 = 500.0;
+/// Redrawing nodes on the same carriageway, including a car cutting across to the other side, is not a new
+/// path. A route taking another road leaves this corridor.
+const SAME_PATH_M: f32 = 30.0;
 /// A car farther than this from its route has left the road the route follows: two 3.5 m highway lanes, so a
 /// car in any lane of a three-lane road is nearer, wherever across it the game draws the route.
 const LEFT_ROUTE_M: f32 = 7.0;
@@ -1169,12 +1171,31 @@ fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
     best
 }
 
-/// The game rerouted the car at `pos`: it had left route `old`, and `new` takes another path near it. A game
-/// also moves a route's first points as the car drives along it, which is no reroute.
+/// The distance from `p` to the segment `a`-`b`.
+fn segment_dist(a: V3, b: V3, p: V3) -> f32 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let (px, py) = (p[0] - a[0], p[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { ((px * dx + py * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    dist2d([a[0] + dx * t, a[1] + dy * t, 0.0], [p[0], p[1], 0.0])
+}
+
+/// The game rerouted the car at `pos`: it had left route `old`, and `new` takes another path near it. The game
+/// also redraws a route with more nodes, or snaps it back from a lane or the wrong side, without changing its
+/// path; comparing segments rather than individual nodes keeps those redraws silent.
 fn rerouted(old: &[V3], new: &[V3], pos: V3) -> bool {
-    !old.is_empty()
-        && progress(old, &cumulative(old), pos).off_m > LEFT_ROUTE_M
-        && new.iter().skip(1).take(REROUTE_WINDOW).any(|p| !old.iter().any(|o| dist2d(*o, *p) < SAME_NODE_M))
+    !old.is_empty() && new.len() >= 2 && progress(old, &cumulative(old), pos).off_m > LEFT_ROUTE_M && {
+        let (mut previous, mut look) = (new[0], 0.0);
+        new.iter()
+            .skip(1)
+            .take_while(|p| {
+                let ahead = look < REROUTE_LOOK_M;
+                look += dist2d(previous, **p);
+                previous = **p;
+                ahead
+            })
+            .any(|p| old.windows(2).all(|segment| segment_dist(segment[0], segment[1], *p) >= SAME_PATH_M))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

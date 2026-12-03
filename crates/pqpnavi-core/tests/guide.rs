@@ -1609,6 +1609,84 @@ fn a_heading_misread_for_under_2_s_does_not_move_a_turn_cue() {
 }
 
 #[test]
+fn a_route_redrawn_with_more_nodes_on_the_same_road_is_no_reroute() {
+    // GTA 6 c5-highway-b-g1, gt 178264: the car was 24.6 m off the old line, and the game inserted nodes
+    // along that same line. The old node-distance test called this a departure.
+    let pos = [-440.47, 605.48, 12.97];
+    let old_points = vec![
+        [-464.79, 608.95, 12.73],
+        [-470.93, 614.52, 12.77],
+        [-481.31, 614.08, 13.12],
+        [-491.52, 613.79, 13.54],
+        [-503.75, 613.10, 14.22],
+        [-518.79, 612.14, 15.14],
+        [-534.79, 611.30, 16.12],
+        [-554.50, 610.28, 17.51],
+        [-568.02, 609.85, 18.47],
+        [-583.17, 609.34, 19.44],
+        [-593.45, 609.06, 19.97],
+        [-603.70, 608.83, 20.39],
+        [-615.03, 608.74, 20.62],
+        [-626.35, 608.62, 20.71],
+        [-637.12, 608.32, 20.82],
+        [-648.56, 608.03, 20.77],
+        [-658.48, 607.65, 20.62],
+        [-671.97, 606.82, 20.29],
+        [-686.96, 605.49, 20.09],
+        [-701.00, 605.00, 20.00],
+        [-411.37, 605.29, 11.81],
+        [-392.09, 604.08, 11.55],
+        [-381.31, 603.19, 11.52],
+        [-369.88, 601.75, 11.55],
+        [-358.96, 599.69, 11.64],
+        [-345.93, 596.34, 11.67],
+        [-336.71, 593.86, 11.69],
+    ];
+    let old = Route {
+        points: old_points.clone(),
+        roads: vec![RoadPoint::default(); old_points.len()],
+        dest: [-1_000.0, 500.0, 0.0],
+        ..Route::default()
+    };
+    let mut guide = Guide::new(book(&[]), limits());
+    let mut said = Vec::new();
+    for (i, t) in (0..10_000).step_by(TICK_MS as usize).enumerate() {
+        let shown = if i < 50 {
+            old.clone()
+        } else {
+            Route {
+                points: vec![
+                    [-449.92, 604.87, 12.56],
+                    [-437.97, 605.21, 12.34],
+                    [-425.98, 605.42, 12.08],
+                    [-411.37, 605.29, 11.81],
+                    [-392.09, 604.08, 11.55],
+                    [-381.31, 603.19, 11.52],
+                    [-369.88, 601.75, 11.55],
+                    [-358.96, 599.69, 11.64],
+                    [-345.93, 596.34, 11.67],
+                    [-336.71, 593.86, 11.69],
+                ],
+                roads: vec![RoadPoint::default(); 10],
+                ..old.clone()
+            }
+        };
+        let snap = Snapshot {
+            time_ms: 1_000 + t as u32,
+            driving: true,
+            pos,
+            heading_deg: 0.0,
+            speed: 0.0,
+            route: RouteState::Ready(shown),
+            weather: Weather::Clear,
+            limit: SpeedLimit::City,
+        };
+        said.extend(guide.step(&snap).say.map(|s| s.event));
+    }
+    assert!(!said.contains(&Event::Recompute), "{said:?}");
+}
+
+#[test]
 fn a_route_the_game_moves_onto_the_next_lane_is_no_reroute() {
     // From a GTA 6 run: on a highway the game moved the route's first points 2 to 3 m and the guide said
     // "경로를 재탐색합니다" with the car still on it.
@@ -1645,7 +1723,7 @@ fn a_turn_announced_before_a_detour_is_announced_again_after_the_reroute() {
     let route = build(&[leg(0.0, 400.0), turn(90.0, 60.0), turn(0.0, 300.0)]);
     let back = 17;
     let mut detour = trimmed(&route, back);
-    detour.points.splice(0..0, [[15.0, 330.0, 0.0], [7.0, 335.0, 0.0]]);
+    detour.points.splice(0..0, [[50.0, 330.0, 0.0], [45.0, 335.0, 0.0]]);
     detour.roads.splice(0..0, [RoadPoint::default(); 2]);
     let mut guide = Guide::new(book(&[]), limits());
     let mut said = Vec::new();
@@ -1653,7 +1731,7 @@ fn a_turn_announced_before_a_detour_is_announced_again_after_the_reroute() {
     for t in (0..60_000).step_by(TICK_MS as usize) {
         let off = (30_000..33_000).contains(&t);
         let (pos, shown) = match off {
-            true => ([15.0, 330.0, 0.0], detour.clone()),
+            true => ([50.0, 330.0, 0.0], detour.clone()),
             false => ([0.0, along, 0.0], trimmed(&route, (along / STEP_M) as usize)),
         };
         let snap = Snapshot {
@@ -1713,9 +1791,9 @@ fn a_turn_cue_is_not_repeated_when_the_game_recalculates_the_same_road() {
 }
 
 #[test]
-fn one_departure_from_the_route_gets_one_reroute_cue() {
-    // From a GTA 6 run: the car stood 12 m off its route while the game first moved the route's first points
-    // toward it and then calculated a new one, and "경로를 재탐색합니다" came for each.
+fn resnapping_a_standing_car_to_lanes_or_the_wrong_side_is_not_a_departure() {
+    // From a GTA 6 run: the car stood off its route while the game moved the first points toward it and then
+    // snapped the route back onto the same road. Neither redraw changes where the route leads.
     let route = build(&[leg(0.0, 1_000.0), turn(90.0, 300.0)]);
     let beside = |x: f32| {
         let mut r = route.clone();
@@ -1754,9 +1832,7 @@ fn one_departure_from_the_route_gets_one_reroute_cue() {
         said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
         along += speed * TICK_MS as f32 / 1000.0;
     }
-    let reroutes: Vec<u32> = said.iter().filter(|s| s.1 == Event::Recompute).map(|s| s.0).collect();
-    assert_eq!(reroutes.len(), 2, "{said:?}");
-    assert!(reroutes[0] < 22_000 && reroutes[1] >= 34_000, "{said:?}");
+    assert!(!said.iter().any(|s| s.1 == Event::Recompute), "{said:?}");
 }
 
 #[test]
@@ -1792,7 +1868,7 @@ fn a_turn_cue_cuts_a_long_recompute_cue() {
     // From a GTA 6 run: a 9.9 s recompute cue played to its end while three left-turn cues went late.
     let route = build(&[leg(0.0, 120.0), turn(90.0, 300.0)]);
     let mut aside = route.clone();
-    aside.points[..route.points.len() - 1].iter_mut().for_each(|p| p[0] += 10.0);
+    aside.points[..route.points.len() - 1].iter_mut().for_each(|p| p[0] += 30.0);
     let mut voice = book(&[]);
     voice.insert(phrase::RECOMPUTE, 9_900);
     let mut guide = Guide::new(voice, limits());
