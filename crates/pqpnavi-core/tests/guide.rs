@@ -1781,6 +1781,43 @@ fn reroute_news_that_a_turn_would_cut_waits_for_the_turn_and_is_heard_whole() {
 }
 
 #[test]
+fn redrawing_a_bridge_beside_itself_is_silent_though_the_route_later_passes_beneath_it() {
+    // c1-highway-a-run1 gt 533580: the game moved a route 4 m sideways on its own road; the route's later stretch
+    // ran 1 m from the new points but 20 m below them, and was taken for their road.
+    let bridge: Vec<V3> = (0..=15).map(|i| [i as f32 * 20.0, 0.0, 20.0]).collect();
+    let below: Vec<V3> =
+        [[300.0, -60.0, 8.0]].into_iter().chain((0..=16).map(|i| [300.0 - i as f32 * 20.0, 5.0, 0.0])).collect();
+    let old = reroute_fixture(&[bridge.clone(), below.clone()].concat(), &[], [-30.0, 5.0, 0.0]);
+    let moved: Vec<V3> = bridge.iter().map(|p| [p[0], p[1] + 4.0, p[2]]).collect();
+    let new = reroute_fixture(&[moved, below].concat(), &[], [-30.0, 5.0, 0.0]);
+    let said = recompute_between_driving(old, new, [40.0, 2.0, 20.5], -90.0, 12.0);
+    assert!(!said.contains(&Event::Recompute), "{said:?}");
+}
+
+#[test]
+fn reroute_news_waits_for_the_wrong_way_warning_already_counting() {
+    // c4b-uturn-h1 gt 80879: the car had driven against its route for a while when a new route came; the news
+    // started and the U-turn warning cut it 0.9 s in. Here the car turns round at 8.5 s, once the speaker is free,
+    // and the route changes at 9 s, a second and a half before the warning comes due.
+    let north = build(&[leg(0.0, 1_000.0), turn(-90.0, 200.0)]);
+    let rerouted = Route { dest: north.dest, ..build(&[leg(0.0, 1_000.0), turn(90.0, 200.0)]) };
+    let mut y = 200.0f32;
+    let said = ride(book_ms(4_000, &[]), 24_000, |t, _| {
+        let car = [0.0, y, 0.0];
+        let shown = trimmed(if t < 9_000 { &north } else { &rerouted }, (y / STEP_M) as usize);
+        let heading = if t < 8_500 { 0.0 } else { 180.0 };
+        y += if t < 8_500 { 0.8 } else { -0.8 };
+        (car, heading, 8.0, shown)
+    });
+    // The warning, the more urgent, takes the waiting news's place.
+    let brief: Vec<_> = said.iter().map(|(t, s)| (*t, s.event, s.duration_ms)).collect();
+    for (i, (at, s)) in said.iter().enumerate().filter(|(_, (_, s))| s.event == Event::Recompute) {
+        assert!(said.get(i + 1).is_none_or(|(next, _)| *next >= at + s.duration_ms), "the news was cut: {brief:?}");
+    }
+    assert!(said.iter().any(|(t, s)| s.event == Event::UTurn && *t < 11_000), "{brief:?}");
+}
+
+#[test]
 fn a_replacement_around_the_block_is_a_reroute_though_the_car_is_still_on_the_old_road() {
     // GTA 6 c3-right-turns-run1, ROUTE lines 3398 and 3401 (gt 209402): the car stood 4.7 m from its northbound
     // route when the game replaced it with one that turns off east and comes back three turns later, 136 m longer.

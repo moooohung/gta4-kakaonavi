@@ -4,7 +4,7 @@
 use crate::map::RouteMap;
 use crate::mem::{self, Image};
 use crate::offsets::gps as o;
-use pqpnavi_core::guide::{GivenTurn, RoadPoint, Route, RouteState, Side, Toll, TurnKind, V3, dist2d};
+use pqpnavi_core::guide::{GivenTurn, RoadPoint, Route, RouteState, Side, Toll, TurnKind, V3, dist2d, nearest_segment};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// One GPS slot as read from memory or a log.
@@ -112,11 +112,7 @@ pub fn route_state(slot: Option<&Slot>, roads: &[RoadPoint], map: &RouteMap, pos
     }
     let mut points = s.points.clone();
     let mut roads: Vec<RoadPoint> = (0..points.len()).map(|i| roads.get(i).copied().unwrap_or_default()).collect();
-    let nearest = (0..points.len() - 1)
-        .min_by(|&a, &b| {
-            segment_dist(points[a], points[a + 1], pos).total_cmp(&segment_dist(points[b], points[b + 1], pos))
-        })
-        .unwrap_or(0);
+    let nearest = nearest_segment(&points, pos);
     let RouteMap { given, lanes, zones, crossings, tolls, rails, rings } = map.from_point(nearest);
     let turns = s.turns.as_ref().filter(|t| !t.is_empty()).map(|t| {
         let mut turns: Vec<GivenTurn> = t.iter().filter_map(|t| t.given(nearest)).collect();
@@ -294,6 +290,27 @@ mod tests {
             assert_eq!(r.points, forward[1..]);
             assert_eq!(r.roads.iter().map(|r| r.lanes).collect::<Vec<_>>(), [1, 2, 3]);
         }
+    }
+
+    #[test]
+    fn a_car_on_a_bridge_is_placed_on_the_bridge_not_on_the_route_below_it() {
+        // c5-highway-b-h1 gt 325343: on an elevated stretch the car lay nearer, across, to the route's later stretch
+        // 13 m below; trimming to it left a 54 m route for a frame, which read as a reroute.
+        let points = [
+            [0.0, 0.0, 12.0],
+            [100.0, 0.0, 12.0],
+            [200.0, 0.0, 12.0],
+            [300.0, 0.0, 12.0],
+            [300.0, -60.0, 2.0],
+            [150.0, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [-100.0, 3.0, 0.0],
+        ];
+        let s = slot(&points, [-110.0, 3.0, 0.0]);
+        let RouteState::Ready(r) = route_state(Some(&s), &[], &RouteMap::default(), [120.0, 2.5, 12.5]) else {
+            panic!("not ready")
+        };
+        assert_eq!(r.points[0], points[1]);
     }
 
     #[test]

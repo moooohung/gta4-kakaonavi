@@ -1184,31 +1184,32 @@ struct Placed {
     along_m: f32,
     /// The point lies beyond the route's last point, where the route says nothing about the road.
     past_end: bool,
-    /// The height between the point and the route there.
-    rise_m: f32,
 }
 
-/// The nearest place to `p` on the route from segment `from` on.
-fn place(points: &[V3], cum: &[f32], from: usize, p: V3) -> Placed {
+/// The nearest place to `p` on the route from segment `from` on; with `same_level`, only where the route passes at
+/// `p`'s height, so a road above or below is never taken for it (infinitely far where none does).
+fn place(points: &[V3], cum: &[f32], from: usize, p: V3, same_level: bool) -> Placed {
     let last = points.len() - 2;
-    let mut best = Placed { seg: from, off_m: f32::INFINITY, along_m: 0.0, past_end: false, rise_m: 0.0 };
+    let mut best = Placed { seg: from, off_m: f32::INFINITY, along_m: 0.0, past_end: false };
     for j in from..=last {
         let (a, ab, ap) = (points[j], delta(points[j], points[j + 1]), delta(points[j], p));
         let len2 = ab[0] * ab[0] + ab[1] * ab[1];
         let t = if len2 > 0.0 { ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
         let q = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + (points[j + 1][2] - a[2]) * t];
         let off_m = dist2d(q, p);
-        if off_m < best.off_m {
-            best = Placed {
-                seg: j,
-                off_m,
-                along_m: cum[j] + t * len2.sqrt(),
-                past_end: j == last && t >= 1.0,
-                rise_m: (q[2] - p[2]).abs(),
-            };
+        if off_m < best.off_m && (!same_level || (q[2] - p[2]).abs() < LEVEL_M) {
+            best = Placed { seg: j, off_m, along_m: cum[j] + t * len2.sqrt(), past_end: j == last && t >= 1.0 };
         }
     }
     best
+}
+
+/// The segment of a route of at least two `points` nearest `pos` on its level; the nearest of all where none passes
+/// at that height, as under a car in the air.
+pub fn nearest_segment(points: &[V3], pos: V3) -> usize {
+    let cum = cumulative(points);
+    let level = place(points, &cum, 0, pos, true);
+    if level.off_m.is_finite() { level.seg } else { place(points, &cum, 0, pos, false).seg }
 }
 
 /// The game rerouted the car: `new` does not lead it on along route `old`'s road. A replacement that starts beside
@@ -1222,14 +1223,14 @@ fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
     }
     let cum = cumulative(&old.points);
     let ahead = cumulative(&new.points).into_iter().take_while(|&c| c <= REROUTE_LOOK_M).count();
-    let placed: Vec<Placed> = new.points[..ahead].iter().map(|&p| place(&old.points, &cum, 0, p)).collect();
-    let on = |p: &Placed| p.off_m < SAME_ROAD_M && p.rise_m < LEVEL_M;
+    let placed: Vec<Placed> = new.points[..ahead].iter().map(|&p| place(&old.points, &cum, 0, p, true)).collect();
+    let on = |p: &Placed| p.off_m < SAME_ROAD_M;
     let Some(join) = placed.windows(2).position(|w| on(&w[0]) && on(&w[1]) && w[1].along_m > w[0].along_m) else {
         return true;
     };
     // The route's first point is where the game puts the car: on a node that may lie off the road the car is on, or
     // on the car itself, wherever beside the road it stands.
-    let start_on_road = on(&placed[0]) || on(&place(&old.points, &cum, 0, pos));
+    let start_on_road = on(&placed[0]) || on(&place(&old.points, &cum, 0, pos, true));
     let approach_left_road = !start_on_road || placed[..join].iter().skip(1).any(|p| !on(p));
     // A U-turn at the first point is the one the car is already making.
     let turned_around =
@@ -1241,7 +1242,7 @@ fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
     // for it.
     let mut at = placed[join];
     for &p in &new.points[join + 1..ahead] {
-        let next = place(&old.points, &cum, at.seg, p);
+        let next = place(&old.points, &cum, at.seg, p, true);
         if next.past_end {
             break;
         }
@@ -1786,9 +1787,12 @@ impl Guide {
         let wrong_way = against && s.speed > WRONG_WAY_MIN_SPEED && on_route;
         if wrong_way && !self.arrived {
             let since = *self.wrong_way_since.get_or_insert(now);
-            if !self.wrong_way_said && now.wrapping_sub(since) >= WRONG_WAY_MS {
+            let held_ms = now.wrapping_sub(since);
+            if !self.wrong_way_said && held_ms >= WRONG_WAY_MS {
                 self.wrong_way_said = true;
                 self.announce(Event::UTurn, now);
+            } else if !self.wrong_way_said {
+                self.cues_in_m.push((0, s.speed * (WRONG_WAY_MS - held_ms) as f32 / 1000.0));
             }
         } else {
             self.wrong_way_since = None;
