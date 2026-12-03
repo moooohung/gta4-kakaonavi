@@ -17,7 +17,7 @@
   하지 않는다. `PqpNavi-test.bat` 은 엔진을 주지 않으면 Mandy 로 돌고, `foxhound`·`leila` 는 거절한다
   (`restore` 는 두 엔진이 남긴 파일도 되돌린다).
 - 시험은 GTA IV 나 이 게임 폴더의 GTA 6 엔진(Foxhound, Mandy 의 `leonida.exe` 와 Smooth Motion 용
-  `leonida_sm.exe`, Leila 와 그 호스트) 중 하나라도 돌고 있으면, 잠금을 쥔 채 끝날 때까지 기다린다. 앞선 실행이
+  `leonida_sm.exe`, Leila 와 그 호스트, Darner 의 `darner.exe`) 중 하나라도 돌고 있으면, 잠금을 쥔 채 끝날 때까지 기다린다. 앞선 실행이
   되돌리지 못한 파일과 저장을 되돌리는 것도 이 기다림 뒤에 한다.
 
 ### 시험 상태 창 (`1022cdb`)

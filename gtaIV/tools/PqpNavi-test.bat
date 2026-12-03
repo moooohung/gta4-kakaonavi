@@ -24,7 +24,7 @@ set "FILES=commandline.txt plugins\GTAIV.EFLC.FusionFix.cfg plugins\PqpNavi.ini 
 set "FILES=%FILES% AdvancedHookInit.log KoreanPatch.log ScriptHook.log plugins\AdvancedHookInit.log plugins\ScriptHookDotNet.log"
 set "FILES=%FILES% plugins\AudioMap.ini plugins\GTA_IV_DualSense.ini"
 set "REMIX=d3d9.dll a_gta4-rtx.asi update\1__remix_fixes.img update\1__remix_light_tweaks.img"
-set "ENGINES=leonida.exe leonida_sm.exe victory.exe Foxhound.exe Leila.exe game_scarlett_master.exe"
+set "ENGINES=leonida.exe leonida_sm.exe victory.exe Foxhound.exe Leila.exe darner.exe game_scarlett_master.exe"
 set "LAUNCHER=%~dp0pqpnavi-test-launch.exe"
 
 rem One test run on this PC at a time, of either game: the lock file stays open for writing while a run lasts, from

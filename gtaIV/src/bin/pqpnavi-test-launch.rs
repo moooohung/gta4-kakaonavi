@@ -61,9 +61,17 @@ fn engine_running() -> io::Result<Option<String>> {
     checked(unsafe { Process32FirstW(list.0, &mut entry) } != 0, "read first process")?;
     loop {
         let image = name(&entry.szExeFile);
-        if ["leonida.exe", "leonida_sm.exe", "victory.exe", "Foxhound.exe", "Leila.exe", "game_scarlett_master.exe"]
-            .iter()
-            .any(|p| image.eq_ignore_ascii_case(p))
+        if [
+            "leonida.exe",
+            "leonida_sm.exe",
+            "victory.exe",
+            "Foxhound.exe",
+            "Leila.exe",
+            "darner.exe",
+            "game_scarlett_master.exe",
+        ]
+        .iter()
+        .any(|p| image.eq_ignore_ascii_case(p))
         {
             return Ok(Some(image));
         }
