@@ -886,6 +886,13 @@ fn mapped_routes() -> Vec<Mapped> {
         // not cross.
         Mapped { rails: vec![[33.10, 4182.15]], ..at("nodes-rail-junction.tsv", 0x028b_0b22, 0x0115_0b5d) },
         at("nodes-rail-junction.tsv", 0x028b_0b22, 0x0282_0b22),
+        // SR-27 over a railway the road graph draws no track of (none within 182 m), at (-2535.45, 3884.31): the
+        // node the game flags, a crossing model 1.5 m from it.
+        Mapped { rails: vec![[-2535.45, 3884.31]], ..at("nodes-rail-undrawn.tsv", 0x0174_0b1c, 0x0196_0b1d) },
+        // A street 16 m west of a track at its level for 160 m, then through the junction at (-1550.8, 458.8),
+        // flagged a level crossing for the street east of it over the track, and on north with the track 8 m to
+        // 12 m east of it: no link of the route meets a track link.
+        at("nodes-rail-alongside.tsv", 0x036b_097a, 0x000b_09b6),
     ]
 }
 
@@ -1079,6 +1086,83 @@ fn a_route_over_the_track_round_the_corner_of_the_sr120_junction_crosses_it_wher
         "{rails:?} from {:?}",
         matched.iter().map(|n| n.as_ref().map(|n| n.addr)).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn a_route_round_the_far_corner_of_the_sr120_junction_crosses_no_track_there() {
+    // The route the game drew in the Mandy run rail-sr120-north-m2: west along the road north-east of the junction
+    // at (74.0, 4189.1) and round its corner to the north, the corner cut 32 m from the junction's node, so the
+    // node runs break either side of it. The track the junction is flagged for runs 40 m and more west of the route.
+    let points: Vec<V3> = vec![
+        [144.73, 4196.00, 3.62],
+        [144.32, 4197.28, 3.64],
+        [138.52, 4209.56, 3.79],
+        [126.39, 4212.82, 3.56],
+        [120.63, 4210.67, 3.44],
+        [114.80, 4208.63, 3.28],
+        [108.77, 4207.45, 3.22],
+        [95.72, 4211.94, 3.26],
+        [86.88, 4222.36, 3.28],
+        [83.70, 4233.15, 3.32],
+        [80.53, 4243.94, 3.36],
+        [76.85, 4257.51, 3.43],
+        [73.91, 4269.02, 3.50],
+        [70.98, 4280.53, 3.56],
+    ];
+    let mut g = graph("nodes-rail-junction.tsv");
+    let matched = roads::match_route(&mut g, &points);
+    let map = map::read(&points, &matched, &mut g);
+    assert!(
+        map.rails.is_empty(),
+        "{:?} from {:?}",
+        map.rails,
+        matched.iter().map(|n| n.as_ref().map(|n| n.addr)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn the_turns_just_before_and_after_a_roundabout_are_said_and_only_those_round_its_ring_are_its_cue() {
+    // A right turn at the junction (-1988.2, -2543.2), the roundabout at (-1938, -2531) entered from the west 54 m on
+    // and left by its third exit to the north, then a left turn at the junction (-1969.6, -2454.6) 73 m after it.
+    let mut g = graph("nodes-roundabout-turns.tsv");
+    let mut nodes = gps_route(&g, 0x0147_0812, 0x0035_084e);
+    for (from, to) in [(0x0035_084e, 0x0082_084e), (0x0082_084e, 0x015b_084e)] {
+        nodes.extend(gps_route(&g, from, to).into_iter().skip(1));
+    }
+    let points: Vec<V3> = nodes.iter().map(|n| n.pos).collect();
+    let matched: Vec<Option<Node>> = nodes.iter().cloned().map(Some).collect();
+    let map = map::read(&points, &matched, &mut g);
+    let at = |addr| points[index_of(&nodes, addr)];
+    let listed = |addr, maneuver, side| GameTurn { index: index_of(&nodes, addr) as u32 - 1, flag: 2, maneuver, side };
+    // The ring's turns as the game lists the oval's in the Mandy run rbt-oval: left past an exit, left past a road
+    // in, right out.
+    let turns = vec![
+        listed(0x002d_084e, 2, 1),
+        listed(0x0044_084e, 2, 2),
+        listed(0x0072_084e, 2, 2),
+        listed(0x0082_084e, 4, 1),
+        listed(0x0157_084e, 2, 2),
+    ];
+    let entry = index_of(&nodes, 0x004a_084e);
+    let ring: Vec<V3> = (entry + 1..=index_of(&nodes, 0x0082_084e)).map(|i| points[i]).collect();
+    let on_ring = |p: V3| ring.iter().any(|&q| dist2d(p, q) <= 1.0);
+    let (_, r) = turned_drive(&nodes, &map, Some(turns), Weather::Clear, 15.0);
+    let cues: Vec<_> = r.said.iter().chain(&r.dropped).map(|(_, s)| s).collect();
+    // Each named in a cue of its own or as the next maneuver of the one before, the roundabout too close after the
+    // right turn for a cue of its own.
+    let said = |event, node| {
+        r.said.iter().any(|(_, s)| {
+            (s.event == event && s.node == Some(node)) || s.then.is_some_and(|t| t.event == event && t.node == node)
+        })
+    };
+    assert!(said(Event::TurnRight, at(0x002d_084e)), "{cues:?}");
+    assert!(said(Event::Roundabout, at(0x004a_084e)), "{cues:?}");
+    assert!(said(Event::TurnLeft, at(0x0157_084e)), "{cues:?}");
+    for s in &cues {
+        let at_entry = |p: V3, event| dist2d(p, at(0x004a_084e)) > 1.0 || event == Event::Roundabout;
+        assert!(s.node.is_none_or(|p| !on_ring(p) && at_entry(p, s.event)), "{s:?}");
+        assert!(s.then.is_none_or(|t| !on_ring(t.node) && at_entry(t.node, t.event)), "{s:?}");
+    }
 }
 
 #[test]

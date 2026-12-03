@@ -26,6 +26,9 @@ const RAMP_LOOK_M: f32 = 120.0;
 /// More than half the longest link in `nodes*.bin` (50.9 m), so a link crossing a stretch of road has an end
 /// this near it.
 const LINK_REACH_M: f32 = 30.0;
+/// Every road node flagged a level crossing of a railway the road graph draws has a track node within 41.5 m (the
+/// SR-120 junction `00C20B5E`); those of railways it does not draw have none within 142 m.
+const RAIL_FLAG_REACH_M: f32 = 50.0;
 /// How far along each road out of a fork its tunnel, overpass or underpass is looked for, up to its next junction.
 const FORK_LOOK_M: f32 = 300.0;
 /// Both roads out of a fork bend less than the guide's turn from the road in.
@@ -290,7 +293,8 @@ pub fn read(points: &[V3], nodes: &[Option<Node>], g: &mut impl Graph) -> RouteM
 /// Where the route along `runs` crosses a railway at its level. The game flags a node at each end of a link that
 /// crosses a track (`NODE_RAIL_CROSSING`), up to 42 m from the track where the node is a junction: along the route
 /// either side of each flagged node, the first place it crosses a track link at its height, or the flagged node
-/// itself where no track node lies near (a railway the road graph does not draw). A route through a flagged
+/// itself where no track node lies within `RAIL_FLAG_REACH_M` of it (a railway the road graph does not draw). A
+/// route through a flagged
 /// junction that crosses no track there gets none. A flagged junction whose corner the GPS cuts too far from it for
 /// a point to match it lies between two runs, each end linked to it.
 fn level_crossings(points: &[V3], runs: &[Vec<Step>], g: &mut impl Graph) -> Vec<Landmark> {
@@ -319,12 +323,11 @@ fn level_crossings(points: &[V3], runs: &[Vec<Step>], g: &mut impl Graph) -> Vec
     }
     let mut out = Vec::new();
     for (from, to, point, node) in around {
-        let (mut tracks, mut first): (bool, Option<(usize, f32, V3)>) = (false, None);
+        let mut first: Option<(usize, f32, V3)> = None;
         for (seg, w) in points[from..=to].windows(2).enumerate().map(|(i, w)| (from + i, w)) {
             let (a, b) = (w[0], w[1]);
             let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0];
             for n in g.near(mid, dist2d(a, b) / 2.0 + LINK_REACH_M).into_iter().filter(|n| n.class == p::RAIL_CLASS) {
-                tracks = true;
                 for l in &n.links {
                     let Some(m) = g.node(l.to).filter(|m| m.class == p::RAIL_CLASS) else { continue };
                     let Some((t, u)) = intersect(a, b, n.pos, m.pos) else { continue };
@@ -342,7 +345,11 @@ fn level_crossings(points: &[V3], runs: &[Vec<Step>], g: &mut impl Graph) -> Vec
         }
         match first {
             Some((seg, _, at)) => out.push(Landmark { seg, at }),
-            None if !tracks && point + 1 < points.len() => out.push(Landmark { seg: point, at: node }),
+            None if point + 1 < points.len()
+                && !g.near(node, RAIL_FLAG_REACH_M).iter().any(|n| n.class == p::RAIL_CLASS) =>
+            {
+                out.push(Landmark { seg: point, at: node })
+            }
             None => {}
         }
     }
