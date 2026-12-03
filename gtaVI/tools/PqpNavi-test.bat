@@ -346,6 +346,7 @@ if /i "%MODE%"=="collect" (
     if /i "%ENGINE%"=="darner" (
         set "DARNER_HOME=%ENGINE_DIR%"
         set "DARNER_CACHE_DIR=%COLLECT_CACHE_DIR%"
+        pwsh -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $path = Join-Path $env:ENGINE_DIR 'darner-settings.txt'; $lines = @(if (Test-Path -LiteralPath $path) { [IO.File]::ReadAllLines($path) -notmatch '^\s*DARNER_CONTROLS\s*=' }); [IO.File]::WriteAllLines($path, [string[]]($lines + 'DARNER_CONTROLS=gamepad'))" || goto apply_failed
     )
     call :collect_snapshot before
     call :collect_start_watch || goto apply_failed
