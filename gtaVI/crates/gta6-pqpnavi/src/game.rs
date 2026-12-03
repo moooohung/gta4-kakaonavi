@@ -93,8 +93,8 @@ fn launch(token: Option<&str>, pending: Option<&str>) -> Launch {
 /// trace of every tick, the voices folder, the test pad that gets past the first screen, and when after the
 /// player appears it makes its probe moves, or takes the car over into the game's Auto Drive whenever the user
 /// leaves it idle (autodrive.rs); the game's own turn data logged raw; a course driven through the game's
-/// script commands (course.rs); and when after the player is first seen in a car the pad pauses the game for 8 s,
-/// even while a course holds the pad off.
+/// script commands (course.rs); a teleport-first pipeline sweep; and when after the player is first seen in a car
+/// the pad pauses the game for 8 s, even while a course holds the pad off.
 struct TestIni {
     probe_every_ms: Option<u32>,
     clock_scan: bool,
@@ -106,6 +106,7 @@ struct TestIni {
     autodrive: bool,
     turns: bool,
     course: Option<Course>,
+    pipeline: Option<course::Pipeline>,
 }
 
 impl TestIni {
@@ -120,12 +121,27 @@ impl TestIni {
         autodrive: false,
         turns: false,
         course: None,
+        pipeline: None,
     };
 
     fn load(path: &Path) -> TestIni {
         let Ok(text) = std::fs::read_to_string(path) else { return TestIni::OFF };
         let get = |key: &str| {
             text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()))
+        };
+        let (pipeline, course) = match course::Pipeline::parse(&text) {
+            Ok(Some(pipeline)) => (Some(pipeline), None),
+            Ok(None) => (
+                None,
+                Course::parse(get).unwrap_or_else(|e| {
+                    log!("COURSE not run: {e}");
+                    None
+                }),
+            ),
+            Err(e) => {
+                course::pipeline_config_failed(&e);
+                (None, None)
+            }
         };
         TestIni {
             probe_every_ms: Some(get("probe_every_ms").and_then(|v| v.parse().ok()).unwrap_or(5_000)),
@@ -137,10 +153,8 @@ impl TestIni {
             pause_after_ms: get("pause_after_ms").and_then(|v| v.parse().ok()),
             autodrive: get("autodrive") == Some("1"),
             turns: get("turns") == Some("1"),
-            course: Course::parse(get).unwrap_or_else(|e| {
-                log!("COURSE not run: {e}");
-                None
-            }),
+            course,
+            pipeline,
         }
     }
 }
@@ -194,7 +208,14 @@ pub fn run(module: usize) {
     };
     let mut drive = AutoDrive::default();
     let mut turns = test.turns.then(probe::TurnLog::default);
-    let mut course = test.course.filter(|_| course::install(&img));
+    let mut course = test.course;
+    let mut pipeline = test.pipeline;
+    if (course.is_some() || pipeline.is_some()) && !course::install(&img) {
+        if pipeline.take().is_some() {
+            course::pipeline_not_started("native hook install failed");
+        }
+        course = None;
+    }
     let mut saves = (launched == Launch::Test).then(autosave::Watch::default);
     let (mut pause_after, mut pause_from) = (test.pause_after_ms, None::<u32>);
     while !STOP.load(Ordering::Relaxed) {
@@ -238,6 +259,9 @@ pub fn run(module: usize) {
             if let Some(c) = course.take() {
                 course::start(img.clone(), c, &STOP);
             }
+            if let Some(p) = pipeline.take() {
+                course::start_pipeline(img.clone(), p, &STOP);
+            }
             navi.get_or_insert_with(|| {
                 Navi::start(&img, &dir.join("PqpNavi.ini"), &voices, test.trace, launched == Launch::Test)
             })
@@ -245,12 +269,22 @@ pub fn run(module: usize) {
         }));
         if r.is_err() {
             log!("worker panicked; PqpNavi disabled");
+            pipeline_panicked(&mut pipeline);
             testpad::set(None);
             gps::unmute();
             return;
         }
     }
+    if pipeline.is_some() {
+        course::pipeline_not_started("game stopped before the player loaded");
+    }
     gps::unmute();
+}
+
+fn pipeline_panicked(pipeline: &mut Option<course::Pipeline>) {
+    if pipeline.take().is_some() {
+        course::pipeline_not_started("worker panicked before the pipeline started");
+    }
 }
 
 /// Whether the test pad must hold nothing in `phase`. A course (course.rs) owns the player from the moment its hook
@@ -693,6 +727,23 @@ mod tests {
             assert!(!pad_gated(phase, false), "no course, yet the pad is held off");
         }
         assert!(!pad_gated(first_screen, true), "the first screen could never be passed with a course set");
+    }
+
+    #[test]
+    fn a_worker_panic_reports_only_a_pipeline_that_has_not_started() {
+        let mut pending = Some(course::Pipeline {
+            stops: vec![course::PipelineStop {
+                pos: [1.0, 2.0, 3.0],
+                heading: 90.0,
+                render_dwell: Duration::ZERO,
+                weather: None,
+            }],
+            stream_dwell: Duration::ZERO,
+        });
+        pipeline_panicked(&mut pending);
+        assert!(pending.is_none());
+        pipeline_panicked(&mut pending);
+        assert!(pending.is_none());
     }
 
     #[test]

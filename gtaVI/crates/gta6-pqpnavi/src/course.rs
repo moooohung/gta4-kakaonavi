@@ -23,6 +23,7 @@ use crate::roads;
 use crate::world::{self, Node, Player, Vehicle};
 use pqpnavi_core::guide::{RoadPoint, V3, Weather, cumulative, dist2d};
 use pqpnavi_core::log;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1217,6 +1218,411 @@ fn drive(img: &Image, clock: &Clock, who: (ScriptRef, ScriptRef, u32), from: V3,
     course_passes(arrived, &off, no_route, guidance.pass())
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PipelineStop {
+    pub pos: V3,
+    pub heading: f32,
+    pub render_dwell: Duration,
+    pub weather: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pipeline {
+    pub stops: Vec<PipelineStop>,
+    pub stream_dwell: Duration,
+}
+
+fn pipeline_seconds(text: &str, what: &str) -> Result<Duration, String> {
+    let value =
+        finite(text).filter(|v| *v >= 0.0).ok_or_else(|| format!("{what}={text}: not finite seconds at least 0"))?;
+    Duration::try_from_secs_f32(value).map_err(|_| format!("{what}={text}: seconds are too large"))
+}
+
+fn pipeline_stop(text: &str) -> Result<PipelineStop, String> {
+    let fields: Vec<&str> = text.split(',').map(str::trim).collect();
+    if !(5..=6).contains(&fields.len()) {
+        return Err(format!("pipeline_stop={text}: expected x,y,z,heading,seconds[,weather]"));
+    }
+    let [x, y, z, heading] = numbers::<4>(&fields[..4].join(","))
+        .ok_or_else(|| format!("pipeline_stop={text}: not finite x,y,z,heading"))?;
+    let render_dwell = pipeline_seconds(fields[4], "pipeline_stop seconds")?;
+    let weather = match fields.get(5) {
+        None => None,
+        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => Some((*v).to_owned()),
+        Some(v) => return Err(format!("pipeline_stop={text}: weather {v} is not a weather type name")),
+    };
+    Ok(PipelineStop { pos: [x, y, z], heading, render_dwell, weather })
+}
+
+impl Pipeline {
+    /// The repeated `pipeline_stop=x,y,z,heading,seconds[,weather]` playlist in `PqpNavi.test.ini`.
+    /// `pipeline_stream_seconds` sets the dwell before each stop's render dwell and defaults to the course's
+    /// verified five seconds. None when the ini has no pipeline keys.
+    pub fn parse(text: &str) -> Result<Option<Pipeline>, String> {
+        let mut stream_dwell = None;
+        let mut stops = Vec::new();
+        let mut requested = false;
+        for (line, text) in text.lines().enumerate() {
+            let Some((key, value)) = text.split_once('=') else { continue };
+            let key = key.trim();
+            if key.eq_ignore_ascii_case("pipeline_stream_seconds") {
+                requested = true;
+                if stream_dwell.is_some() {
+                    return Err(format!("line {}: pipeline_stream_seconds is set more than once", line + 1));
+                }
+                stream_dwell = Some(pipeline_seconds(value.trim(), "pipeline_stream_seconds")?);
+            } else if key.eq_ignore_ascii_case("pipeline_stop") {
+                requested = true;
+                stops.push(pipeline_stop(value.trim()).map_err(|e| format!("line {}: {e}", line + 1))?);
+            }
+        }
+        if !requested {
+            return Ok(None);
+        }
+        if stops.is_empty() {
+            return Err("pipeline needs at least one pipeline_stop".to_owned());
+        }
+        Ok(Some(Pipeline { stops, stream_dwell: stream_dwell.unwrap_or(STREAM_AFTER_TELEPORT) }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PipelineAction {
+    Teleport { index: usize, pos: V3, heading: f32 },
+    InitialPlacement { index: usize, pos: V3, heading: f32 },
+    Weather { index: usize, name: String },
+    StreamDwell { index: usize, pos: V3, duration: Duration },
+    RenderDwell { index: usize, pos: V3, duration: Duration },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PipelineStage {
+    Teleport,
+    InitialPlacement,
+    Weather,
+    Stream,
+    Render,
+}
+
+struct PipelineSequence {
+    pending: VecDeque<PipelineStop>,
+    index: usize,
+    stage: PipelineStage,
+    stream_dwell: Duration,
+}
+
+impl PipelineSequence {
+    fn new(pipeline: Pipeline) -> Self {
+        Self {
+            pending: pipeline.stops.into(),
+            index: 0,
+            stage: PipelineStage::Teleport,
+            stream_dwell: pipeline.stream_dwell,
+        }
+    }
+}
+
+impl Iterator for PipelineSequence {
+    type Item = PipelineAction;
+
+    fn next(&mut self) -> Option<PipelineAction> {
+        loop {
+            let stop = self.pending.front()?;
+            let index = self.index;
+            let action = match self.stage {
+                PipelineStage::Teleport => {
+                    self.stage = if index == 0 { PipelineStage::InitialPlacement } else { PipelineStage::Weather };
+                    PipelineAction::Teleport { index, pos: stop.pos, heading: stop.heading }
+                }
+                PipelineStage::InitialPlacement => {
+                    self.stage = PipelineStage::Weather;
+                    PipelineAction::InitialPlacement { index, pos: stop.pos, heading: stop.heading }
+                }
+                PipelineStage::Weather => {
+                    self.stage = PipelineStage::Stream;
+                    match &stop.weather {
+                        Some(name) => PipelineAction::Weather { index, name: name.clone() },
+                        None => continue,
+                    }
+                }
+                PipelineStage::Stream => {
+                    self.stage = PipelineStage::Render;
+                    PipelineAction::StreamDwell { index, pos: stop.pos, duration: self.stream_dwell }
+                }
+                PipelineStage::Render => {
+                    let action = PipelineAction::RenderDwell { index, pos: stop.pos, duration: stop.render_dwell };
+                    self.pending.pop_front();
+                    self.index += 1;
+                    self.stage = PipelineStage::Teleport;
+                    action
+                }
+            };
+            return Some(action);
+        }
+    }
+}
+
+const DWELL_TICK: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DwellTick {
+    Active,
+    Paused,
+    Unreadable,
+    Done,
+}
+
+#[derive(Clone, Debug)]
+struct Dwell {
+    active: Duration,
+    paused: Duration,
+    last: Instant,
+    pause: Option<world::Pause>,
+    requested: Duration,
+}
+
+impl Dwell {
+    fn new(duration: Duration) -> Self {
+        Self { active: Duration::ZERO, paused: Duration::ZERO, last: Instant::now(), pause: None, requested: duration }
+    }
+
+    fn tick(&mut self, pause: Option<world::Pause>, now: Instant) -> DwellTick {
+        if self.requested.is_zero() {
+            return DwellTick::Done;
+        }
+        let step = now.saturating_duration_since(self.last);
+        self.last = now;
+        let previous = std::mem::replace(&mut self.pause, pause);
+        let Some(pause) = pause else { return DwellTick::Unreadable };
+        match previous {
+            None => {}
+            Some(previous) if previous.paused() => self.paused = self.paused.saturating_add(step),
+            Some(_) => self.active = self.active.saturating_add(step),
+        }
+        if self.active >= self.requested {
+            DwellTick::Done
+        } else if pause.paused() {
+            DwellTick::Paused
+        } else {
+            DwellTick::Active
+        }
+    }
+}
+
+fn pipeline_dwell(
+    img: &Image,
+    clock: &Clock,
+    index: usize,
+    target: V3,
+    duration: Duration,
+) -> Result<Duration, String> {
+    let mut dwell = Dwell::new(duration);
+    let mut now = Instant::now();
+    loop {
+        if !pipeline_player_at_stop(img, index, target)? {
+            return Err(format!("stop {}: the player left the intended stop during dwell", index + 1));
+        }
+        match dwell.tick(world::pause(img), now) {
+            DwellTick::Done => return Ok(dwell.paused),
+            DwellTick::Unreadable => return Err("the game's pause state cannot be read".to_owned()),
+            DwellTick::Active | DwellTick::Paused => {}
+        }
+        if !clock.sleep(DWELL_TICK) {
+            return Err("the game is stopping".to_owned());
+        }
+        now = Instant::now();
+    }
+}
+
+fn pipeline_player_at_stop(img: &Image, index: usize, target: V3) -> Result<bool, String> {
+    pipeline_stop_position(index, target, world::player(img).map(|player| (player.pos, player.vehicle.is_some())))
+}
+
+fn pipeline_stop_position(index: usize, target: V3, player: Option<(V3, bool)>) -> Result<bool, String> {
+    match player {
+        Some((_, true)) => Err(format!("stop {}: the player entered a vehicle during dwell", index + 1)),
+        Some((pos, false)) => Ok(dist3d(pos, target) <= NEAR_M),
+        None => Err(format!("stop {}: the player cannot be read during dwell", index + 1)),
+    }
+}
+
+fn pipeline_weather_active(name: &str, weather: Option<world::Weather>) -> bool {
+    let hash = probe::joaat(name);
+    weather.is_some_and(|w| w.prev == hash && w.next == hash && w.lerp == 1.0)
+}
+
+fn pipeline_teleport(
+    img: &Image,
+    clock: &Clock,
+    ped: ScriptRef,
+    index: usize,
+    pos: V3,
+    heading: f32,
+    from: V3,
+) -> Result<(), String> {
+    clock.job("teleport", move |t| t.set_entity_coords(ped, pos, heading)).map_err(|e| e.to_string())?;
+    if !check_teleport(img, clock, from, pos, true) {
+        return Err(format!("stop {}: teleport was not verified", index + 1));
+    }
+    match world::player(img) {
+        Some(player) if player.vehicle.is_none() => Ok(()),
+        Some(_) => Err(format!("stop {}: the player is still in a vehicle", index + 1)),
+        None => Err(format!("stop {}: the player cannot be read after the teleport", index + 1)),
+    }
+}
+
+fn pipeline_weather(img: &Image, clock: &Clock, name: &str) -> Result<(), String> {
+    let hash = probe::joaat(name);
+    if pipeline_weather_active(name, world::weather(img)) {
+        log!("PIPELINE {} weather {name} already active", clock.at());
+        return Ok(());
+    }
+    let hashes = clock
+        .job("weather", move |t| {
+            t.set_weather_type_persist(hash);
+            t.weather_type_hashes()
+        })
+        .map_err(|e| e.to_string())?;
+    if hashes != [hash; 2] {
+        return Err(format!("weather {name} was not selected; hashes [{hashes:08X?}]"));
+    }
+    let Some((weather, after)) =
+        clock.wait_for(WEATHER_WITHIN, || world::weather(img).filter(|w| w.prev == hash && w.next == hash))
+    else {
+        return Err(format!("weather {name} was not verified within {} s", WEATHER_WITHIN.as_secs()));
+    };
+    log!(
+        "PIPELINE {} weather verified: {name} ({hash:08X}) after {} ms; lerp {:.3}, rain level {:.3}",
+        clock.at(),
+        after.as_millis(),
+        weather.lerp,
+        weather.rain_level
+    );
+    Ok(())
+}
+
+fn pipeline_release_weather(clock: &Clock) {
+    match natives::run(|t| t.clear_weather_type_persist(), JOB_TIMEOUT) {
+        Ok(()) => log!("PIPELINE {} called: CLEAR_WEATHER_TYPE_PERSIST", clock.at()),
+        Err(e) => log!("PIPELINE {} weather release failed: {e}", clock.at()),
+    }
+}
+
+fn run_pipeline(img: &Image, pipeline: Pipeline, clock: &Clock, completed: &mut usize) -> Result<(), String> {
+    let total = pipeline.stops.len();
+    let player = world::player(img).ok_or_else(|| "no player; pipeline not run".to_owned())?;
+    if player.vehicle.is_some() {
+        return Err("the player is in a vehicle; pipeline samples on foot".to_owned());
+    }
+    let loaded = player.pos;
+    log!("PIPELINE {} start: stops={total}, stream dwell {:?}", clock.at(), pipeline.stream_dwell);
+    let when = format!("{} before the pipeline", clock.at());
+    if !autosave::confirmed_off(&when, clock.job("autosave", autosave::turn_off(img.clone()))) {
+        return Err("autosave is not confirmed off".to_owned());
+    }
+    let ped = clock.job("player", |t| t.local_player_ped()).map_err(|e| e.to_string())?;
+    if ped == ScriptRef::default() {
+        return Err("GET_PLAYER_PED(local) returned no reference".to_owned());
+    }
+
+    let mut weather_used = false;
+    let result = (|| {
+        for action in PipelineSequence::new(pipeline) {
+            match action {
+                PipelineAction::Teleport { index, pos, heading } => {
+                    let from = world::player(img).ok_or_else(|| "the player cannot be read".to_owned())?.pos;
+                    log!(
+                        "PIPELINE {} stop {}/{} teleport: {} heading {heading:.0}, from {}",
+                        clock.at(),
+                        index + 1,
+                        total,
+                        v3(pos),
+                        v3(from)
+                    );
+                    pipeline_teleport(img, clock, ped, index, pos, heading, from)?;
+                }
+                PipelineAction::InitialPlacement { index, pos, heading } => {
+                    if let Some(at) = placement(img, clock, loaded, pos) {
+                        pipeline_teleport(img, clock, ped, index, pos, heading, at)?;
+                    }
+                }
+                PipelineAction::Weather { index, name } => {
+                    weather_used = true;
+                    pipeline_weather(img, clock, &name).map_err(|e| format!("stop {}: {e}", index + 1))?;
+                }
+                PipelineAction::StreamDwell { index, pos, duration } => {
+                    let paused = pipeline_dwell(img, clock, index, pos, duration)?;
+                    let pos = world::player(img).ok_or_else(|| "the player cannot be read".to_owned())?.pos;
+                    let nodes = world::region_at(pos)
+                        .and_then(|region| world::region_nodes(img, region))
+                        .map_or(0, |(_, count)| count);
+                    log!(
+                        "PIPELINE {} stop {}/{} stream dwell elapsed; paused {paused:?}; region_nodes={nodes}",
+                        clock.at(),
+                        index + 1,
+                        total
+                    );
+                }
+                PipelineAction::RenderDwell { index, pos, duration } => {
+                    let paused = pipeline_dwell(img, clock, index, pos, duration)?;
+                    *completed += 1;
+                    log!(
+                        "PIPELINE {} stop {}/{} complete: render dwell elapsed; paused {paused:?}; render=unobserved",
+                        clock.at(),
+                        index + 1,
+                        total
+                    );
+                }
+            }
+        }
+        Ok(())
+    })();
+    if weather_used {
+        pipeline_release_weather(clock);
+    }
+    result
+}
+
+pub fn pipeline_config_failed(error: &str) {
+    log!("PIPELINE SWEEP complete: FAIL stops=0/0 reason=config {error} render=unobserved");
+}
+
+pub fn pipeline_not_started(reason: &str) {
+    log!("PIPELINE SWEEP complete: FAIL stops=0/0 reason={reason} render=unobserved");
+}
+
+/// Runs one teleport-first playlist in the loaded session. The course native hook, autosave checks and initial
+/// placement guard are shared with normal course mode. No action in the sequence drives or spawns a vehicle.
+pub fn start_pipeline(img: Image, pipeline: Pipeline, stop: &'static AtomicBool) {
+    let total = pipeline.stops.len();
+    let worker = std::thread::Builder::new().spawn(move || {
+        let clock = Clock { start: Instant::now(), stop };
+        let mut completed = 0;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let when = format!("{} session loaded", clock.at());
+            if !autosave::confirmed_off(&when, clock.job("autosave", autosave::turn_off(img.clone()))) {
+                return Err("autosave is not confirmed off at session load".to_owned());
+            }
+            if !clock.sleep(START_AFTER.saturating_sub(clock.start.elapsed())) {
+                return Err("the game is stopping before the sweep".to_owned());
+            }
+            run_pipeline(&img, pipeline, &clock, &mut completed)
+        }));
+        match result {
+            Ok(Ok(())) => log!("PIPELINE SWEEP complete: PASS stops={completed}/{total} render=unobserved"),
+            Ok(Err(error)) => {
+                log!("PIPELINE SWEEP complete: FAIL stops={completed}/{total} reason={error} render=unobserved")
+            }
+            Err(_) => {
+                log!("PIPELINE SWEEP complete: FAIL stops={completed}/{total} reason=worker panicked render=unobserved")
+            }
+        }
+    });
+    if let Err(error) = worker {
+        pipeline_not_started(&format!("could not start sweep worker: {error}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1448,5 +1854,154 @@ mod tests {
         let (pos, heading) = beside(&car);
         assert_eq!(pos, [10.0 - BESIDE_CAR_M, 20.0, 3.5]);
         assert_eq!(heading, 0.0);
+    }
+
+    #[test]
+    fn the_pipeline_playlist_keeps_repeated_stops_in_ini_order() {
+        assert_eq!(Pipeline::parse("teleport=1,2,3"), Ok(None));
+        let pipeline =
+            Pipeline::parse("pipeline_stream_seconds=1.5\npipeline_stop=1,2,3,90,4\npipeline_stop=5,6,7,180,0,RAIN")
+                .unwrap()
+                .unwrap();
+        assert_eq!(pipeline.stream_dwell, Duration::from_millis(1_500));
+        assert_eq!(
+            pipeline.stops,
+            vec![
+                PipelineStop {
+                    pos: [1.0, 2.0, 3.0],
+                    heading: 90.0,
+                    render_dwell: Duration::from_secs(4),
+                    weather: None,
+                },
+                PipelineStop {
+                    pos: [5.0, 6.0, 7.0],
+                    heading: 180.0,
+                    render_dwell: Duration::ZERO,
+                    weather: Some("RAIN".to_owned()),
+                },
+            ]
+        );
+        assert_eq!(Pipeline::parse("pipeline_stop=1,2,3,4,5").unwrap().unwrap().stream_dwell, STREAM_AFTER_TELEPORT);
+    }
+
+    #[test]
+    fn the_pipeline_rejects_an_empty_or_malformed_playlist() {
+        for ini in [
+            "pipeline_stream_seconds=1",
+            "pipeline_stop=1,2,3,4",
+            "pipeline_stop=1,2,3,4,5,RAIN,extra",
+            "pipeline_stop=1,NaN,3,4,5",
+            "pipeline_stop=1,2,inf,4,5",
+            "pipeline_stop=1,2,3,NaN,5",
+            "pipeline_stop=1,2,3,4,-1",
+            "pipeline_stop=1,2,3,4,inf",
+            "pipeline_stop=1,2,3,4,NaN",
+            "pipeline_stop=1,2,3,4,5,",
+            "pipeline_stop=1,2,3,4,5,heavy rain",
+            "pipeline_stream_seconds=-1\npipeline_stop=1,2,3,4,5",
+            "pipeline_stream_seconds=1\npipeline_stream_seconds=2\npipeline_stop=1,2,3,4,5",
+        ] {
+            assert!(Pipeline::parse(ini).is_err(), "accepted: {ini:?}");
+        }
+    }
+
+    #[test]
+    fn the_pipeline_sequence_teleports_settles_weather_then_dwells_without_driving() {
+        let pipeline = Pipeline {
+            stops: vec![
+                PipelineStop {
+                    pos: [1.0, 2.0, 3.0],
+                    heading: 90.0,
+                    render_dwell: Duration::from_secs(4),
+                    weather: Some("RAIN".to_owned()),
+                },
+                PipelineStop {
+                    pos: [5.0, 6.0, 7.0],
+                    heading: 180.0,
+                    render_dwell: Duration::from_secs(6),
+                    weather: None,
+                },
+            ],
+            stream_dwell: Duration::from_secs(2),
+        };
+        assert_eq!(
+            PipelineSequence::new(pipeline).collect::<Vec<_>>(),
+            vec![
+                PipelineAction::Teleport { index: 0, pos: [1.0, 2.0, 3.0], heading: 90.0 },
+                PipelineAction::InitialPlacement { index: 0, pos: [1.0, 2.0, 3.0], heading: 90.0 },
+                PipelineAction::Weather { index: 0, name: "RAIN".to_owned() },
+                PipelineAction::StreamDwell { index: 0, pos: [1.0, 2.0, 3.0], duration: Duration::from_secs(2) },
+                PipelineAction::RenderDwell { index: 0, pos: [1.0, 2.0, 3.0], duration: Duration::from_secs(4) },
+                PipelineAction::Teleport { index: 1, pos: [5.0, 6.0, 7.0], heading: 180.0 },
+                PipelineAction::StreamDwell { index: 1, pos: [5.0, 6.0, 7.0], duration: Duration::from_secs(2) },
+                PipelineAction::RenderDwell { index: 1, pos: [5.0, 6.0, 7.0], duration: Duration::from_secs(6) },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_pipeline_accepts_the_collectors_case_insensitive_keys_and_repeated_profiles() {
+        let pipeline =
+            Pipeline::parse("PiPeLiNe_StReAm_SeCoNdS=0\nPIPELINE_STOP=1,2,3,90,4,RAIN\npipeline_stop=1,2,3,90,4,RAIN")
+                .unwrap()
+                .unwrap();
+        assert_eq!(pipeline.stream_dwell, Duration::ZERO);
+        assert_eq!(pipeline.stops.len(), 2);
+        assert_eq!(pipeline.stops[0], pipeline.stops[1]);
+        assert!(
+            Pipeline::parse("PIPELINE_STREAM_SECONDS=1\npipeline_stream_seconds=2\npipeline_stop=1,2,3,4,5").is_err()
+        );
+    }
+
+    #[test]
+    fn the_pipeline_accepts_an_already_active_weather_profile() {
+        let name = "RAIN";
+        let hash = probe::joaat(name);
+        let weather = world::Weather { prev: hash, next: hash, lerp: 1.0, entries: [[0.0; 2]; 2], rain_level: 0.5 };
+        assert!(pipeline_weather_active(name, Some(weather)));
+        assert!(!pipeline_weather_active(name, Some(world::Weather { lerp: 0.5, ..weather })));
+        assert!(!pipeline_weather_active(name, Some(world::Weather { next: 0, ..weather })));
+        assert!(!pipeline_weather_active(name, None));
+    }
+
+    #[test]
+    fn pipeline_dwell_counts_elapsed_active_time_without_crediting_its_first_sample() {
+        let active = world::Pause { timer: [0, 0], requests: 0 };
+        let paused = world::Pause { timer: [1, 0], requests: 0 };
+        let start = Instant::now();
+        let mut dwell = Dwell::new(Duration::from_millis(250));
+        assert_eq!(dwell.tick(Some(active), start), DwellTick::Active);
+        assert_eq!(dwell.active, Duration::ZERO);
+        assert_eq!(dwell.tick(Some(active), start + Duration::from_millis(100)), DwellTick::Active);
+        assert_eq!(dwell.active, Duration::from_millis(100));
+        assert_eq!(dwell.tick(Some(paused), start + Duration::from_millis(200)), DwellTick::Paused);
+        assert_eq!(dwell.tick(Some(active), start + Duration::from_millis(300)), DwellTick::Active);
+        assert_eq!(dwell.active, Duration::from_millis(200));
+        assert_eq!(dwell.paused, Duration::from_millis(100));
+        assert_eq!(dwell.tick(None, start + Duration::from_millis(400)), DwellTick::Unreadable);
+        assert_eq!(dwell.tick(Some(active), start + Duration::from_millis(450)), DwellTick::Active);
+        assert_eq!(dwell.tick(Some(active), start + Duration::from_millis(499)), DwellTick::Active);
+        assert_eq!(dwell.tick(Some(active), start + Duration::from_millis(500)), DwellTick::Done);
+        assert_eq!(Dwell::new(Duration::ZERO).tick(None, start), DwellTick::Done);
+    }
+
+    #[test]
+    fn pipeline_dwell_fails_when_the_player_leaves_or_cannot_be_read() {
+        let target = [1.0, 2.0, 3.0];
+        assert!(pipeline_stop_position(0, target, Some(([1.0, 2.0, 3.0], false))).unwrap());
+        assert!(pipeline_stop_position(0, target, Some(([1.0 + NEAR_M, 2.0, 3.0], false))).unwrap());
+        assert!(!pipeline_stop_position(0, target, Some(([1.0 + NEAR_M + 0.1, 2.0, 3.0], false))).unwrap());
+        assert!(pipeline_stop_position(0, target, Some((target, true))).is_err());
+        assert!(pipeline_stop_position(0, target, None).is_err());
+    }
+
+    #[test]
+    fn pipeline_dwell_does_not_complete_on_an_unreadable_final_sample() {
+        let active = world::Pause { timer: [0, 0], requests: 0 };
+        let start = Instant::now();
+        let duration = Duration::from_millis(100);
+        let mut dwell = Dwell::new(duration);
+        assert_eq!(dwell.tick(Some(active), start), DwellTick::Active);
+        assert_eq!(dwell.tick(None, start + duration), DwellTick::Unreadable);
     }
 }
