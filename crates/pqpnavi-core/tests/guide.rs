@@ -1608,82 +1608,229 @@ fn a_heading_misread_for_under_2_s_does_not_move_a_turn_cue() {
     assert_eq!(at_turn(23_700..25_200), steady);
 }
 
-#[test]
-fn a_route_redrawn_with_more_nodes_on_the_same_road_is_no_reroute() {
-    // GTA 6 c5-highway-b-g1, gt 178264: the car was 24.6 m off the old line, and the game inserted nodes
-    // along that same line. The old node-distance test called this a departure.
-    let pos = [-440.47, 605.48, 12.97];
-    let old_points = vec![
-        [-464.79, 608.95, 12.73],
-        [-470.93, 614.52, 12.77],
-        [-481.31, 614.08, 13.12],
-        [-491.52, 613.79, 13.54],
-        [-503.75, 613.10, 14.22],
-        [-518.79, 612.14, 15.14],
-        [-534.79, 611.30, 16.12],
-        [-554.50, 610.28, 17.51],
-        [-568.02, 609.85, 18.47],
-        [-583.17, 609.34, 19.44],
-        [-593.45, 609.06, 19.97],
-        [-603.70, 608.83, 20.39],
-        [-615.03, 608.74, 20.62],
-        [-626.35, 608.62, 20.71],
-        [-637.12, 608.32, 20.82],
-        [-648.56, 608.03, 20.77],
-        [-658.48, 607.65, 20.62],
-        [-671.97, 606.82, 20.29],
-        [-686.96, 605.49, 20.09],
-        [-701.00, 605.00, 20.00],
-        [-411.37, 605.29, 11.81],
-        [-392.09, 604.08, 11.55],
-        [-381.31, 603.19, 11.52],
-        [-369.88, 601.75, 11.55],
-        [-358.96, 599.69, 11.64],
-        [-345.93, 596.34, 11.67],
-        [-336.71, 593.86, 11.69],
-    ];
-    let old = Route {
-        points: old_points.clone(),
-        roads: vec![RoadPoint::default(); old_points.len()],
-        dest: [-1_000.0, 500.0, 0.0],
+fn reroute_fixture(points: &[[f32; 3]], turns: &[(usize, TurnKind, Side)], dest: V3) -> Route {
+    Route {
+        dest,
+        points: points.to_vec(),
+        roads: vec![RoadPoint::default(); points.len()],
+        turns: Some(turns.iter().map(|&(index, kind, side)| GivenTurn { index, kind, side }).collect()),
         ..Route::default()
-    };
+    }
+}
+
+fn recompute_between(old: Route, new: Route, pos: V3) -> Vec<Event> {
     let mut guide = Guide::new(book(&[]), limits());
     let mut said = Vec::new();
-    for (i, t) in (0..10_000).step_by(TICK_MS as usize).enumerate() {
-        let shown = if i < 50 {
-            old.clone()
-        } else {
-            Route {
-                points: vec![
-                    [-449.92, 604.87, 12.56],
-                    [-437.97, 605.21, 12.34],
-                    [-425.98, 605.42, 12.08],
-                    [-411.37, 605.29, 11.81],
-                    [-392.09, 604.08, 11.55],
-                    [-381.31, 603.19, 11.52],
-                    [-369.88, 601.75, 11.55],
-                    [-358.96, 599.69, 11.64],
-                    [-345.93, 596.34, 11.67],
-                    [-336.71, 593.86, 11.69],
-                ],
-                roads: vec![RoadPoint::default(); 10],
-                ..old.clone()
-            }
-        };
+    for i in 0..120 {
+        let route = if i < 20 { old.clone() } else { new.clone() };
         let snap = Snapshot {
-            time_ms: 1_000 + t as u32,
+            time_ms: 1_000 + i * TICK_MS,
             driving: true,
             pos,
             heading_deg: 0.0,
             speed: 0.0,
-            route: RouteState::Ready(shown),
+            route: RouteState::Ready(route),
             weather: Weather::Clear,
             limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| s.event));
     }
+    said
+}
+
+#[test]
+fn a_real_short_uturn_rejoin_is_announced() {
+    // GTA 6 c3-right-turns-ds-t1, ROUTE lines 4616 and 4642: the rejoin stays 20.48 m from the old line,
+    // but the game adds a U-turn at (-176.96, 1873.88).
+    let old = reroute_fixture(
+        &[
+            [-164.08, 1889.80, 1.89],
+            [-160.96, 1894.28, 1.93],
+            [-147.32, 1913.83, 2.01],
+            [-133.55, 1933.26, 1.84],
+            [-129.81, 1938.33, 1.83],
+            [-125.75, 1943.87, 1.81],
+            [-121.70, 1949.41, 1.79],
+            [-117.33, 1955.41, 1.76],
+            [-108.87, 1967.19, 1.52],
+            [-100.61, 1979.11, 1.24],
+        ],
+        &[],
+        [-7.60, 2301.20, 2.00],
+    );
+    let new = reroute_fixture(
+        &[
+            [-168.84, 1891.55, 1.99],
+            [-173.13, 1885.06, 1.84],
+            [-176.96, 1873.88, 1.67],
+            [-167.21, 1885.30, 1.85],
+            [-164.08, 1889.80, 1.89],
+            [-160.96, 1894.28, 1.93],
+            [-147.32, 1913.83, 2.01],
+            [-133.55, 1933.26, 1.84],
+            [-129.81, 1938.33, 1.83],
+            [-125.75, 1943.87, 1.81],
+            [-121.70, 1949.41, 1.79],
+            [-117.33, 1955.41, 1.76],
+            [-108.87, 1967.19, 1.52],
+            [-100.61, 1979.11, 1.24],
+        ],
+        &[(2, TurnKind::UTurn, Side::Left)],
+        [-7.60, 2301.20, 2.00],
+    );
+    let said = recompute_between(old, new, [-179.63, 1893.36, 2.28]);
+    assert!(said.contains(&Event::Recompute), "{said:?}");
+}
+
+#[test]
+fn a_real_short_detour_with_an_added_turn_is_announced() {
+    // GTA 6 c2b-sharp-right-p1, ROUTE lines 5009 and 5016: the game adds a left at (-566.92, 1137.82)
+    // before the existing right, only a short distance from the old line.
+    let old = reroute_fixture(
+        &[
+            [-566.18, 1143.31, 0.77],
+            [-559.08, 1135.55, 0.81],
+            [-556.85, 1133.28, 0.83],
+            [-551.35, 1127.59, 0.91],
+            [-537.72, 1121.01, 0.95],
+            [-524.24, 1125.61, 0.87],
+            [-517.10, 1134.21, 0.79],
+            [-510.60, 1141.15, 0.74],
+        ],
+        &[(4, TurnKind::Turn, Side::Right)],
+        [-361.50, 1274.70, 1.90],
+    );
+    let new = reroute_fixture(
+        &[
+            [-579.35, 1127.36, 0.75],
+            [-573.96, 1132.77, 0.79],
+            [-566.92, 1137.82, 0.83],
+            [-559.08, 1135.55, 0.81],
+            [-556.85, 1133.28, 0.83],
+            [-551.35, 1127.59, 0.91],
+            [-537.72, 1121.01, 0.95],
+            [-524.24, 1125.61, 0.87],
+        ],
+        &[(2, TurnKind::Turn, Side::Left), (6, TurnKind::Turn, Side::Right)],
+        [-361.50, 1274.70, 1.90],
+    );
+    let said = recompute_between(old, new, [-580.07, 1133.23, 1.30]);
+    assert!(said.contains(&Event::Recompute), "{said:?}");
+}
+
+#[test]
+fn a_real_same_roads_redraw_is_silent() {
+    // GTA 6 rail-sr120-north-m2, ROUTE lines 1119 and 1133: the game moves the first two nodes onto the
+    // car's side of the road; every upcoming maneuver and the road it follows stay the same.
+    let old = reroute_fixture(
+        &[
+            [101.91, 3968.17, 3.48],
+            [136.14, 3982.57, 3.59],
+            [170.51, 3996.66, 3.89],
+            [179.80, 4000.15, 4.07],
+            [183.62, 4001.53, 4.14],
+            [193.91, 4009.15, 4.27],
+            [194.38, 4021.94, 4.10],
+            [192.58, 4028.81, 3.96],
+        ],
+        &[(5, TurnKind::Turn, Side::Right)],
+        [29.00, 4458.20, 2.80],
+    );
+    let new = reroute_fixture(
+        &[
+            [103.42, 3963.13, 3.52],
+            [136.66, 3980.51, 3.57],
+            [170.51, 3996.66, 3.89],
+            [179.80, 4000.15, 4.07],
+            [183.62, 4001.53, 4.14],
+            [193.91, 4009.15, 4.27],
+            [194.38, 4021.94, 4.10],
+            [192.58, 4028.81, 3.96],
+        ],
+        &[(5, TurnKind::Turn, Side::Right)],
+        [29.00, 4458.20, 2.80],
+    );
+    let said = recompute_between(old, new, [131.85, 3968.41, 4.17]);
     assert!(!said.contains(&Event::Recompute), "{said:?}");
+}
+
+#[test]
+fn another_road_with_the_same_shape_is_announced() {
+    let mut old = build(&[leg(0.0, 500.0)]);
+    let mut new = old.clone();
+    new.points.iter_mut().for_each(|p| p[0] += 20.0);
+    new.roads.iter_mut().for_each(|r| r.fast = true);
+    old.roads.iter_mut().for_each(|r| r.fast = false);
+    let said = recompute_between(old, new, [10.0, 100.0, 0.0]);
+    assert!(said.contains(&Event::Recompute), "{said:?}");
+}
+
+#[test]
+fn a_real_reversed_route_is_announced() {
+    // GTA 6 c5-highway-b-g1, ROUTE lines 3038 and 3053: the old route heads west with a U-turn at its
+    // first node; the replacement heads east and replaces it with a keep-left 500 m ahead.
+    let old = reroute_fixture(
+        &[
+            [-464.79, 608.95, 12.73],
+            [-470.93, 614.52, 12.77],
+            [-481.31, 614.08, 13.12],
+            [-491.52, 613.79, 13.54],
+            [-503.75, 613.10, 14.22],
+            [-518.79, 612.14, 15.14],
+            [-534.79, 611.30, 16.12],
+            [-554.50, 610.28, 17.51],
+            [-568.02, 609.85, 18.47],
+            [-583.17, 609.34, 19.44],
+        ],
+        &[(0, TurnKind::UTurn, Side::Left)],
+        [-1_776.00, 259.20, 2.40],
+    );
+    let new = reroute_fixture(
+        &[
+            [-449.92, 604.87, 12.56],
+            [-437.97, 605.21, 12.34],
+            [-425.98, 605.42, 12.08],
+            [-411.37, 605.29, 11.81],
+            [-392.09, 604.08, 11.55],
+            [-381.31, 603.19, 11.52],
+            [-369.88, 601.75, 11.55],
+            [-358.96, 599.69, 11.64],
+            [-345.93, 596.34, 11.67],
+            [-336.71, 593.86, 11.69],
+            [-323.97, 589.66, 11.71],
+            [-301.17, 582.67, 11.96],
+            [-277.88, 576.31, 12.35],
+            [-260.98, 571.76, 12.87],
+            [-244.06, 567.34, 13.77],
+            [-231.82, 564.20, 14.44],
+            [-215.22, 560.10, 15.41],
+            [-197.54, 556.13, 16.44],
+            [-180.72, 552.65, 17.42],
+            [-161.71, 549.35, 18.49],
+            [-140.29, 546.03, 19.62],
+            [-122.32, 543.48, 20.42],
+            [-101.77, 541.04, 21.09],
+            [-80.27, 539.11, 21.43],
+            [-57.65, 537.65, 21.42],
+            [-36.38, 536.72, 21.20],
+            [-15.79, 536.08, 20.86],
+            [5.32, 535.59, 20.30],
+            [19.50, 535.29, 19.69],
+            [28.30, 534.59, 19.25],
+            [36.71, 533.77, 18.82],
+            [43.30, 532.98, 18.50],
+            [49.88, 531.77, 18.19],
+            [57.08, 529.59, 17.86],
+            [62.33, 527.43, 17.61],
+            [69.99, 523.62, 17.21],
+            [76.46, 517.72, 16.81],
+            [82.81, 511.66, 16.32],
+        ],
+        &[(39, TurnKind::Keep, Side::Left)],
+        [-1_776.00, 259.20, 2.40],
+    );
+    let said = recompute_between(old, new, [-440.47, 605.48, 12.97]);
+    assert!(said.contains(&Event::Recompute), "{said:?}");
 }
 
 #[test]
@@ -1836,31 +1983,34 @@ fn resnapping_a_standing_car_to_lanes_or_the_wrong_side_is_not_a_departure() {
 }
 
 #[test]
-fn a_reroute_is_not_said_again_for_a_second_recalculation_moments_later() {
-    // Driving along the route before the reroute does not count as driving along it after.
+fn a_calculation_waits_for_the_replacement_route_before_announcing_a_reroute() {
     let route = build(&[leg(0.0, 1_000.0), turn(90.0, 300.0)]);
+    let mut replacement = route.clone();
+    replacement.points.iter_mut().for_each(|p| p[0] += 30.0);
+    replacement.turns =
+        Some(vec![GivenTurn { index: replacement.points.len() - 2, kind: TurnKind::Turn, side: Side::Right }]);
     let mut guide = Guide::new(book(&[]), limits());
     let mut said = Vec::new();
-    let mut along = 0.0f32;
     for t in (0..20_000).step_by(TICK_MS as usize) {
         let shown = match t {
             10_000..12_000 | 13_000..15_000 => RouteState::Calculating { dest: route.dest },
-            _ => RouteState::Ready(trimmed(&route, (along / STEP_M) as usize)),
+            12_000..13_000 => RouteState::Ready(replacement.clone()),
+            _ => RouteState::Ready(route.clone()),
         };
         let snap = Snapshot {
             time_ms: 1_000 + t,
             driving: true,
-            pos: [0.0, along, 0.0],
+            pos: [30.0, 0.0, 0.0],
             heading_deg: 0.0,
-            speed: 12.0,
+            speed: 0.0,
             route: shown,
             weather: Weather::Clear,
             limit: SpeedLimit::City,
         };
         said.extend(guide.step(&snap).say.map(|s| (t, s.event)));
-        along += 12.0 * TICK_MS as f32 / 1000.0;
     }
-    assert_eq!(said.iter().filter(|s| s.1 == Event::Recompute).count(), 1, "{said:?}");
+    assert!(said.iter().filter(|(t, e)| *t < 12_000 && *e == Event::Recompute).count() == 0, "{said:?}");
+    assert!(said.iter().any(|(t, e)| *t == 12_000 && *e == Event::Recompute), "{said:?}");
 }
 
 #[test]

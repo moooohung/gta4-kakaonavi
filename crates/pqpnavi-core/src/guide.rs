@@ -26,10 +26,11 @@ const ARRIVE_ON_CLEAR_M: f32 = 80.0;
 const ANNOUNCE_STALE_MS: u32 = 6_000;
 const GAP_MS: u32 = 250;
 const SAME_DEST_M: f32 = 5.0;
-/// A reroute changes the path near the car, so only the route's first 500 m are compared.
-const REROUTE_LOOK_M: f32 = 500.0;
-/// Redrawing nodes on the same carriageway, including a car cutting across to the other side, is not a new
-/// path. A route taking another road leaves this corridor.
+/// How far ahead a replacement route can change what the driver must do.
+const REROUTE_LOOK_M: f32 = 1_000.0;
+/// Nodes this close along the old and new routes are the same maneuver after a redraw.
+const SAME_MANEUVER_M: f32 = 40.0;
+/// A different carriageway leaves this corridor; lanes and same-road resnaps stay inside it.
 const SAME_PATH_M: f32 = 30.0;
 /// A car farther than this from its route has left the road the route follows: two 3.5 m highway lanes, so a
 /// car in any lane of a three-lane road is nearer, wherever across it the game draws the route.
@@ -1180,22 +1181,67 @@ fn segment_dist(a: V3, b: V3, p: V3) -> f32 {
     dist2d([a[0] + dx * t, a[1] + dy * t, 0.0], [p[0], p[1], 0.0])
 }
 
-/// The game rerouted the car at `pos`: it had left route `old`, and `new` takes another path near it. The game
-/// also redraws a route with more nodes, or snaps it back from a lane or the wrong side, without changing its
-/// path; comparing segments rather than individual nodes keeps those redraws silent.
-fn rerouted(old: &[V3], new: &[V3], pos: V3) -> bool {
-    !old.is_empty() && new.len() >= 2 && progress(old, &cumulative(old), pos).off_m > LEFT_ROUTE_M && {
-        let (mut previous, mut look) = (new[0], 0.0);
-        new.iter()
-            .skip(1)
-            .take_while(|p| {
-                let ahead = look < REROUTE_LOOK_M;
-                look += dist2d(previous, **p);
-                previous = **p;
-                ahead
-            })
-            .any(|p| old.windows(2).all(|segment| segment_dist(segment[0], segment[1], *p) >= SAME_PATH_M))
+/// The game rerouted the car: the replacement changes an upcoming maneuver, reverses the way it leads, or takes
+/// another carriageway. Node inserts, lane cuts and resnaps change none of those and stay silent.
+fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
+    if old.points.len() < 2
+        || new.points.len() < 2
+        || progress(&old.points, &cumulative(&old.points), pos).off_m <= LEFT_ROUTE_M
+    {
+        return false;
     }
+    let upcoming = |route: &Route| {
+        let cum = cumulative(&route.points);
+        let at = progress(&route.points, &cum, pos).along_m;
+        let mut out = maneuvers(route, |_| true);
+        out.retain(|m| (at - SAME_MANEUVER_M..=REROUTE_LOOK_M).contains(&cum[m.index]));
+        out
+    };
+    let (before, after) = (upcoming(old), upcoming(new));
+    let same = |a: &Point, b: &Point| a.event == b.event && dist2d(a.node, b.node) <= SAME_MANEUVER_M;
+    let mut matched = vec![false; before.len()];
+    for b in &after {
+        let Some(i) = (0..before.len()).find(|&i| !matched[i] && same(&before[i], b)) else { return true };
+        matched[i] = true;
+    }
+    if before.len() != after.len() {
+        return true;
+    }
+    let direction = |route: &Route| {
+        let end = (1..route.points.len()).find(|&i| dist2d(route.points[0], route.points[i]) >= 20.0).unwrap_or(1);
+        delta(route.points[0], route.points[end])
+    };
+    let (a, b) = (direction(old), direction(new));
+    if a[0].hypot(a[1]).is_normal() && b[0].hypot(b[1]).is_normal() && a[0] * b[0] + a[1] * b[1] < -0.5 {
+        return true;
+    }
+    let (mut previous, mut look) = (new.points[0], 0.0);
+    new.points
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take_while(|(_, p)| {
+            let ahead = look < REROUTE_LOOK_M;
+            look += dist2d(previous, **p);
+            previous = **p;
+            ahead
+        })
+        .any(|(i, p)| {
+            let nearest = (0..old.points.len() - 1)
+                .min_by(|&a, &b| {
+                    segment_dist(old.points[a], old.points[a + 1], *p).total_cmp(&segment_dist(
+                        old.points[b],
+                        old.points[b + 1],
+                        *p,
+                    ))
+                })
+                .unwrap();
+            let distance = segment_dist(old.points[nearest], old.points[nearest + 1], *p);
+            let (before, after) = (old.road(nearest + 1), new.road(i));
+            (distance >= SAME_PATH_M)
+                || (distance < SAME_PATH_M
+                    && (before.fast != after.fast || before.urban != after.urban || before.tunnel != after.tunnel))
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1295,8 +1341,7 @@ pub struct Guide {
     /// When the audio of the last cue ends, before the pause that follows it.
     speaking_until: u32,
     dest: Option<V3>,
-    last_points: Vec<V3>,
-    recalculating: bool,
+    last_route: Option<Route>,
     dest_remaining: Option<f32>,
     arrived: bool,
     played: HashSet<Key>,
@@ -1357,8 +1402,7 @@ impl Guide {
             busy_until: 0,
             speaking_until: 0,
             dest: None,
-            last_points: Vec::new(),
-            recalculating: false,
+            last_route: None,
             dest_remaining: None,
             arrived: false,
             played: HashSet::new(),
@@ -1401,8 +1445,7 @@ impl Guide {
 
     fn forget_route(&mut self) {
         self.dest = None;
-        self.last_points.clear();
-        self.recalculating = false;
+        self.last_route = None;
         self.dest_remaining = None;
         self.arrived = false;
         self.announcement = None;
@@ -1507,9 +1550,6 @@ impl Guide {
         if straight <= ARRIVE_M {
             self.arrived = true;
             self.announce(Event::Arrive, now);
-        } else if !self.recalculating {
-            self.recalculating = true;
-            self.recompute(now);
         }
     }
 
@@ -1526,18 +1566,15 @@ impl Guide {
             self.dest = Some(route.dest);
             self.announce(Event::Start, now);
             self.continue_since = Some(now);
-        } else if !self.arrived && rerouted(&self.last_points, &route.points, pos) {
-            if !self.recalculating {
-                self.recompute(now);
-            }
+        } else if !self.arrived && self.last_route.as_ref().is_some_and(|old| rerouted(old, route, pos)) {
+            self.recompute(now);
             self.forget_maneuver_cues();
             if self.playing == Playing::Guidance {
                 self.playing = Playing::Replaced;
             }
             self.moving_away = false;
         }
-        self.recalculating = false;
-        self.last_points.clone_from(&route.points);
+        self.last_route = Some(route.clone());
     }
 
     /// The cues of `target` at the place `remaining` metres ahead, with the distance at which each comes due, in

@@ -578,10 +578,12 @@ pub fn evaluate<'v>(session: &Session, voice_of: &dyn Fn(u32) -> &'v Phrasebook,
     for w in said.windows(2) {
         let (first, next) = (&w[0].say, &w[1].say);
         let guidance = |s: &Say| is_maneuver(s) || s.event == Event::HighwayEnter;
+        let wrong_way = |s: &Say| s.event == Event::UTurn && s.node.is_none();
         // A maneuver cue plays to its end; the guide cuts any other cue for one, and the arrival for a new route.
+        // The momentary wrong-way U-turn both cuts a greeting and yields to a late maneuver of the new route.
         let cuts_greeting = match first.event {
             Event::Arrive => guidance(next) || next.event == Event::Start,
-            _ if guidance(first) => false,
+            _ if guidance(first) && !wrong_way(first) => false,
             _ => guidance(next) || next.event == Event::Arrive,
         };
         let cut_by_preview = session.previews.iter().any(|&t| t >= w[0].time_ms && t <= w[1].time_ms);
@@ -873,6 +875,26 @@ mod tests {
         assert_eq!(failures(FORK, Event::KeepRight).len(), 1);
         // Without logged roads, driving straight on fits a keep either way.
         assert_eq!(failures("", Event::KeepRight), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_late_maneuver_may_cut_the_momentary_wrong_way_warning() {
+        let say = |event: Event, node: Option<V3>, duration_ms: u32| Said {
+            time_ms: if node.is_none() { 5_000 } else { 5_500 },
+            run: 0,
+            say: Say {
+                event,
+                at_m: None,
+                duration_ms,
+                remaining_m: node.map(|_| 10.0),
+                node,
+                utterance: Utterance::from_ids(&[]),
+                then: None,
+            },
+        };
+        let said = [say(Event::UTurn, None, 2_000), say(Event::KeepRight, Some([0.0, 100.0, 0.0]), 500)];
+        let voice = Phrasebook::new();
+        assert!(evaluate(&Session::default(), &|_| &voice, &said).failures.is_empty());
     }
 
     #[test]
