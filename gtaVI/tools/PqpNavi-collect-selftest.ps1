@@ -69,6 +69,10 @@ $pass = @'
 param([string]$Game, [string]$Data, [int]$Resolution, [switch]$NoFrameGen, [Parameter(ValueFromRemainingArguments = $true)]$Rest)
 $ErrorActionPreference = 'Stop'
 $hostDir = Join-Path $PSScriptRoot '..\d3d12\target\diag'
+$config = Join-Path $hostDir 'PqpNavi.test.ini'
+if ([IO.File]::ReadAllText($config) -cne [IO.File]::ReadAllText($env:STOPS_INI)) {
+    throw 'The engine did not receive the selected pipeline playlist.'
+}
 Add-Content -LiteralPath (Join-Path $hostDir 'PqpNavi.log') -Value 'PIPELINE SWEEP complete: PASS stops=4/4 render=unobserved'
 Start-Sleep -Milliseconds 500
 '@

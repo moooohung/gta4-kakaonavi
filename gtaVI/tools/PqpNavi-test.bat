@@ -93,10 +93,11 @@ set "PENDING=%STATE%\pending"
 set "TEST_FILES=xinput1_4.dll PqpNavi.ini PqpNavi.test.ini"
 set "HOST_FILES=%TEST_FILES% PqpNavi.log"
 set "INSTALLED=%BACKUP%\installed\PqpNavi6.dll"
-set "TEST_SOURCE=%STATE%"
-if defined PQPNAVI_TEST_FILES set "TEST_SOURCE=%PQPNAVI_TEST_FILES%"
 
 if "%~1"=="__supervise" goto supervise
+
+set "TEST_SOURCE=%STATE%"
+if defined PQPNAVI_TEST_FILES set "TEST_SOURCE=%PQPNAVI_TEST_FILES%"
 
 if /i "%MODE%"=="collect" if defined COLLECT_DRY_RUN (
     call :collect_check
