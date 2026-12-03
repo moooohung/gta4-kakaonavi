@@ -1204,12 +1204,13 @@ fn place(points: &[V3], cum: &[f32], from: usize, p: V3, same_level: bool) -> Pl
     best
 }
 
-/// The segment of a route of at least two `points` nearest `pos` on its level; the nearest of all where none passes
-/// at that height, as under a car in the air.
+/// The segment of a route of at least two `points` the car at `pos` is on: the nearest on its level where the road
+/// there passes at the car's height, else the nearest of all, as beside a bridge the car fell from. A stretch at
+/// the car's height but farther than a road's width is another part of the route.
 pub fn nearest_segment(points: &[V3], pos: V3) -> usize {
     let cum = cumulative(points);
     let level = place(points, &cum, 0, pos, true);
-    if level.off_m.is_finite() { level.seg } else { place(points, &cum, 0, pos, false).seg }
+    if level.off_m < SAME_ROAD_M { level.seg } else { place(points, &cum, 0, pos, false).seg }
 }
 
 /// The game rerouted the car: `new` does not lead it on along route `old`'s road. A replacement that starts beside

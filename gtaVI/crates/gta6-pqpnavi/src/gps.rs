@@ -314,6 +314,25 @@ mod tests {
     }
 
     #[test]
+    fn a_car_fallen_beside_a_bridge_keeps_the_route_from_the_bridge_on() {
+        // c1-highway-a-p1 gt 155109: the car fell 5 m below the elevated road it drove; a stretch 840 m on passed at
+        // its new height, and trimming to it dropped most of the route.
+        let points = [
+            [0.0, 0.0, 12.0],
+            [100.0, 0.0, 12.0],
+            [200.0, 0.0, 12.0],
+            [600.0, 0.0, 12.0],
+            [900.0, 0.0, 6.0],
+            [1000.0, 0.0, 6.0],
+        ];
+        let s = slot(&points, [1010.0, 0.0, 6.0]);
+        let RouteState::Ready(r) = route_state(Some(&s), &[], &RouteMap::default(), [120.0, 12.0, 6.5]) else {
+            panic!("not ready")
+        };
+        assert_eq!(r.points[0], points[1]);
+    }
+
+    #[test]
     fn game_turns_count_from_the_car_and_only_turns_with_a_side_are_kept() {
         let points: Vec<V3> = (0..6).map(|i| [0.0, i as f32 * 100.0, 0.0]).collect();
         let turn = |index, flag, maneuver, side| GameTurn { index, flag, maneuver, side };
