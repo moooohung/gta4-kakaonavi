@@ -29,12 +29,12 @@ const GAP_MS: u32 = 250;
 const SAME_DEST_M: f32 = 5.0;
 /// How far ahead a replacement route can change what the driver must do.
 const REROUTE_LOOK_M: f32 = 1_000.0;
-/// The first stretch this long establishes a replacement route's travel direction; shorter approaches are resnaps.
-const DIRECTION_SAMPLE_M: f32 = 20.0;
-/// Nodes this close along the old and new routes are the same maneuver after a redraw.
-const SAME_MANEUVER_M: f32 = 40.0;
-/// A different carriageway leaves this corridor; lanes and same-road resnaps stay inside it.
-const SAME_PATH_M: f32 = 30.0;
+/// A route point this close to another route's line lies on the same road: an undivided road of three lanes and a
+/// parking lane each way is about 24 m from kerb to kerb around the node line between them.
+const SAME_ROAD_M: f32 = 12.0;
+/// Roads crossing above one another are at least this far apart in height: a bridge clears the road below by
+/// about 5 m, its deck included.
+const LEVEL_M: f32 = 5.0;
 /// A car farther than this from its route has left the road the route follows: two 3.5 m highway lanes, so a
 /// car in any lane of a three-lane road is nearer, wherever across it the game draws the route.
 const LEFT_ROUTE_M: f32 = 7.0;
@@ -1176,113 +1176,64 @@ fn progress(points: &[V3], cum: &[f32], pos: V3) -> Progress {
     best
 }
 
-/// The distance from `p` to the segment `a`-`b`.
-fn segment_dist(a: V3, b: V3, p: V3) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let (px, py) = (p[0] - a[0], p[1] - a[1]);
-    let len2 = dx * dx + dy * dy;
-    let t = if len2 > 0.0 { ((px * dx + py * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
-    dist2d([a[0] + dx * t, a[1] + dy * t, 0.0], [p[0], p[1], 0.0])
+/// Where a point lies against a route: the nearest place on it.
+struct Placed {
+    off_m: f32,
+    along_m: f32,
+    /// The point lies beyond the route's last point, where the route says nothing about the road.
+    past_end: bool,
+    /// The height between the point and the route there.
+    rise_m: f32,
 }
 
-/// An added turn only leads back onto the old road in the direction it already went.
-fn same_road_approach(old: &Route, new: &Route, index: usize) -> bool {
-    let Some(&next) = new.points.get(index + 2) else { return false };
-    new.points[..=index + 2].iter().all(|&p| {
-        let nearest = (0..old.points.len() - 1)
-            .min_by(|&a, &b| {
-                segment_dist(old.points[a], old.points[a + 1], p).total_cmp(&segment_dist(
-                    old.points[b],
-                    old.points[b + 1],
-                    p,
-                ))
-            })
-            .unwrap();
-        segment_dist(old.points[nearest], old.points[nearest + 1], p) < LEFT_ROUTE_M
-    }) && {
-        let nearest = (0..old.points.len() - 1)
-            .min_by(|&a, &b| {
-                segment_dist(old.points[a], old.points[a + 1], next).total_cmp(&segment_dist(
-                    old.points[b],
-                    old.points[b + 1],
-                    next,
-                ))
-            })
-            .unwrap();
-        turn_deg(delta(old.points[nearest], old.points[nearest + 1]), delta(new.points[index + 1], next)).abs()
-            < KEEP_MIN_DEG
+fn place(points: &[V3], cum: &[f32], p: V3) -> Placed {
+    let last = points.len() - 2;
+    let mut best = Placed { off_m: f32::INFINITY, along_m: 0.0, past_end: false, rise_m: 0.0 };
+    for j in 0..=last {
+        let (a, ab, ap) = (points[j], delta(points[j], points[j + 1]), delta(points[j], p));
+        let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+        let t = if len2 > 0.0 { ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let q = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + (points[j + 1][2] - a[2]) * t];
+        let off_m = dist2d(q, p);
+        if off_m < best.off_m {
+            best = Placed {
+                off_m,
+                along_m: cum[j] + t * len2.sqrt(),
+                past_end: j == last && t >= 1.0,
+                rise_m: (q[2] - p[2]).abs(),
+            };
+        }
     }
+    best
 }
 
-/// The game rerouted the car: the replacement changes an upcoming maneuver, reverses the way it leads, or takes
-/// another carriageway. Node inserts, lane cuts and resnaps change none of those and stay silent.
+/// The game rerouted the car that left route `old`: `new` does not lead it on along the old route's road. A
+/// replacement that starts beside the car on that road, drops passed nodes, adds nodes or snaps back from a lane
+/// or the wrong side joins the old road and follows it on, so it is silent. One that first leads the car over
+/// other ground, turns it around, never takes the old road onward, or leaves it again ahead, is a reroute.
 fn rerouted(old: &Route, new: &Route, pos: V3) -> bool {
-    if old.points.len() < 2
-        || new.points.len() < 2
-        || progress(&old.points, &cumulative(&old.points), pos).off_m <= LEFT_ROUTE_M
-    {
+    if old.points.len() < 2 || new.points.len() < 2 || old.points == new.points {
         return false;
     }
-    let upcoming = |route: &Route| {
-        let cum = cumulative(&route.points);
-        let at = progress(&route.points, &cum, pos).along_m;
-        let mut out = maneuvers(route, |_| true);
-        out.retain(|m| (at - SAME_MANEUVER_M..=REROUTE_LOOK_M).contains(&cum[m.index]));
-        out
-    };
-    let (before, after) = (upcoming(old), upcoming(new));
-    let same = |a: &Point, b: &Point| a.event == b.event && dist2d(a.node, b.node) <= SAME_MANEUVER_M;
-    let mut matched = vec![false; before.len()];
-    for b in &after {
-        let Some(i) = (0..before.len()).find(|&i| !matched[i] && same(&before[i], b)) else {
-            if b.event != Event::UTurn && same_road_approach(old, new, b.index) {
-                continue;
-            }
-            return true;
-        };
-        matched[i] = true;
+    let cum = cumulative(&old.points);
+    if progress(&old.points, &cum, pos).off_m <= LEFT_ROUTE_M {
+        return false;
     }
-    if matched.iter().any(|&matched| !matched) {
-        return true;
-    }
-    let direction = |route: &Route| {
-        let end = (1..route.points.len())
-            .find(|&i| dist2d(route.points[0], route.points[i]) >= DIRECTION_SAMPLE_M)
-            .unwrap_or(1);
-        delta(route.points[0], route.points[end])
-    };
-    let (a, b) = (direction(old), direction(new));
-    if a[0].hypot(a[1]).is_normal() && b[0].hypot(b[1]).is_normal() && turn_deg(a, b).abs() > WRONG_WAY_DEG {
-        return true;
-    }
-    let (mut previous, mut look) = (new.points[0], 0.0);
-    new.points
+    let placed: Vec<Placed> = new
+        .points
         .iter()
-        .enumerate()
-        .skip(1)
-        .take_while(|(_, p)| {
-            let ahead = look < REROUTE_LOOK_M;
-            look += dist2d(previous, **p);
-            previous = **p;
-            ahead
-        })
-        .any(|(i, p)| {
-            let nearest = (0..old.points.len() - 1)
-                .min_by(|&a, &b| {
-                    segment_dist(old.points[a], old.points[a + 1], *p).total_cmp(&segment_dist(
-                        old.points[b],
-                        old.points[b + 1],
-                        *p,
-                    ))
-                })
-                .unwrap();
-            let distance = segment_dist(old.points[nearest], old.points[nearest + 1], *p);
-            let (before, after) = (old.road(nearest + 1), new.road(i));
-            distance >= SAME_PATH_M
-                || before.fast != after.fast
-                || before.urban != after.urban
-                || before.tunnel != after.tunnel
-        })
+        .zip(cumulative(&new.points))
+        .take_while(|&(_, c)| c <= REROUTE_LOOK_M)
+        .map(|(&p, _)| place(&old.points, &cum, p))
+        .collect();
+    let on = |p: &Placed| p.off_m < SAME_ROAD_M && p.rise_m < LEVEL_M;
+    let forward = |w: &[Placed]| on(&w[1]) && w[1].along_m >= w[0].along_m;
+    let Some(join) = placed.windows(2).position(|w| on(&w[0]) && forward(w) && w[1].along_m > w[0].along_m) else {
+        return true;
+    };
+    placed[..join].iter().any(|p| !on(p))
+        || maneuvers(new, |_| true).iter().any(|m| m.event == Event::UTurn && m.index <= join)
+        || placed[join..].windows(2).take_while(|w| !w[1].past_end).any(|w| !forward(w))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1339,7 +1290,6 @@ impl Candidate {
     /// the route, then the rest. A cue waits rather than make one of a lower level late.
     fn level(&self) -> u8 {
         match self.say.event {
-            Event::Recompute => 0,
             _ if self.maneuver() => 0,
             e if structure_event(e) => 1,
             _ => 2,

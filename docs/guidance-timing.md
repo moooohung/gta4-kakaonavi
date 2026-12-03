@@ -27,118 +27,69 @@
 
 - 계산 중에는 재탐색 안내를 만들지 않는다. 새 경로가 실제로 준비된 뒤에만 판정한다. GTA 6의 `calc=1`은 점이
   두 개 이상이면 이미 사용할 수 있는 경로이고, `calc=2`만 계산 중이다(GTA IV는 별도의 계산 상태가 없다).
-- 차가 옛 경로에서 7 m보다 멀리 떨어졌을 때, 새 경로가 **운전자가 해야 할 일**을 바꾸는지 본다. 차 앞 1 km 안의
-  회전·유턴·진입·이탈 안내가 추가되거나 사라지거나 다른 회전으로 바뀌면 재탐색 안내를 낸다. 같은 장소(40 m
-  이내)의 같은 회전은 노드를 다시 놓아도 같은 회전으로 본다. 회전이 같아도 도로 종류(고속도로·도시고속도로·터널)가
-  달라지거나 경로가 반대 방향으로 뒤집히거나 옛 길의 30 m 통로를 벗어나면 다른 도로로 가는 것이다.
-- 추가된 회전이 유턴이 아니고, 그 진입 전체가 옛 길의 7 m 차로 통로 안에 머무르며, 재합륙 뒤의 진행 방향이
-  옛 길과 25도 이내로 같으면 같은 길의 재그리기로 조용하다. `c5-highway-b-s3`의 gt 229321은 이 경우다.
-  반대로 `c3-right-turns-ds-t1`의 gt 267783은 유턴 재합륙이고, `c2b-sharp-right-p1`의 gt 327196은 7 m
-  통로를 벗어난 우회이므로 안내한다. `rail-sr120-north-m2`의 gt 86795는 같은 도로의 재그리기이고,
-  `c5-highway-b-g1`의 gt 178264은 실제로 반대 방향의 새 경로이므로 전자는 조용하고 후자는 안내한다.
-- 재탐색 안내는 새 경로의 회전 안내보다 먼저 선택된다. 경로가 준비된 틱에 이미 회전 안내가 나와도 재탐색 안내가
-  먼저 시작된다. 다만 끝까지 기다리면 늦는 회전 안내는 기존처럼 재탐색 안내를 끊을 수 있다.
-- 이전 문자의 "121개 기록, 80→82회, 9회 늦음"은 음성과 입력 파일 목록이 정해져 있지 않아 재현되지 않았다.
-  아래는 2026-12-04에 복사한 185개 GTA 6 기록을 같은 입력으로 쓴 결과다. 뽀로로와 여성 음성을 모두 적었다.
+- 차가 옛 경로에서 7 m보다 멀리 떨어졌을 때, 새 경로가 **차를 옛 경로의 도로를 따라 계속 데려가는지** 본다.
+  새 경로의 각 점(앞 1 km)을 옛 경로 위의 가장 가까운 곳에 놓아 본다. 12 m 안에 있고 높이 차가 5 m보다 작으면
+  같은 도로 위의 점이다(편도 3차로와 주차 차로가 있는 도로는 연석 사이가 약 24 m이고, 다리는 아래 도로에서
+  데크까지 약 5 m 떨어진다).
+- 새 경로가 같은 도로 위의 두 점으로 옛 경로를 앞으로 따라가기 시작하는 곳이 합류점이다. 다음 중 하나면 재탐색
+  안내를 낸다. 합류점이 없다(다른 길로 가거나 반대 방향으로 간다). 합류점 앞의 점이 같은 도로를 벗어난다(차가
+  다른 길이나 도로 밖에 있다). 합류점까지 유턴이 있다. 합류 뒤 옛 경로의 끝까지 다시 벗어나거나 뒤로 간다.
+  첫 점을 빼거나 노드를 더하거나 차로·반대편에서 다시 붙인 경로는 같은 도로를 앞으로 따라가므로 조용하다.
+- 재탐색 안내는 같은 순간의 다른 안내보다 먼저 고른다. 다만 회전 안내처럼 보호되는 안내가 그 길이만큼
+  기다리면 늦을 때는 회전 안내가 먼저 나오고, 재탐색 안내는 그 뒤에 끝까지 나온다. `9dcb6e9`은 재탐색 안내를
+  회전 안내와 같은 보호 등급으로 올려 늘 먼저 시작했지만, 곧바로 회전 안내가 끊어 0.1 초만 들리는 경우가
+  많았다.
 
-| 게임 | 음성 | `fb837a7` | `8717af5` | 이번 수정 |
+185개 GTA 6 기록(2026-12-04 복사본)과 GTA IV 12개 기록의 재탐색 안내 수는 다음과 같다. `7b7f63d`는 이번
+재탐색 수정들 전의 버전이다.
+
+| 게임 | 음성 | `7b7f63d` | `9dcb6e9` | 이번 수정 |
 | --- | --- | ---: | ---: | ---: |
-| GTA 6 | `snd_default_woman_kor` | 73 | 82 | 83 |
-| GTA 6 | `20150514-00033` | 74 | 82 | 82 |
-| GTA IV | `snd_default_woman_kor` | 5 | 8 | 8 |
-| GTA IV | `20150514-00033` | 5 | 8 | 8 |
+| GTA 6 | `snd_default_woman_kor` | 80 | 83 | 79 |
+| GTA 6 | `20150514-00033` | 80 | 82 | 79 |
+| GTA IV | `snd_default_woman_kor` | 5 | 8 | 5 |
+| GTA IV | `20150514-00033` | 5 | 8 | 5 |
 
-- `8717af5`에서 이번 수정으로 달라진 GTA 6 여성 음성 재탐색 82회는 같은 시각 67회, 이동 14회, 제거 1회,
-  추가 2회다. 제거된 `c5-highway-b-s3` gt 229321은 같은 길 재그리기다. 추가된
-  `c5-highway-b-p1` gt 489925와 `toll-barentine-east` gt 153046은 실제 유턴 이탈이다. 이동한 14회도 모두
-  실제 이탈을 유지한 것이며 실제 이탈이 사라진 경우는 없다. 뽀로로는 같은 시각 70회, 이동 11회, 제거 1회,
-  추가 1회이며 제거는 같은 길 재그리기이고 추가는 실제 유턴 이탈이다.
-- `fb837a7`과 비교하면 GTA 6 여성 음성은 같은 시각 36회, 이동 34회, 제거 3회, 추가 13회다. 제거된
-  `c4b-uturn-g2` gt 110388, `c4b-uturn-h2` gt 154400, `c4b-uturn-s2` gt 104476은 계산 중에 나온 거짓
-  안내다. 추가 13회는 모두 실제 이탈이며, `c4b-uturn-as1` gt 445984은 더 이른 실제 이탈
-  gt 407554로 대체됐다. 뽀로로는 같은 시각 44회, 이동 27회, 제거 3회, 추가 11회이며 제거된 세 회도 같은
-  계산 중 거짓 안내와 그 실제 이탈의 중복이다. 실제 이탈 유실은 없다.
-- GTA IV는 12개 기록에서 `fb837a7`의 5회가 8회가 됐다. `session-1796113736` gt 3302271은 실제 이탈
-  gt 3207031로 앞당겨졌고, 나머지 네 회는 새로 실제 이탈을 안내한다. `8717af5`과 비교하면 여성 음성은
-  같은 시각 5회와 이동 3회, 뽀로로는 같은 시각 7회와 이동 1회이며 제거된 실제 이탈은 없다.
+세 버전의 안내를 기록별로 15 초 안에서 맞춰 보면 달라진 곳은 다음뿐이다(여성 음성, gt).
 
-재현 명령은 다음과 같다. GTA 6 입력은 위에서 복사한 185개 디렉터리를 그대로 쓴다.
+| 기록 | `7b7f63d` | `9dcb6e9` | 이번 | 판정 |
+| --- | --- | --- | --- | --- |
+| `c5-highway-b-s3` | 229321 | - | - | 같은 도로로 들어오는 진입 회전, 잡음 |
+| `rail-sr120-north-m2` | 86795 | - | - | 같은 도로 재그리기, 잡음 |
+| `c5-highway-b-p1` | 677674 | - | - | 3.8 m 옆에 다시 그린 같은 도로, 잡음 |
+| `c5-highway-b-p1` | - | 695206 | 695206 | 35 m 벗어나 유턴해야 하는 실제 이탈 |
+| `rail-sr120-north-m2` | - | 129988 | 129988 | 20 m 벗어나 유턴해야 하는 실제 이탈 |
+| `c2b-sharp-right-as1` | - | 318213 | - | 앞쪽 도로가 그대로인 재그리기, 잡음 |
+| `c4b-uturn-g1` | - | 506768 | - | 지난 첫 점만 뺀 경로, 잡음 |
+| `c5-highway-b-p1` | - | 489925 | - | 옛 경로의 유턴만 뺀 같은 도로, 잡음 |
+| `c4b-uturn-g1` | 68359 | - | 68359 | 실제 이탈(`9dcb6e9`이 놓침) |
+| `c4b-uturn-g1` | - | 86440 | - | 서 있는 차 옆의 재그리기, 잡음 |
+
+- `7b7f63d`가 안내한 실제 이탈은 모두 남았다. GTA IV는 다섯 회가 같고, `session-1796113736` 4번째 주행은
+  `7b7f63d`가 계산 중에 말한 gt 3302271 대신 경로가 준비된 gt 3305311에 말한다. `9dcb6e9`이 GTA IV에 더한
+  세 회(`session-1796113736` gt 3207031, `session-1796115291` gt 3153836, `session-1796116593` gt 3144607)는
+  차가 옛 경로의 앞 세 구간을 지나쳐 멀어 보였을 뿐 같은 경로의 나머지였고, `session-1796222093` gt 3771396은
+  지난 첫 점만 뺀 경로다.
+- 회전 안내에 끊긴 재탐색 안내 가운데 1 초도 들리지 않은 것은 여성 음성에서 `7b7f63d` 1회, `9dcb6e9` 13회,
+  이번 2회(0.6·0.7 초)다. 뽀로로의 재탐색 안내는 4.9 초라 `7b7f63d` 5회, `9dcb6e9` 13회, 이번 6회다.
+- 경로가 준비된 뒤 재탐색 안내까지의 지연이 1.5 초를 넘는 것은 기다릴 수 없는 회전 안내가 먼저 나온 경우뿐이다.
+  여성 음성은 최대 2.8 초(`7b7f63d` 2.6 초), 뽀로로는 최대 7.3 초(`7b7f63d`와 같음)다.
+
+재현 명령은 다음과 같다. 이전 버전은 `git archive <rev>`로 푼 사본에 두 예제를 복사해 같은 명령으로 센다.
 
 ```powershell
 $suite = 'C:\Users\Administrator\.mixdog\data\scratch\s.8bebd27669afa6ff\suite-185'
-cd E:\nabi\clones\pqpnavi-compose\gtaVI
-cargo run --release -p gta6-pqpnavi --example replay_suite -- $suite snd_default_woman_kor
-cargo run --release -p gta6-pqpnavi --example replay_suite -- $suite 20150514-00033
-cd E:\nabi\clones\pqpnavi-compose
-cargo run --release -p pqpnavi --example replay_suite -- snd_default_woman_kor
-cargo run --release -p pqpnavi --example replay_suite -- 20150514-00033
-```
-
-이전 두 커밋의 수는 같은 예제를 각 worktree에 복사해 다시 셌다. 아래 명령은 현재 저장소에서 실행한다.
-
-```powershell
-foreach ($rev in 'fb837a7', '8717af5') {
-  $dir = Join-Path 'C:\Users\Administrator\.mixdog\data\scratch\s.8bebd27669afa6ff' "reroute-$rev"
-  git worktree add --detach $dir $rev
-  $gta6Examples = Join-Path $dir 'gtaVI\crates\gta6-pqpnavi\examples'
-  $gta4Examples = Join-Path $dir 'gtaIV\examples'
-  New-Item -ItemType Directory -Path $gta6Examples, $gta4Examples -Force | Out-Null
-  Copy-Item gtaVI\crates\gta6-pqpnavi\examples\replay_suite.rs $gta6Examples
-  Copy-Item gtaIV\examples\replay_suite.rs $gta4Examples
-  Push-Location (Join-Path $dir 'gtaVI')
-  cargo run --release -p gta6-pqpnavi --example replay_suite -- $suite snd_default_woman_kor
-  cargo run --release -p gta6-pqpnavi --example replay_suite -- $suite 20150514-00033
+foreach ($voice in 'snd_default_woman_kor', '20150514-00033') {
+  Push-Location gtaVI
+  cargo run --release -p gta6-pqpnavi --example replay_suite -- $suite $voice
+  cargo run --release -p gta6-pqpnavi --example recompute_audit -- $suite $voice
   Pop-Location
-  Push-Location $dir
-  cargo run --release -p pqpnavi --example replay_suite -- snd_default_woman_kor
-  cargo run --release -p pqpnavi --example replay_suite -- 20150514-00033
-  Pop-Location
+  cargo run --release -p pqpnavi --example replay_suite -- $voice
 }
 ```
 
-각 `RECOMPUTE` 줄의 `delay`는 그 틱의 경로 점 목록이 준비된 뒤 재탐색 안내가 시작될 때까지의 시간이다.
-현재 여성 음성에서 0보다 큰 GTA 6 지연은 다음과 같다. 단위는 ms다.
-
-```text
-c1-highway-a-run1 402813 303
-c1-highway-a-run1 523948 202
-c1-highway-a-run2 199133 606
-c5-highway-b-g1 115895 617
-c6-x339-tunnel-h1 68451 305
-c6-x339-tunnel-h1 109332 509
-c6-x339-tunnel-x1 71694 304
-rail-sr120-west2-m2 69665 911
-```
-
-현재 뽀로로 음성의 0보다 큰 GTA 6 지연은 다음과 같다. 단위는 ms다.
-
-```text
-c1-highway-a-run1 405044 606
-c1-highway-a-run1 523948 202
-c1-highway-a-run2 201370 101
-c2-city-sharp-run1 327973 2638
-c4b-uturn-as1 71653 509
-c4b-uturn-as2 73454 407
-c4b-uturn-f1 74525 607
-c4b-uturn-g2 82030 7341
-c4b-uturn-h1 80879 109
-c4b-uturn-noad-run2 77449 6786
-c4b-uturn-run3 75583 6697
-c4b-uturn-s2 67123 102
-c4b-uturn-x1 113022 511
-c5-highway-b-g1 117518 405
-c5-highway-b-p1 695611 405
-c6-x339-tunnel-h1 68552 406
-c6-x339-tunnel-h1 109332 509
-c6-x339-tunnel-x1 71795 405
-rail-sr120-west2-m2 70778 2024
-rail-sr120-west2-m2 75748 507
-```
-
-GTA IV 여성 음성 지연은 `session-1796113736` gt 3207031이 2064ms, `session-1796115291` gt 3153836이
-1392ms다. 뽀로로는 `session-1796104950` gt 24950이 3120ms, `session-1796113736` gt 3207664가
-2697ms, `session-1796115291` gt 3156060이 3616ms, `session-1796116593` gt 3147778이 3171ms,
-`session-1796222093` gt 3773478이 2082ms다. 나머지 세 회는 0ms다.
+`replay_suite`의 `RECOMPUTE` 줄은 안내 시각과 경로 준비 뒤 지연을, `recompute_audit`의 `RC` 줄은 다음 안내와
+그 안내가 재탐색 안내를 끊었는지(`cut`)를 적는다.
 
 - "새 경로" 안내는 출발 인사처럼 스피커가 빌 때까지 기다린다. 더 새로운 경로 변경만 이 안내를 대신한다. 전에는
   6 초 뒤 버려져서 운전자가 경로가 바뀐 것을 듣지 못했다(`be8dcb9`).

@@ -84,19 +84,36 @@ fn all_said(root: &Path, id: &str) -> Vec<Said> {
 }
 
 #[test]
-fn a_replacement_routes_recompute_precedes_its_already_due_turn() {
-    // Session 1796119728 run 1, ROUTE line 3357: the seven-point replacement was ready with the right turn
-    // 66 m away. The guide used to say that turn first and delay the reroute by 4.16 s.
+fn the_reroute_news_waits_out_a_turn_it_would_make_late_and_is_heard_whole() {
+    // Session 1796119728 run 1, ROUTE line 3357: the replacement was ready with its right turn 66 m away, too close
+    // for the turn cue to wait for the reroute news. Saying the news first had the turn cut it 16 ms in.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let session = Session::parse(&std::fs::read_to_string(root.join("tests/data/session-1796119728.log")).unwrap());
     let (said, _) = session.replay(&load(root, "snd_default_woman_kor"));
-    let after_ready: Vec<_> = said
-        .iter()
-        .filter(|s| s.run == 1 && s.time_ms >= 3_109_106)
-        .take(2)
-        .map(|s| (s.time_ms, s.say.event))
-        .collect();
-    assert_eq!(after_ready, [(3_109_122, Event::Recompute), (3_109_138, Event::TurnRight)]);
+    let after_ready: Vec<_> =
+        said.iter().filter(|s| s.run == 1 && s.time_ms >= 3_109_106).take(3).map(|s| (s.time_ms, s.say)).collect();
+    let [(turn_at, turn), (news_at, news), (next_at, _)] = after_ready[..] else { panic!("{after_ready:?}") };
+    assert_eq!((turn_at, turn.event), (3_109_122, Event::TurnRight));
+    assert_eq!(news.event, Event::Recompute);
+    assert!(news_at >= turn_at + turn.duration_ms, "the news cut the turn: {after_ready:?}");
+    assert!(next_at >= news_at + news.duration_ms, "the news was cut: {after_ready:?}");
+}
+
+#[test]
+fn a_replacement_that_only_drops_the_passed_point_says_no_reroute() {
+    // Session 1796222093 run 5, ROUTE line 27483: the car stood 7.1 m off a route whose replacement only dropped
+    // its first, passed point and kept the same 21 points on.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let session = Session::parse(&std::fs::read_to_string(root.join("tests/data/session-1796222093.log")).unwrap());
+    for id in VOICES {
+        let (said, _) = session.replay(&load(root, id));
+        let rerouted: Vec<_> = said
+            .iter()
+            .filter(|s| s.run == 5 && (3_771_000..3_790_000).contains(&s.time_ms) && s.say.event == Event::Recompute)
+            .map(|s| s.time_ms)
+            .collect();
+        assert!(rerouted.is_empty(), "{id}: {rerouted:?}");
+    }
 }
 
 #[test]

@@ -2027,15 +2027,13 @@ fn a_turn_cue_is_not_repeated_when_the_game_recalculates_the_same_road() {
 
 #[test]
 fn resnapping_a_standing_car_to_lanes_or_the_wrong_side_is_not_a_departure() {
-    // From a GTA 6 run: the car stood off its route while the game moved the first points toward it and then
-    // snapped the route back onto the same road. Neither redraw changes where the route leads.
+    // From GTA 6 runs: the car stood off its route while the game moved the first points toward it, then drew the
+    // route along the node line of another lane of the same road, 7.6 m over (c1-highway-a-run1, gt 128142).
+    // Neither redraw changes where the route leads.
     let route = build(&[leg(0.0, 1_000.0), turn(90.0, 300.0)]);
-    let beside = |x: f32| {
-        let mut r = route.clone();
-        r.points.iter_mut().for_each(|p| p[0] += x);
-        r
-    };
-    let (road_12, road_27) = (beside(12.0), beside(27.0));
+    let mut lane = route.clone();
+    lane.points.iter_mut().for_each(|p| p[0] += 7.6);
+    let (road_12, road_27) = (lane.clone(), lane);
     let mut guide = Guide::new(book(&[]), limits());
     let mut said = Vec::new();
     let mut along = 0.0f32;
