@@ -3,7 +3,7 @@
 
 use crate::mem::{self, Image};
 use crate::offsets::{path as p, pause as pz, ped, vehicle as veh, weather as w};
-use pqpnavi_core::guide::{self, V3, dist2d};
+use pqpnavi_core::guide::{self, V3};
 
 #[derive(Clone, Debug)]
 pub struct Vehicle {
@@ -166,10 +166,10 @@ pub fn mission_entity(flags: u32) -> bool {
     flags & veh::MISSION_MASK == veh::MISSION_BITS
 }
 
-/// Personal cars are mission entities without either observed player-conversion bit.
-/// A taken ambient car has both bits after conversion and must keep a random voice.
+/// The player's own car is a mission entity before the player gets in; a street car the player takes is not one
+/// then, and carries the taken bits once the game makes it one.
 pub fn personal_vehicle(flags: u32) -> bool {
-    mission_entity(flags) && flags & veh::PLAYER_VEHICLE_BITS == 0
+    mission_entity(flags) && flags & veh::TAKEN_BITS == 0
 }
 
 pub fn vehicle(_img: &Image, ptr: usize) -> Option<Vehicle> {
@@ -184,31 +184,6 @@ pub fn vehicle(_img: &Image, ptr: usize) -> Option<Vehicle> {
         personal: population_flags.map(personal_vehicle),
         population_flags,
     })
-}
-
-/// Allocated vehicles from the factory pool 0xF3E640, nearest first, filtered to a car-like model type 5.
-pub fn vehicles_near(img: &Image, at: V3, radius: f32) -> Vec<Vehicle> {
-    let Some(pool) = mem::ptr(img.at(veh::VEHICLE_POOL)) else { return Vec::new() };
-    let (Some(storage), Some(stride), Some(capacity), Some(slots)) =
-        (mem::ptr(pool), mem::read::<u32>(pool + 8), mem::read::<u32>(pool + 0xC), mem::ptr(pool + 0x28))
-    else { return Vec::new() };
-    if stride != 0x100 || capacity == 0 || capacity > 16_384 { return Vec::new(); }
-    let mut states = vec![0u32; capacity as usize];
-    let mut bytes = vec![0u8; states.len() * 4];
-    if !mem::read_bytes(slots, &mut bytes) { return Vec::new(); }
-    for (state, bytes) in states.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *state = u32::from_le_bytes(*bytes);
-    }
-    let mut found: Vec<_> = states.into_iter().enumerate().filter_map(|(i, state)| {
-        if state & 0x1_FFFF != 0x1_FFFF { return None; }
-        let ptr = storage + i * stride as usize;
-        let info = mem::ptr(ptr + veh::MODEL_INFO)?;
-        if mem::read::<u8>(info + 0x99)? & 7 != 5 { return None; }
-        let v = vehicle(img, ptr)?;
-        (dist2d(v.pos, at) <= radius).then_some(v)
-    }).collect();
-    found.sort_by(|a, b| dist2d(a.pos, at).total_cmp(&dist2d(b.pos, at)));
-    found
 }
 
 /// The player, or None for this sample when it or its car cannot be read whole: a car read that fails is not
@@ -450,7 +425,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_logged_cars_keep_the_owned_voice_only_for_the_personal_ganado() {
+    fn of_the_logged_cars_only_jason_s_ganado_reads_as_his_own() {
+        // PqpNavi.log, Darner play of 2026-12-04: Jason's saved Ganado before entry, at entry and seated, then a
+        // street car he took, at entry and every 10 s on.
         let observations = [
             (0x0044_003F, 0x001C_4F80, true),
             (0x0044_003F, 0x001C_CF80, true),
@@ -477,25 +454,9 @@ mod tests {
             (0x0104_0177, 0x015C_0F80, false),
             (0x0104_0177, 0x015C_0F80, false),
         ];
-        for (guid, flags, expected) in observations {
-            let car = Vehicle {
-                ptr: 0,
-                guid,
-                pos: [0.0; 3],
-                axes: [[0.0; 3]; 3],
-                personal: Some(personal_vehicle(flags)),
-                population_flags: Some(flags),
-            };
-            assert_eq!(car.personal, Some(expected), "guid={guid:08X} flags={flags:08X}");
+        for (guid, flags, own) in observations {
+            assert_eq!(personal_vehicle(flags), own, "guid={guid:08X} flags={flags:08X}");
         }
-    }
-
-    #[test]
-    fn either_conversion_bit_keeps_a_taken_car_out_of_the_owned_voice() {
-        assert!(personal_vehicle(0x001C_0F80));
-        assert!(!personal_vehicle(0x001C_0F80 | veh::PLAYER_VEHICLE_BIT_22));
-        assert!(!personal_vehicle(0x001C_0F80 | veh::PLAYER_VEHICLE_BIT_24));
-        assert!(!personal_vehicle(0x0014_0F80));
     }
 
     #[test]

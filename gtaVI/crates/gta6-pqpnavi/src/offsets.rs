@@ -92,13 +92,12 @@ pub mod vehicle {
     /// 0x20843F0 tests these bits for 0x180000 (POPTYPE_MISSION).
     pub const MISSION_MASK: u32 = 0x38_0000;
     pub const MISSION_BITS: u32 = 0x18_0000;
-    /// Observed on street car 01040177 only after conversion to the player's vehicle.
-    /// Neither bit occurs on personal Ganado 0044003F or the five Mandy ambient controls.
-    pub const PLAYER_VEHICLE_BIT_22: u32 = 0x0040_0000;
-    pub const PLAYER_VEHICLE_BIT_24: u32 = 0x0100_0000;
-    pub const PLAYER_VEHICLE_BITS: u32 = 0x0140_0000;
-    /// Vehicle allocation pool used by factory 0xF3E640 (stride 0x100, slot mask 0x1FFFF).
-    pub const VEHICLE_POOL: usize = 0xABB_E8C8;
+    /// Set on a street car the player took once the game made it a mission entity (01040177: 00140F80 at entry,
+    /// 015C0F80 ten seconds on); never on the personal Ganado (0044003F) nor on five ambient cars. Their writer is
+    /// not traced, so this is an observed marker, not a decoded field.
+    pub const TAKEN_BIT_22: u32 = 0x0040_0000;
+    pub const TAKEN_BIT_24: u32 = 0x0100_0000;
+    pub const TAKEN_BITS: u32 = TAKEN_BIT_22 | TAKEN_BIT_24;
     /// 0x4EB3780: an entity's seat component. One `COMPONENT_TYPE_SIZE` entry per guid type (`(guid >> 17) & 0x1F`)
     /// holds the per-entity slot count, the seat component's slot (0xFF: none), the u16 index table and the pools
     /// (base, element size) by slot.

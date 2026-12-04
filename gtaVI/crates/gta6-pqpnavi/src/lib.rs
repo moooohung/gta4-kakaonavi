@@ -6,7 +6,6 @@
 //! KakaoNavi-style Korean guidance with the shared `pqpnavi-core` guide.
 
 mod autodrive;
-mod car_diag;
 mod autosave;
 mod course;
 mod game;

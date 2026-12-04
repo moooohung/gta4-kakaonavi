@@ -383,6 +383,19 @@ fn owned_car_speaks_pororo_and_f10_switches_only_the_current_car() {
 }
 
 #[test]
+fn a_street_car_the_game_later_marks_keeps_the_random_voice_it_got_on_entry() {
+    let mut d = Drive::new([0.0, 0.0, 0.0]);
+    d.get_in(0xB, false);
+    d.get_in(0xB, true);
+    d.get_in(0xB, false);
+    d.get_out();
+    d.get_in(0xB, true);
+    let entered: Vec<(u32, String, bool)> =
+        d.replay().entered.iter().map(|(_, v)| (v.car, v.voice.clone(), v.owned)).collect();
+    assert_eq!(entered, [(0xB, WOMAN.to_owned(), false), (0xB, WOMAN.to_owned(), false)]);
+}
+
+#[test]
 fn a_car_entered_before_its_personal_flag_reads_gets_its_voice_once_the_flag_reads() {
     let voices = |steps: &[(u32, Option<bool>, bool)]| {
         let mut d = Drive::new([0.0, 0.0, 0.0]);

@@ -29,14 +29,11 @@ impl Pad {
 
 pub const A: u16 = 0x1000;
 pub const B: u16 = 0x2000;
-pub const Y: u16 = 0x8000;
 /// Menu on an Xbox pad.
 pub const START: u16 = 0x0010;
 pub const DPAD_DOWN: u16 = 0x0002;
 pub const RELEASED: Pad = Pad { buttons: 0, lx: 0, ly: 0, rt: 0 };
 const PRESS_A: Pad = Pad { buttons: A, ..RELEASED };
-const PRESS_B: Pad = Pad { buttons: B, ..RELEASED };
-const PRESS_Y: Pad = Pad { buttons: Y, ..RELEASED };
 const PRESS_START: Pad = Pad { buttons: START, ..RELEASED };
 const FORWARD: Pad = Pad { ly: i16::MAX, ..RELEASED };
 const FORWARD_RIGHT: Pad = Pad { lx: i16::MAX, ly: i16::MAX, ..RELEASED };
@@ -61,41 +58,6 @@ const PROBE_MOVES: &[(u32, u32, &str, Pad)] = &[
     (67_500, 82_500, "roam", FORWARD),
 ];
 const PROBE_END_MS: u32 = 84_000;
-const OWNED_END_MS: u32 = 110_000;
-
-/// Walks toward a nearby vehicle using its direction in the player's local right/forward axes.
-pub fn owned_moves_toward(t: u32, target: Option<([f32; 2], f32)>) -> Option<(Option<&'static str>, Pad)> {
-    if t >= OWNED_END_MS { return None; }
-    let approach = || {
-        let pad = match target {
-            Some(([right, forward], distance)) if distance > 1.8 => Pad {
-                lx: (right.clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
-                ly: (forward.clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
-                ..RELEASED
-            },
-            Some(_) => RELEASED,
-            None => FORWARD,
-        };
-        Some((Some("approach"), pad))
-    };
-    match t {
-        0..4_000 => Some((None, RELEASED)),
-        4_000..34_000 | 65_000..95_000 => {
-            let cycle = (t - if t < 34_000 { 4_000 } else { 65_000 }) / 6_000;
-            let phase = (t - if t < 34_000 { 4_000 } else { 65_000 }) % 6_000;
-            if phase < 5_000 { approach() } else { Some((Some("enter"), if cycle % 2 == 0 { PRESS_Y } else { PRESS_A })) }
-        }
-        34_000..64_000 => Some((Some("drive30"), FORWARD.driving())),
-        64_000..65_000 => Some((Some("exit"), PRESS_B)),
-        95_000..110_000 => Some((Some("wait"), RELEASED)),
-        _ => unreachable!(),
-    }
-}
-
-/// The hidden-desktop smoke probe may answer even when a real pad reports input.
-pub fn force_probe(force: bool) {
-    FORCE_PROBE.store(force, Ordering::Release);
-}
 
 /// What the pad holds while the first screen waits, `now` ms into the run.
 pub fn first_screen(now: u32) -> Pad {
@@ -121,7 +83,6 @@ static PACKET: AtomicU32 = AtomicU32::new(0);
 static ARMED_AT: AtomicU32 = AtomicU32::new(0);
 /// The user acted while the pad was armed: it stays disconnected until the next `arm`.
 static CUT: AtomicBool = AtomicBool::new(false);
-static FORCE_PROBE: AtomicBool = AtomicBool::new(false);
 
 /// Holds `pad`, or disconnects with None; while cut, the pad stays disconnected.
 pub fn set(pad: Option<Pad>) {
@@ -172,10 +133,6 @@ fn poll_rule(real_active: bool, armed_at: u32, last: Option<u32>) -> (bool, bool
     (cut, !real_active && !cut)
 }
 
-fn force_probe_pad(virtual_pad: bool, cut_now: bool, force: bool) -> bool {
-    virtual_pad || (force && !cut_now)
-}
-
 /// One XInput poll of user `user`, `real_active` telling whether a real pad there is in use: the virtual pad to
 /// return instead of the real state, whole, with its packet number; None to return the real state untouched. A real
 /// pad in use is never mixed with the virtual one, and on an armed pad it, or any key, mouse or other pad input
@@ -187,10 +144,6 @@ pub fn poll(user: u32, real_active: bool) -> Option<(Pad, u32)> {
     let connected = STATE.load(Ordering::Acquire) & CONNECTED != 0;
     let armed_at = if connected { ARMED_AT.load(Ordering::Acquire) } else { 0 };
     let (cut_now, virtual_pad) = poll_rule(real_active, armed_at, input::last());
-    if cut_now {
-        cut();
-    }
-    let virtual_pad = force_probe_pad(virtual_pad, cut_now, FORCE_PROBE.load(Ordering::Acquire));
     if cut_now {
         cut();
     }

@@ -748,7 +748,7 @@ impl OnScriptThread {
     }
 
     /// The script reference of a game entity, as the title's own handlers make one (0x2A6520(entity, &out, 2)).
-    pub(crate) fn script_ref(&self, entity: usize) -> ScriptRef {
+    fn script_ref(&self, entity: usize) -> ScriptRef {
         let mut out = ScriptRef::default();
         let make: unsafe extern "system" fn(usize, *mut ScriptRef, u32) =
             unsafe { core::mem::transmute::<usize, _>(self.base + MAKE_SCRIPT_REF.rva) };
@@ -802,18 +802,6 @@ pub fn call_teleport_and_set_waypoint(
         },
         timeout,
     )?
-}
-
-/// Test-run helper: move the local player through the game's own SET_ENTITY_COORDS handler.
-pub fn teleport(image: &Image, at: [f32; 3], heading: f32) -> Result<(), String> {
-    install(image)?;
-    run(move |t| {
-        let ped = t.local_player_ped();
-        if ped == ScriptRef::default() { return Err("GET_PLAYER_PED(local) returned no reference".to_owned()); }
-        t.set_entity_coords(ped, at, heading);
-        Ok(())
-    }, Duration::from_secs(15))??;
-    Ok(())
 }
 
 /// A model key: MurmurHash3 x64-128, seed 0, of the lower-case model name; the low 64 bits (h1). The title's
