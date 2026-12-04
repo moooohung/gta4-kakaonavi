@@ -1385,6 +1385,7 @@ fn getting_out_stops_the_cue_that_plays_and_frees_the_speaker() {
     let mut voice = book(&[]);
     voice.insert(phrase::START, 15_000);
     let mut guide = Guide::new(voice, limits());
+    // In the rain, the rain warning and the GPS notice wait behind the greeting.
     let snap = |time_ms, driving: bool| Snapshot {
         time_ms,
         driving,
@@ -1392,14 +1393,20 @@ fn getting_out_stops_the_cue_that_plays_and_frees_the_speaker() {
         heading_deg: 0.0,
         speed: 0.0,
         route: RouteState::Ready(route.clone()),
-        weather: Weather::Clear,
+        weather: Weather::Rain,
         limit: SpeedLimit::City,
     };
     let first = guide.step(&snap(1_000, true));
     assert_eq!(first.say.map(|s| s.event), Some(Event::Start));
     assert!(!first.got_out);
-    assert!(guide.step(&snap(3_000, false)).got_out, "the greeting plays on after the player got out");
-    assert!(!guide.step(&snap(3_100, false)).got_out);
+    let out = guide.step(&snap(3_000, false));
+    assert!(out.got_out, "the greeting plays on after the player got out");
+    assert_eq!(out.say.map(|s| s.event), None, "a notice of the drive plays once the player is on foot");
+    for t in (3_100..5_000).step_by(TICK_MS as usize) {
+        let on_foot = guide.step(&snap(t, false));
+        assert!(!on_foot.got_out);
+        assert_eq!(on_foot.say.map(|s| s.event), None, "on foot at {t}");
+    }
     let back = guide.step(&snap(4_000, true));
     assert_eq!(back.say.map(|s| s.event), Some(Event::Start), "the new greeting waits out the stopped one");
 }
