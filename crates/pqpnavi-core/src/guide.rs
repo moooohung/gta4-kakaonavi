@@ -1949,6 +1949,8 @@ impl Guide {
             if step.got_out {
                 (self.speaking_until, self.busy_until) = (now, now);
             }
+            // The notices waiting for the speaker are about the drive.
+            step.dropped.extend(self.notices.drain(..).map(|n| n.say));
             self.forget_route();
             self.moved_off = false;
             self.last_pos = None;
