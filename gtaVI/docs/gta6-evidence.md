@@ -973,3 +973,11 @@ population type 해석도 정정한다. `3C2FD39`의 `mov ecx,412h`는 BMI `bext
 
 `CARDIAG gt={now} phase={enter|seated|exit|ganado_before_entry} guid={:08X} model={:016X?} population_flags={:08X?} population_type={:?} mission={:?} script={:08X?} hud={:08X?} plate={:?}` 형식으로 한 줄에 기록한다. population type은 `3C2FD39`의 bits 18..21를 `3C2FD60`에서 감소시킨 corrected 값이다. mission은 `20843F0`의 `[entity+0xE8] & 380000 == 180000`이다. script `5B4D4934A2E49B9E`와 HUD `F6C8012824E056C7`는 각각 등록 handler `3C0A820`, `4466BD0`를 호출하며, `C51680`/`7BA630`와 같은 extension class 검사를 먼저 한다. plate는 Ganado에서 관측된 component `0x3B + 0x508`의 8바이트 텍스트다. native 결과가 1초 안에 없으면 `None`으로 기록하고 다음 주기에 다시 읽는다.
 
+### 7.23 Mandy CARDIAG smoke (2026-12-04)
+
+`49fc742` 이후 test marker(`owned_probe=1`)에서만 `vehicle_script_values + plate_text`를 nearest ambient 다섯 대에 반복하고, Ganado attempt29 route(SET_ENTITY_COORDS로 문 옆, pad approach/enter/drive30/exit)를 실행하도록 했다. normal launch의 TestIni는 `owned_probe=false`이며 street sampling과 pad smoke는 꺼진다.
+
+`car-diag-smoke-no-entry.log` 61~66행에 street 다섯 대와 Ganado before-entry 일곱 줄이 있다. 모든 street 값은 population type 5, mission false, script/hud `None`였고 plate는 각각 `CH3  98N`, `IN3  62Z`, `GQ4  11C`, `BR2  96O`, `GS3  77C`였다. Ganado guid `0044001E`는 type 7, mission true, script/hud `None`, plate `J26 4B7`이었다. supervisor에 first-chance/unhandled exception은 없었다.
+
+그러나 Ganado에 실제로 탑승하지 못해 `enter`, `seated`, `exit` 줄은 없다. teleport 호출 뒤 player는 `-3182.61,-6658.35,3.36`에 머물렀고 pad approach/enter 동안도 같은 위치였다. 따라서 이 smoke는 native/plate sampling의 no-fault만 확인했으며 full Ganado seat ≥25 s acceptance는 미달이다. 로그 SHA-256 `3259DA2DCA14145394FA68E429A8C5FC2BA42307145A14ADDF269C71FAF73CFB`, saves는 `kept-saves/20261204-172228`에 보존 후 복원했다.
+

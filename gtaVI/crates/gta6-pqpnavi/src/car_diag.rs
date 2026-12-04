@@ -17,6 +17,7 @@ pub struct CarDiag {
     current: Option<(u32, usize)>,
     next_period: u32,
     ganado_logged: HashSet<u32>,
+    street_logged: HashSet<u32>,
     pending: Vec<Pending>,
 }
 
@@ -31,10 +32,10 @@ struct Pending {
 
 impl CarDiag {
     pub fn new() -> Self {
-        Self { current: None, next_period: 0, ganado_logged: HashSet::new(), pending: Vec::new() }
+        Self { current: None, next_period: 0, ganado_logged: HashSet::new(), street_logged: HashSet::new(), pending: Vec::new() }
     }
 
-    pub fn tick(&mut self, img: &Image, player: &Player, now: u32) {
+    pub fn tick(&mut self, img: &Image, player: &Player, now: u32, sample_streets: bool) {
         self.finish();
         let current = player.vehicle.as_ref().map(|v| (v.guid, v.ptr));
         if current != self.current {
@@ -54,6 +55,14 @@ impl CarDiag {
                 self.next_period = now.wrapping_add(PERIOD_MS);
             }
         } else if now >= self.next_period {
+            if sample_streets && self.street_logged.len() < 5 {
+                for car in world::vehicles_near(img, player.pos, NEARBY_M) {
+                    if self.street_logged.len() == 5 { break; }
+                    if world::model_key(car.ptr) != Some(GANADO) && self.street_logged.insert(car.guid) {
+                        self.sample(img, car, "street_sample", now);
+                    }
+                }
+            }
             for car in world::vehicles_near(img, player.pos, NEARBY_M) {
                 if world::model_key(car.ptr) == Some(GANADO) && self.ganado_logged.insert(car.guid) {
                     self.sample(img, car, "ganado_before_entry", now);

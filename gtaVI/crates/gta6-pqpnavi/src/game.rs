@@ -9,7 +9,7 @@ use crate::guidance;
 use crate::map::{self, RouteMap};
 use crate::mem::{self, Image};
 use crate::navi::{Brain, Car, Frame, frame_line, route_line};
-use crate::offsets::gps::SLOT_COUNT;
+use crate::offsets::{gps::SLOT_COUNT, ped};
 use crate::testpad;
 use crate::world::{self, Player};
 use crate::{input, natives, probe, profile, roads};
@@ -53,6 +53,11 @@ enum PadPhase {
     },
     Probe {
         start_at: u32,
+    },
+    Smoke {
+        start_at: u32,
+        guid: Option<u32>,
+        positioned: bool,
     },
     /// Watching for the moments to take the car over into Auto Drive, for the rest of the run.
     AutoDrive,
@@ -109,6 +114,7 @@ struct TestIni {
     autodrive: bool,
     turns: bool,
     course: Option<Course>,
+    owned_probe: bool,
 }
 
 impl TestIni {
@@ -124,6 +130,7 @@ impl TestIni {
         autodrive: false,
         turns: false,
         course: None,
+        owned_probe: false,
     };
 
     fn load(path: &Path) -> TestIni {
@@ -145,6 +152,7 @@ impl TestIni {
             pause_after_ms: get("pause_after_ms").and_then(|v| v.parse().ok()),
             autodrive: get("autodrive") == Some("1"),
             turns: get("turns") == Some("1"),
+            owned_probe: get("owned_probe") == Some("1"),
             course: Course::parse(get).unwrap_or_else(|e| {
                 log!("COURSE not run: {e}");
                 None
@@ -232,7 +240,7 @@ pub fn run(module: usize) {
                     pause_from = None;
                     log!("TESTPAD gt={now} pause probe done; pad disconnected");
                 }
-                None if pad != PadPhase::Done => pad = test_pad(&img, pad, &mut drive, now),
+                None if pad != PadPhase::Done => pad = test_pad(&img, pad, &mut drive, now, test.owned_probe),
                 None => {}
             }
             if let Some(p) = &mut probe {
@@ -254,7 +262,7 @@ pub fn run(module: usize) {
                 course::start(img.clone(), c, &STOP);
             }
             navi.get_or_insert_with(|| {
-                Navi::start(&img, &dir.join("PqpNavi.ini"), &voices, test.trace, launched == Launch::Test)
+                Navi::start(&img, &dir.join("PqpNavi.ini"), &voices, test.trace, launched == Launch::Test, test.owned_probe)
             })
             .tick(&img, &player, now);
         }));
@@ -278,7 +286,7 @@ fn pad_gated(phase: PadPhase, course_active: bool) -> bool {
 /// Moves the test pad on: A until the first screen gives way to the player ped (the first screen has none),
 /// then the Auto Drive takeover, or the probe moves, each logged with the player's position and heading row so
 /// they can be read against the clocks and the walk. While a course runs, the pad is let go and the phase waits.
-fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> PadPhase {
+fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32, owned_probe: bool) -> PadPhase {
     if pad_gated(phase, course::active()) {
         testpad::set(None);
         return phase;
@@ -287,6 +295,10 @@ fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> Pa
     let next = match phase {
         PadPhase::FirstScreen { probe_after_ms, autodrive } if player.is_some() => {
             log!("TESTPAD gt={now} player ped present; first screen passed");
+            if owned_probe {
+                testpad::force_probe(true);
+                return PadPhase::Smoke { start_at: now + 45_000, guid: None, positioned: false };
+            }
             match (autodrive, probe_after_ms) {
                 (true, _) => {
                     testpad::set(None);
@@ -347,6 +359,43 @@ fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> Pa
                 PadPhase::Probe { start_at }
             }
         },
+        PadPhase::Smoke { start_at, guid, positioned } => {
+            let mut guid = guid;
+            let mut positioned = positioned;
+            if !positioned && let Some(player) = &player {
+                let ganado = world::vehicles_near(img, player.pos, 120.0).into_iter()
+                    .find(|c| world::model_key(c.ptr) == Some(0x65A4_6D35_B8A9_CFAD));
+                if let Some(car) = ganado {
+                    let at = [car.pos[0] - car.axes[0][0] * 2.5, car.pos[1] - car.axes[0][1] * 2.5, car.pos[2] + 0.3];
+                    match natives::teleport(img, at, -51.3) {
+                        Ok(()) => log!("TESTPAD gt={now} ganado teleport={at:?} guid={:08X} called", car.guid),
+                        Err(e) => log!("TESTPAD gt={now} ganado teleport failed: {e}"),
+                    }
+                    (guid, positioned) = (Some(car.guid), true);
+                } else if now >= 45_000 {
+                    let at = [-3182.712, -6653.0615, 2.792503];
+                    match natives::teleport(img, at, -51.3) {
+                        Ok(()) => log!("TESTPAD gt={now} ganado saved-spot teleport={at:?} called"),
+                        Err(e) => log!("TESTPAD gt={now} ganado saved-spot teleport failed: {e}"),
+                    }
+                    positioned = true;
+                }
+            }
+            if now < start_at { return PadPhase::Smoke { start_at, guid, positioned }; }
+            let target = player.as_ref().and_then(|p| smoke_target(img, p, guid));
+            if let Some((name, held)) = testpad::owned_moves_toward(now - start_at, target) {
+                testpad::set(Some(if player.as_ref().is_some_and(|p| p.vehicle.is_some()) { held.driving() } else { held }));
+                if let (Some(name), Some(p)) = (name, &player) {
+                    log!("TESTPAD gt={now} move={name} in_car={} pos={:.2},{:.2},{:.2}", p.vehicle.is_some() as u8, p.pos[0], p.pos[1], p.pos[2]);
+                }
+                PadPhase::Smoke { start_at, guid, positioned }
+            } else {
+                testpad::force_probe(false);
+                testpad::set(None);
+                log!("TESTPAD gt={now} ganado smoke done; pad disconnected");
+                PadPhase::Done
+            }
+        }
         other => other,
     };
     if matches!(next, PadPhase::Done | PadPhase::WaitProbe { .. }) {
@@ -356,6 +405,27 @@ fn test_pad(img: &Image, phase: PadPhase, drive: &mut AutoDrive, now: u32) -> Pa
         log!("TESTPAD gt={now} done; pad disconnected");
     }
     next
+}
+
+fn smoke_target(img: &Image, player: &Player, guid: Option<u32>) -> Option<([f32; 2], f32)> {
+    let right = mem::v3(player.ped + ped::MATRIX)?;
+    let forward = mem::v3(player.ped + ped::MATRIX + 0x10)?;
+    let (ptr, pos) = world::vehicles_near(img, player.pos, 120.0).into_iter()
+        .filter(|c| guid.is_none_or(|g| c.guid == g))
+        .filter(|c| world::model_key(c.ptr) == Some(0x65A4_6D35_B8A9_CFAD))
+        .map(|c| (c.ptr, c.pos))
+        .filter(|(_, pos)| (pos[2] - player.pos[2]).abs() < 3.0)
+        .min_by(|(_, a), (_, b)| {
+            let da = (a[0] - player.pos[0]).powi(2) + (a[1] - player.pos[1]).powi(2);
+            let db = (b[0] - player.pos[0]).powi(2) + (b[1] - player.pos[1]).powi(2);
+            da.total_cmp(&db)
+        })?;
+    let axis = mem::v3(ptr + ped::MATRIX)?;
+    let door = [pos[0] - axis[0] * 2.5, pos[1] - axis[1] * 2.5];
+    let delta = [door[0] - player.pos[0], door[1] - player.pos[1]];
+    let len = (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
+    if len < 0.1 { return Some(([0.0, 0.0], len)); }
+    Some(([(delta[0] * right[0] + delta[1] * right[1]) / len, (delta[0] * forward[0] + delta[1] * forward[1]) / len], len))
 }
 
 fn game_focused() -> bool {
@@ -491,11 +561,12 @@ struct Navi {
     pause: Option<world::Pause>,
     trace: bool,
     car_diag: crate::car_diag::CarDiag,
+    smoke: bool,
     speed_from: Option<SpeedFrom>,
 }
 
 impl Navi {
-    fn start(img: &Image, ini: &Path, voices_dir: &Path, trace: bool, speak_unfocused: bool) -> Navi {
+    fn start(img: &Image, ini: &Path, voices_dir: &Path, trace: bool, speak_unfocused: bool, smoke: bool) -> Navi {
         match natives::install(img) {
             Ok(()) => log!("NATIVES installed; the car's speed is the game's GET_ENTITY_SPEED"),
             Err(e) => log!("NATIVES not installed ({e}); the car's speed comes from its positions"),
@@ -524,6 +595,7 @@ impl Navi {
             pause: None,
             trace,
             car_diag: crate::car_diag::CarDiag::new(),
+            smoke,
             speed_from: None,
         }
     }
@@ -574,7 +646,7 @@ impl Navi {
                 }
             }
         }
-        self.car_diag.tick(img, player, now);
+        self.car_diag.tick(img, player, now, self.smoke);
         // Read before muting again: whether the game's GPS voice stayed muted since the last tick.
         guidance::mute(gps::muted(img));
         if self.speaker.is_some() && !self.installed.is_empty() {
