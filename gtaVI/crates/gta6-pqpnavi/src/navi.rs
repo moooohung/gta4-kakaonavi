@@ -16,7 +16,7 @@ const GAP_MS: u32 = 250;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Car {
     pub guid: u32,
-    /// None until a runtime discriminator has both a personal and a street control.
+    /// The runtime ownership decision from the vehicle's population flags.
     pub personal: Option<bool>,
 }
 

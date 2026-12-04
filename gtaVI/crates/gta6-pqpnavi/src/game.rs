@@ -262,7 +262,7 @@ pub fn run(module: usize) {
                 course::start(img.clone(), c, &STOP);
             }
             navi.get_or_insert_with(|| {
-                Navi::start(&img, &dir.join("PqpNavi.ini"), &voices, test.trace, launched == Launch::Test, test.owned_probe)
+                Navi::start(&img, &dir.join("PqpNavi.ini"), &voices, test.trace, launched == Launch::Test)
             })
             .tick(&img, &player, now);
         }));
@@ -561,12 +561,11 @@ struct Navi {
     pause: Option<world::Pause>,
     trace: bool,
     car_diag: crate::car_diag::CarDiag,
-    smoke: bool,
     speed_from: Option<SpeedFrom>,
 }
 
 impl Navi {
-    fn start(img: &Image, ini: &Path, voices_dir: &Path, trace: bool, speak_unfocused: bool, smoke: bool) -> Navi {
+    fn start(img: &Image, ini: &Path, voices_dir: &Path, trace: bool, speak_unfocused: bool) -> Navi {
         match natives::install(img) {
             Ok(()) => log!("NATIVES installed; the car's speed is the game's GET_ENTITY_SPEED"),
             Err(e) => log!("NATIVES not installed ({e}); the car's speed comes from its positions"),
@@ -595,7 +594,6 @@ impl Navi {
             pause: None,
             trace,
             car_diag: crate::car_diag::CarDiag::new(),
-            smoke,
             speed_from: None,
         }
     }
@@ -646,7 +644,7 @@ impl Navi {
                 }
             }
         }
-        self.car_diag.tick(img, player, now, self.smoke);
+        self.car_diag.tick(player, now);
         // Read before muting again: whether the game's GPS voice stayed muted since the last tick.
         guidance::mute(gps::muted(img));
         if self.speaker.is_some() && !self.installed.is_empty() {

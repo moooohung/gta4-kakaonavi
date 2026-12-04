@@ -89,15 +89,14 @@ pub mod ped {
 }
 
 pub mod vehicle {
-    /// 0x3C2FD39: `bextr ecx,[rax+0E8h],412h` extracts bits 18..21.
-    pub const POP_TYPE_SHIFT: u32 = 18;
-    pub const POP_TYPE_MASK: u32 = 0xF;
     /// 0x20843F0 tests these bits for 0x180000 (POPTYPE_MISSION).
     pub const MISSION_MASK: u32 = 0x38_0000;
     pub const MISSION_BITS: u32 = 0x18_0000;
-    /// 0x3C2FD6B loads the type-name table; raw 1..8 index it after the subtract at 0x3C2FD60.
-    #[allow(dead_code)]
-    pub const POPULATION_TYPES: usize = 0x6536_C64;
+    /// Observed on street car 01040177 only after conversion to the player's vehicle.
+    /// Neither bit occurs on personal Ganado 0044003F or the five Mandy ambient controls.
+    pub const PLAYER_VEHICLE_BIT_22: u32 = 0x0040_0000;
+    pub const PLAYER_VEHICLE_BIT_24: u32 = 0x0100_0000;
+    pub const PLAYER_VEHICLE_BITS: u32 = 0x0140_0000;
     /// Vehicle allocation pool used by factory 0xF3E640 (stride 0x100, slot mask 0x1FFFF).
     pub const VEHICLE_POOL: usize = 0xABB_E8C8;
     /// 0x4EB3780: an entity's seat component. One `COMPONENT_TYPE_SIZE` entry per guid type (`(guid >> 17) & 0x1F`)

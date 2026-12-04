@@ -981,3 +981,42 @@ population type 해석도 정정한다. `3C2FD39`의 `mov ecx,412h`는 BMI `bext
 
 그러나 Ganado에 실제로 탑승하지 못해 `enter`, `seated`, `exit` 줄은 없다. teleport 호출 뒤 player는 `-3182.61,-6658.35,3.36`에 머물렀고 pad approach/enter 동안도 같은 위치였다. 따라서 이 smoke는 native/plate sampling의 no-fault만 확인했으며 full Ganado seat ≥25 s acceptance는 미달이다. 로그 SHA-256 `3259DA2DCA14145394FA68E429A8C5FC2BA42307145A14ADDF269C71FAF73CFB`, saves는 `kept-saves/20261204-172228`에 보존 후 복원했다.
 
+### 7.24 Darner owned-voice discriminator (2026-12-04)
+
+`PqpNavi.log`의 IMAGE 행 590 이후 CARDIAG 24행을 `Select-String -Path G:\Games\GTA.6.Recomp-InsaneRamZes\PqpNavi.log -Pattern '^CARDIAG '`로 분류했다. Ganado `0044003F`는 15행 모두 owned, street `01040177`는 9행 모두 random이다.
+
+| 로그 행 | guid | phase | flags | 판정 |
+|---:|---|---|---|---|
+| 596 | 0044003F | ganado_before_entry | 001C4F80 | owned |
+| 611 | 0044003F | enter | 001CCF80 | owned |
+| 629 | 0044003F | seated | 001C0F80 | owned |
+| 636 | 0044003F | seated | 001C0F80 | owned |
+| 639 | 0044003F | seated | 001C0F80 | owned |
+| 646 | 0044003F | seated | 001C0F80 | owned |
+| 670 | 0044003F | seated | 001C0F80 | owned |
+| 680 | 0044003F | seated | 001C0F80 | owned |
+| 693 | 0044003F | seated | 001C0F80 | owned |
+| 716 | 0044003F | seated | 001C0F80 | owned |
+| 745 | 0044003F | seated | 001C0F80 | owned |
+| 768 | 0044003F | seated | 001C0F80 | owned |
+| 777 | 0044003F | seated | 001C0F80 | owned |
+| 797 | 0044003F | seated | 001C0F80 | owned |
+| 799 | 0044003F | exit | 001C0F80 | owned |
+| 808 | 01040177 | enter | 00140F80 | random |
+| 811 | 01040177 | seated | 015C0F80 | random |
+| 827 | 01040177 | seated | 015C0F80 | random |
+| 835 | 01040177 | seated | 015C0F80 | random |
+| 840 | 01040177 | seated | 015C0F80 | random |
+| 847 | 01040177 | seated | 015C0F80 | random |
+| 880 | 01040177 | seated | 015CC500 | random |
+| 896 | 01040177 | seated | 015C0F80 | random |
+| 899 | 01040177 | exit | 015C0F80 | random |
+
+`0x20843F0`의 `and ecx,[rax+0E8h]`, `cmp ecx,180000h`가 mission type을 읽는다. `SET_ENTITY_AS_MISSION_ENTITY`의 내부 writer `0xCB5900`는 `0xCB59D8`부터 `0xCB59F3`까지 handler를 얻고 `and sil,bl`, extension 포인터를 `rdx`, mask를 `r8d`로 넘겨 `call [rax+80h]`를 한다. 재현은 `cargo run -q -p gta6-recon -- disasm cb5900 0x280`와 `cargo run -q -p gta6-recon -- xrefs cb5900`이다. 그러나 이 dispatch만으로 bit 22와 bit 24를 쓰는 최종 instruction은 확인하지 못했다. 두 bit의 정확한 writer는 Open이다.
+
+판정은 `mission_entity(flags) && flags & 0x01400000 == 0`이다. bit 22 `0x00400000`와 bit 24 `0x01000000`은 이름을 추측하지 않고 `PLAYER_VEHICLE_BIT_22`, `PLAYER_VEHICLE_BIT_24`로 뒀다. 근거는 Ganado 15행과 Mandy ambient 5행에는 둘 다 없고, taken street 9행에는 enter 이후 둘 다 있다는 사실뿐이다. `world::tests::the_logged_cars_keep_the_owned_voice_only_for_the_personal_ganado`가 위 24개 flag sequence를 그대로 feed한다. 재현은 `cargo test -p gta6-pqpnavi --lib the_logged_cars_keep_the_owned_voice_only_for_the_personal_ganado`이다.
+
+재탑승은 `Cars`가 guid의 voice를 보존하므로 taken car는 계속 random이다. 저장 후 reload는 process가 새로 읽는 restored flags를 같은 규칙으로 분류한다. 두 경우 모두 이 로그에 실제 재탑승/reload 관측은 없어 runtime evidence는 Open이다. Story mission car도 type 7이고 conversion bit가 없을 수 있어 이 규칙만으로 personal과 구분하지 못한다. 해당 관측이 없는 한 story mission car의 owned voice 방지는 Open이다.
+
+`CARDIAG`, script/HUD native, plate read와 street sampling을 제거했다. 일반 `CAR gt={now} guid={:08X} own={:?} flags={:08X?}` logging만 남겼다.
+

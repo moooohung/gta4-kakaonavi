@@ -12,13 +12,9 @@ pub struct Vehicle {
     pub pos: V3,
     /// Right, forward and up rows of the entity matrix.
     pub axes: [V3; 3],
-    /// Diagnostic only: no runtime discriminator has both a personal and a street observation.
+    /// The runtime ownership decision from CEntity+0xE8.
     pub personal: Option<bool>,
-    /// CEntity+0xE8; 0x20843F0 tests bits 19..21 for POPTYPE_MISSION.
     pub population_flags: Option<u32>,
-    pub mission_entity: Option<bool>,
-    /// 0x3C2FD39 extracts bits 18..21; 0x3C2FD60 decrements and maps raw 1..8.
-    pub population_type: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,25 +104,6 @@ pub fn driver_handle(img: &Image, car_guid: u32) -> Option<u32> {
     mem::read::<u32>(seats + veh::SEAT_HANDLES)
 }
 
-/// Plate text from component 0x3B +0x508, the Ganado's observed `J26 4B7` field.
-pub fn plate_text(img: &Image, guid: u32) -> Option<String> {
-    let component = vehicle_components_slot(img, guid, 0x3B)?;
-    let mut bytes = [0u8; 8];
-    mem::read_bytes(component + 0x508, &mut bytes).then(|| {
-        String::from_utf8_lossy(&bytes).trim_matches(['\0', ' ']).to_owned()
-    }).filter(|s| !s.is_empty())
-}
-
-fn vehicle_components_slot(img: &Image, guid: u32, wanted: usize) -> Option<usize> {
-    let kind = ((guid >> veh::GUID_TYPE_SHIFT) & veh::GUID_TYPE_BITS) as usize;
-    let table = img.at(veh::COMPONENT_TYPES + kind * veh::COMPONENT_TYPE_SIZE);
-    let slots = mem::read::<u32>(table + veh::TYPE_SLOTS)?;
-    let at = (guid & ped::GUID_INDEX_MASK).wrapping_mul(slots).wrapping_add(wanted as u32);
-    let index = mem::read::<u16>(mem::ptr(table + veh::TYPE_INDICES)? + at as usize * 2).filter(|&i| i != 0xFFFF)?;
-    let pool = mem::ptr(table + veh::TYPE_POOLS)? + wanted * 0x10;
-    Some(mem::ptr(pool)? + index as usize * mem::read::<usize>(pool + 8)?)
-}
-
 /// An entity's position row: x, y, z within its 32 m cell, then the cell's x and y index.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Located {
@@ -184,14 +161,15 @@ pub fn position(entity: usize) -> Option<V3> {
     located(entity).map(|l| l.world())
 }
 
-pub fn population_type(flags: u32) -> Option<u8> {
-    let raw = flags >> veh::POP_TYPE_SHIFT & veh::POP_TYPE_MASK;
-    raw.checked_sub(1).filter(|&i| i < 8).map(|i| i as u8 + 1)
-}
-
 /// 0x20843F0: CEntity+0xE8 bits 19..21 all set means POPTYPE_MISSION.
 pub fn mission_entity(flags: u32) -> bool {
     flags & veh::MISSION_MASK == veh::MISSION_BITS
+}
+
+/// Personal cars are mission entities without either observed player-conversion bit.
+/// A taken ambient car has both bits after conversion and must keep a random voice.
+pub fn personal_vehicle(flags: u32) -> bool {
+    mission_entity(flags) && flags & veh::PLAYER_VEHICLE_BITS == 0
 }
 
 pub fn vehicle(_img: &Image, ptr: usize) -> Option<Vehicle> {
@@ -203,10 +181,8 @@ pub fn vehicle(_img: &Image, ptr: usize) -> Option<Vehicle> {
         guid,
         pos: position(ptr)?,
         axes: [mem::v3(m)?, mem::v3(m + 0x10)?, mem::v3(m + 0x20)?],
-        personal: None,
+        personal: population_flags.map(personal_vehicle),
         population_flags,
-        population_type: population_flags.and_then(population_type),
-        mission_entity: population_flags.map(mission_entity),
     })
 }
 
@@ -474,31 +450,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn population_and_mission_fields_match_the_game_instruction_extracts() {
-        assert_eq!(population_type(0), None);
-        assert_eq!(population_type(0x001C_0F80), Some(7));
-        assert_eq!(population_type(0x001C_CF80), Some(7));
-        assert_eq!(population_type(0x001C_C500), Some(7));
-        assert!(mission_entity(0x001C_CF80));
-        assert!(!mission_entity(0x000C_CF80));
+    fn the_logged_cars_keep_the_owned_voice_only_for_the_personal_ganado() {
+        let observations = [
+            (0x0044_003F, 0x001C_4F80, true),
+            (0x0044_003F, 0x001C_CF80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0104_0177, 0x0014_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_C500, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+        ];
+        for (guid, flags, expected) in observations {
+            let car = Vehicle {
+                ptr: 0,
+                guid,
+                pos: [0.0; 3],
+                axes: [[0.0; 3]; 3],
+                personal: Some(personal_vehicle(flags)),
+                population_flags: Some(flags),
+            };
+            assert_eq!(car.personal, Some(expected), "guid={guid:08X} flags={flags:08X}");
+        }
     }
 
     #[test]
-    fn the_recorded_ganado_is_not_an_owned_voice_decision_without_a_street_control() {
-        for flags in [0x001C_CF80, 0x001C_0F80, 0x001C_C500] {
-            let car = Vehicle {
-                ptr: 0,
-                guid: 0x0044_0032,
-                pos: [0.0; 3],
-                axes: [[0.0; 3]; 3],
-                personal: None,
-                population_flags: Some(flags),
-                mission_entity: Some(mission_entity(flags)),
-                population_type: population_type(flags),
-            };
-            assert_eq!(car.mission_entity, Some(true));
-            assert_eq!(car.personal, None, "mission state alone must not select the owned voice");
-        }
+    fn either_conversion_bit_keeps_a_taken_car_out_of_the_owned_voice() {
+        assert!(personal_vehicle(0x001C_0F80));
+        assert!(!personal_vehicle(0x001C_0F80 | veh::PLAYER_VEHICLE_BIT_22));
+        assert!(!personal_vehicle(0x001C_0F80 | veh::PLAYER_VEHICLE_BIT_24));
+        assert!(!personal_vehicle(0x0014_0F80));
     }
 
     #[test]
