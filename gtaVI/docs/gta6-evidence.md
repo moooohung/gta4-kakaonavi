@@ -917,3 +917,59 @@ Map data from Open GTA 6 Map (fbritoferreira), CC BY 4.0: <https://github.com/fb
 
 **로그**. `personal-m4.log` `95593A28CF16152F` 4,948줄, `.supervisor.log` `21A76AF673B96ECE`, `.meter.txt` `4750B462828927ED`. 사용자의 일반 플레이 로그는 복원된 파일의 SHA-256 앞 16자리가 `9FD6A1270288B928`다.
 
+### 7.17 저장 serializer 계측 (2026-12-04)
+
+`PersonalVehicleSaveData` type descriptor(`0x69595E8`)의 field descriptor 표는 RVA `0x6959518`부터 0x28바이트 간격으로 다섯 필드를 담는다. 오프셋은 각각 `0x30`, `0x34`, `0x38`, `0x3C`, `0x3D`이고, `0x34` 필드의 runtime hash는 `0xFCD9E891`이다. Mandy 저장 로드 중 serializer 호출 `0x115DA5`를 후킹해 실제 필드 주소를 기록했다. `serial-scan-attempt10.log` 68행은 object `E1B410680`, field `E1B4106B4`(`object+0x34`), 값 `CC957C43`를 보여준다. 따라서 저장 객체의 serial 오프셋 `+0x34`은 런타임으로 확인됐다. 같은 행의 object 첫 `0x34`바이트는 모두 0이고 `+0x34` 뒤에는 16바이트 hash가 있다.
+
+`LastDrivenVehicleSaveData`에 대응하는 저장 객체는 `serial-scan-attempt10.log` 69행에서 object `E1B408DE0`, field `E1B408DF4`(`object+0x14`), 값 `CC957C43`로 기록됐다. object 앞 12바이트는 저장 위치 `-3239.66,-6650.11,3.74`의 f32 세 개이고, `+0x1E`에는 plate ASCII `956901`이 있다. 이 주소는 저장 buffer 안의 객체이며, 현재 개인 차량 serial을 읽는 상주 runtime 경로는 아직 증명하지 못했다.
+
+후킹 지점 `0x115DA5`의 원래 15바이트는 `FF 50 10 4C 89 E9 48 89 EA 41 B8 99 D8 E5 49`다. DLL은 이 자리에 14바이트 absolute indirect jump와 NOP를 쓰고, 원래 field serializer 호출을 수행한 뒤 object/field/stack을 기록한다. `serial-scan-attempt14.log`의 stack dump에는 image RVA `0x6959533`(`+0x34` field descriptor), `0x65A0890`, `0x40628D5`, `0x4064C0E`, `0x4B95B`가 있다. `0x4062610`과 `0x4064BA0`은 공통 array/field serializer이며, 아직 vehicle inventory serial을 쓰는 game 함수까지 연결하지 못했다.
+
+Mandy 시험은 계속 `darner.exe`가 없을 때만 실행했고 복원은 `pending=False`로 끝났다. `serial-scan-attempt8.log` SHA-256 `58686D7F452FE8861B3C3986291EBE20E436C7068BF1245525359791EF0B7F81`, attempt9 `DB992E793628D793702699C6281EA7D06F68FA997D774B32A59DF1820EDABEEE`, attempt10 `269B96586CE4D525610C68D7A61ECC39388EA14D9492001F8FECF4AD00C498C8`, attempt11 `79DDADB04C5371514D4B141AD58AC276E53A8527A6298205CE1F77A036C68A1C`, attempt12 `DC7A092E44D8DF489A6D80FBD1AB75DEF4613061A6275B844BCFFB0B1DAA8553`, attempt13 `FE897F07061E1CBDF58720083DDD6E66E12E46E047B3E051B185E9FB24EDBE25`, attempt14 `BE17706B37858AD5AB273CB79A0D37CBAB03CC6A1CC036B71E0D3D3764E12165`, attempt15 `F9C8B61C33A38EFE536F2E475096EDF01863D02F2398D3F5437E0C8C3ACA3`, attempt16 `0CEAEE2A24720C5242F0DE46CD78B3C24F60C876B82BB21D9B065820177C4551`이다.
+
+### 7.18 저장 필드 의미와 Ganado 탑승 재관측 (2026-12-04)
+
+Noamb15/gta6-ps5-to-victory v2.2.0의 Rust `asav::decrypt_save`로 복원된 Mandy autosave(`SARC0015~f3ad35e1a05a7da0/v20/0`)를 다시 복호화했다. `integrity=passed`, JSAV 1,006,688바이트, JSON body 1,005,014바이트였다. JSON의 `ScriptSaveBlocks/16/$0x24d043f2/$0x39f9d084/$0x45a134ec`에서 `$0x0e889caa`(`PersonalVehicleSaveData`)는 model `0x7B9EFAB1`, position `-3239.662842,-6650.114746,3.742162`, heading `2.299582`, `$0xfc9de891=1132238284`(`0x437C95CC`)를 담는다. `$0x7babc747`(`LastDrivenVehicleSaveData`)의 첫 항목도 같은 serial이고 `$0x24757f18=120274932`(`player_jason`)이며 둘째 항목은 Lucia의 `serial=-1`이다. `gta6-recon joaat SerialNumber`는 `fc9de891`를 반환한다. 따라서 `0xFC9DE891`은 저장 JSON에서 `SerialNumber` 필드명에 대응한다.
+
+`0x69595F8`의 `PersonalVehicleSaveData` descriptor는 field offsets `0x30`, `0x34`, `0x38`, `0x3C`, `0x3D`를 담고, `0x6959548`의 field descriptor hash는 `0xFC9DE891`다. `0x6959920`의 `LastDrivenVehicleSaveData` descriptor는 field id `0x33`, `0x73`을 담고 대응 descriptor는 `0x695E715`다. serializer 관측에서 personal object의 `+0x34`와 last-driven object의 `+0x14`이 같은 serial을 기록했다. 이는 저장 객체의 layout 의미이지 spawned `CVehicle` entity의 live field 주소는 아니다.
+
+Mandy attempt29는 저장 위치 근처에서 Ganado model `65A46D35B8A9CFAD`, guid `00440033`, `driver_player=Some(true)`를 기록했다. `CAR`의 serial과 current personal serial은 모두 `None`이었다. 탑승 후 whole-process `proc-scan 437C95CC`는 13건을 찾았다. `E1B4116B4`는 serializer가 쓰는 temporary object의 `+0x34`이고, `E1B478068`은 JSON text buffer 안의 serial이다. `56CDEAAF0`과 `E772DAAF0`의 두 반복 값은 64KiB/3.5MiB private region에 있지만 stack인지 상주 inventory record인지 증명하지 못했다. Ganado entity와 모든 allocated component, 한 단계 pointer 범위에서는 serial을 찾지 못했다. `proc-scan 7B9EFAB1`의 유일한 hit `E1B474218`도 model hash를 담은 schema registration table이었다.
+
+attempt29 로그 SHA-256은 `4F3428BC1839BD10459AE8F97BD1C890F299997E51CCE30B7634FF70AD7ED264`이다. 4298행은 `CAR gt=164670 guid=00440033 model=Some(65A46D35B8A9CFAD) serial=None current_personal_serial=None personal=None historical=None ptr=DFC369C40 component=None flags=None driver_player=Some(true)`, 4366행은 `CAR save job queued guid=00440033`를 기록한다. 시험 후 saves는 `_pqpnavi-test/kept-saves/20261204-135613`으로 보존하고 복원했으며 게임 프로세스와 pending 표시는 남지 않았다.
+
+따라서 현재까지 확인된 것은 저장 schema와 serializer buffer뿐이다. spawned vehicle inventory serial의 상주 주소, character별 current personal serial의 상주 주소, street car negative 관측은 여전히 미확정이다. `Vehicle.personal`은 두 serial이 모두 읽힐 때만 비교하며 historical bit은 음성 선택에 쓰지 않는다.
+
+### 7.19 하드웨어 watchpoint 시도와 복원 (2026-12-04)
+
+`serial-scan-attempt31.log`는 personal field `E1B4106B4`에 read/write watchpoint를 건 첫 시험이다. 171행은 `SERIALWATCH armed address=E1B4106B4 thread=21048`, 200행은 `SERIALWRITE ... rip=7FFA4167CCB2`를 기록했다. 이 RIP은 game image(`7FF92BC70000` 밖)의 프록시 DLL 안이라 게임 writer가 아니다. DR7의 RW 값을 write-only로 바꾼 attempt32에서는 같은 주소의 이후 write가 없었다. 읽힌 field는 로드 때 채워지는 임시 buffer로 보이며, 그 뒤 game code가 다시 접근하지 않았다.
+
+원래 field call 전에 watchpoint을 걸려는 attempt34는 naked stub에서 `rax`를 call 전에 읽어 call이 값을 바꾸는 실수로 `xinput1_4.dll+0x90d4f`에서 `read 0x460` 예외가 났다. `rax`를 원래 vtable call 직전에 다시 읽도록 고친 뒤도, 현재 thread context에 `RtlCaptureContext`/`SetThreadContext`를 쓰는 attempt36은 플레이어가 저장 위치로 로드되지 않고 `0,0,1`에 머물렀다. 이 실험 코드와 두 번째 force-save는 모두 제거했다. 게임 프로세스와 pending 표시는 복원 후 남지 않았다.
+
+보존 로그는 attempt31 `74CB6E4BAAFCD822A554486E22446DF3C25AB955850A8A16A13AC2B06B1213D1`, attempt32 `B70ABC72FEA08AFD2C1B24C4AA7C1B21A4E4D9AD462509CF3C4182285996A000`, attempt33 `D75619BA00EE944063C462B450A76B5D0ADA606371458D079F1F625FE576FB3D`, attempt34 `174302A17CD29080C3164A3C1C48C24FF9EC42306BCDD78C531DFAF4E0B3B92E`, attempt35 `03AA74D73B371536D65BF290E8B89D6B0387C140BA7C4A59579E6148CE2C5BA3`, attempt36 `D9AC14F5E49CB04899C1A61045A0001C46837CC4173C5997C18B9FF89BD14065`이다.
+
+### 7.20 runtime identity 후보와 남은 negative (2026-12-04)
+
+`gta6-recon native-handlers`는 `0x3C0A5A0=492847A4521D779D`, `0x3C0A820=5B4D4934A2E49B9E`, `0x3C0D820=B24B442EEC7E6F09`, `0x4466BD0=F6C8012824E056C7`를 각각 등록한다. `0x3C2FD39..0x3C2FD72`는 `[entity+0xE8]`에서 4비트를 추출하고 `0x6536C64` 표로 바꾼다. `0x20843F0`은 `[entity+0xE8] & 0x380000 == 0x180000`을 검사한다. `0x3C2F9E0`은 entity의 script extension를 얻고 vtable `+0x38` 결과의 `+0x18` script hash를 읽는다. HUD query `0x5BAD560 -> 0x1DB6730`는 `+0x20`이 entity guid인 record를 찾는다.
+
+Mandy `runtime-discriminator-attempt6-ganado.log` 3752행은 Ganado guid `00440032`, model `65A46D35B8A9CFAD`, `driver_player=Some(true)`, `population_flags=001CCF80`, `population_type=8`, `mission_entity=true`를 기록했다. 3793~3794행은 `script=00000006`, `handle=00000000`이다. 4325행과 4373행도 같은 차량의 재탑승에서 같은 population/script 값을 보여준다. component 59의 `+0x508`에는 `J26 4B7`가 있었지만 저장의 `956901`과 달랐다. 따라서 plate, HUD handle, population type만으로는 아직 판정하지 않는다.
+
+street negative는 얻지 못했다. attempt7~13은 서로 다른 ambient model과 문 옆 teleport를 시도했지만 `CAR` 줄 없이 끝났다. 예를 들어 attempt13의 `00840004`는 문 옆에서 `Y`/`A`를 번갈아 눌렀지만 탑승하지 않았다. script-spawned 차량은 negative로 쓰지 않았다. 최종 diagnostic build는 `personal=None`으로 두어 historical bit이 owned voice를 선택하지 못하게 하고, Darner 일반 플레이에서 개인 차량과 street/stolen 차량의 `CAR`, `CARSCRIPT`, `CARHUD`를 모으도록 남겼다.
+
+### 7.21 네이티브 탑승 시도와 참조 해석 차단 (2026-12-04)
+
+`SET_PED_INTO_VEHICLE` 등록은 `E:\nabi\gta6-disasm\runs\suite\runtime-discriminator-handlers.txt:6415`에서 `04bfa240 ee3a097b6582f6eb [0v 2v 4i] 2145ef0`으로 확인된다. `04BFA240`는 인자를 `2145EF0`에 전달하고, 그 구현은 `2145F23 -> D35050 -> 4372D0`으로 차량 참조를 해석한다. `D35050`은 해석 결과의 vtable `+8`을 `F820AAA9` 검사에 호출한다. 따라서 ambient 차량의 참조가 이 경로에서 유효하지 않으면 네이티브 자체가 탑승 전에 fault 낸다.
+
+population type 해석도 정정한다. `3C2FD39`의 `mov ecx,412h`는 BMI `bextr`의 start `0x12`(18), length `0x04`이므로 `[entity+0xE8]`의 bits 18..21을 추출한다. `3C2FD60`에서 1을 빼고 1..8일 때만 `6536C64` 표를 읽는다. Ganado flags `001C4F80`의 raw type은 7이고 mission mask `380000` 값은 `180000`이다. Street 후보 flags `00140E80`의 raw type은 5이고 mission 값은 `140000`이다. 이전 §7.20의 type 8은 잘못된 비트 추출에서 왔으며 무효다.
+
+`runtime-discriminator-native-warp-blocked.log` 74~79행은 warp 전 실제 관측이다. Ganado guid `00440010`, model `65A46D35B8A9CFAD`, ptr `DFC367940`, population flags `001C4F80`, raw type 7, mission true, driver empty, HUD handle zero이고 component 59 `+0x508`는 `J26 4B7`이다. Street 후보 guid `00440015`, model `F8725D4D916C3935`, ptr `DFC367E40`, population flags `00140E80`, raw type 5, mission false, driver empty, component 59의 plate-like run은 `44489`이다. script/hud native은 89~94행에서 street `00440015=None,None`, Ganado `00440010=Some(00000007),Some(00000000)`을 기록했다. 다른 다섯 대는 75~79행과 91~94행에 있다.
+
+84행의 warp 이후 street values를 읽기 전에 `leonida-image+0xD3506D`가 `read 0xFFFFFFFFFFFFFFFF`로 fault 났다. stack은 `D3506D <- 2145F28 <- 4BFA285`이다. `2A6520` 경로와 `445690` fallback을 각각 시도했지만 같은 address에서 실패했다. 이는 warp 자체가 street values를 바꾼 것이 아니라, 네이티브가 values를 바꾸기 전에 참조 해석에서 죽은 경우다. 따라서 after-entry/30 s/after-exit 값과 Ganado 재탑승 값은 없고 discriminator를 구현하지 않았다.
+
+재현 명령은 `Select-String -Path E:\nabi\gta6-disasm\runs\suite\runtime-discriminator-native-warp-blocked.log -Pattern 'IDENT|PROBE ownership'`, `Select-String -Path G:\Games\GTA.6.Recomp-InsaneRamZes\_pqpnavi-test\supervisor.log -Pattern 'first-chance exception|D3506D|2145F28|4BFA285'`, `cargo run -q -p gta6-recon -- disasm 3c2fd10 0xa0`, `cargo run -q -p gta6-recon -- disasm 20843f0 0x50`, `cargo run -q -p gta6-recon -- disasm 2145ef0 0x120`, `cargo run -q -p gta6-recon -- disasm d35050 0x50`이다. 로그 SHA-256은 `0C558A793AE7B5975FA0193591A7449CB112E511689A9A44ABD020D9298FE200`이고 시험 후 saves는 `kept-saves/20261204-165746`에 보존 후 복원했다.
+
+### 7.22 Darner 일반 플레이 읽기 전용 진단 (2026-12-04)
+
+`fix/owned-voice-runtime-discriminator`은 `8a7271d` 위에 있으며 `Vehicle.personal=None`을 유지한다. 일반 플레이에서는 `Navi::tick -> CarDiag::tick`만 차량 guid/ptr 변화, 탑승 중 10초, 하차 once, streamed Ganado를 관측한다. pad/warp/spawn/drive task는 normal launch에서 실행하지 않으며 test-only `runtime_probe` 코드는 제거했다.
+
+`CARDIAG gt={now} phase={enter|seated|exit|ganado_before_entry} guid={:08X} model={:016X?} population_flags={:08X?} population_type={:?} mission={:?} script={:08X?} hud={:08X?} plate={:?}` 형식으로 한 줄에 기록한다. population type은 `3C2FD39`의 bits 18..21를 `3C2FD60`에서 감소시킨 corrected 값이다. mission은 `20843F0`의 `[entity+0xE8] & 380000 == 180000`이다. script `5B4D4934A2E49B9E`와 HUD `F6C8012824E056C7`는 각각 등록 handler `3C0A820`, `4466BD0`를 호출하며, `C51680`/`7BA630`와 같은 extension class 검사를 먼저 한다. plate는 Ganado에서 관측된 component `0x3B + 0x508`의 8바이트 텍스트다. native 결과가 1초 안에 없으면 `None`으로 기록하고 다음 주기에 다시 읽는다.
+

@@ -490,7 +490,7 @@ struct Navi {
     /// The game's pause bytes as last read; None while unreadable.
     pause: Option<world::Pause>,
     trace: bool,
-    car_seen: Option<(u32, Option<bool>)>,
+    car_diag: crate::car_diag::CarDiag,
     speed_from: Option<SpeedFrom>,
 }
 
@@ -523,7 +523,7 @@ impl Navi {
             speak_unfocused,
             pause: None,
             trace,
-            car_seen: None,
+            car_diag: crate::car_diag::CarDiag::new(),
             speed_from: None,
         }
     }
@@ -574,11 +574,7 @@ impl Navi {
                 }
             }
         }
-        let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal));
-        if seen != self.car_seen {
-            self.car_seen = seen;
-            log!("CAR gt={now} car={:?} ptr={:X?}", seen, player.vehicle.as_ref().map(|v| v.ptr));
-        }
+        self.car_diag.tick(img, player, now);
         // Read before muting again: whether the game's GPS voice stayed muted since the last tick.
         guidance::mute(gps::muted(img));
         if self.speaker.is_some() && !self.installed.is_empty() {

@@ -3,7 +3,7 @@
 
 use crate::mem::{self, Image};
 use crate::offsets::{path as p, pause as pz, ped, vehicle as veh, weather as w};
-use pqpnavi_core::guide::{self, V3};
+use pqpnavi_core::guide::{self, V3, dist2d};
 
 #[derive(Clone, Debug)]
 pub struct Vehicle {
@@ -12,8 +12,13 @@ pub struct Vehicle {
     pub pos: V3,
     /// Right, forward and up rows of the entity matrix.
     pub axes: [V3; 3],
-    /// SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER's marker; None when its component cannot be read.
+    /// Diagnostic only: no runtime discriminator has both a personal and a street observation.
     pub personal: Option<bool>,
+    /// CEntity+0xE8; 0x20843F0 tests bits 19..21 for POPTYPE_MISSION.
+    pub population_flags: Option<u32>,
+    pub mission_entity: Option<bool>,
+    /// 0x3C2FD39 extracts bits 18..21; 0x3C2FD60 decrements and maps raw 1..8.
+    pub population_type: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,20 +108,23 @@ pub fn driver_handle(img: &Image, car_guid: u32) -> Option<u32> {
     mem::read::<u32>(seats + veh::SEAT_HANDLES)
 }
 
-fn owned_marker(flags: u32) -> bool {
-    flags & veh::OWNED_BIT != 0
+/// Plate text from component 0x3B +0x508, the Ganado's observed `J26 4B7` field.
+pub fn plate_text(img: &Image, guid: u32) -> Option<String> {
+    let component = vehicle_components_slot(img, guid, 0x3B)?;
+    let mut bytes = [0u8; 8];
+    mem::read_bytes(component + 0x508, &mut bytes).then(|| {
+        String::from_utf8_lossy(&bytes).trim_matches(['\0', ' ']).to_owned()
+    }).filter(|s| !s.is_empty())
 }
 
-pub fn owned_by_player(img: &Image, guid: u32) -> Option<bool> {
+fn vehicle_components_slot(img: &Image, guid: u32, wanted: usize) -> Option<usize> {
     let kind = ((guid >> veh::GUID_TYPE_SHIFT) & veh::GUID_TYPE_BITS) as usize;
     let table = img.at(veh::COMPONENT_TYPES + kind * veh::COMPONENT_TYPE_SIZE);
-    let slots = mem::read::<u32>(table + veh::TYPE_SLOTS).filter(|&s| s != 0)?;
-    let slot = u32::from(veh::OWNED_COMPONENT);
-    let at = (guid & ped::GUID_INDEX_MASK).wrapping_mul(slots).wrapping_add(slot);
+    let slots = mem::read::<u32>(table + veh::TYPE_SLOTS)?;
+    let at = (guid & ped::GUID_INDEX_MASK).wrapping_mul(slots).wrapping_add(wanted as u32);
     let index = mem::read::<u16>(mem::ptr(table + veh::TYPE_INDICES)? + at as usize * 2).filter(|&i| i != 0xFFFF)?;
-    let pool = mem::ptr(table + veh::TYPE_POOLS)? + slot as usize * 0x10;
-    let component = mem::ptr(pool)? + index as usize * mem::read::<usize>(pool + 8)?;
-    Some(owned_marker(mem::read::<u32>(component + veh::OWNED_FLAGS)?))
+    let pool = mem::ptr(table + veh::TYPE_POOLS)? + wanted * 0x10;
+    Some(mem::ptr(pool)? + index as usize * mem::read::<usize>(pool + 8)?)
 }
 
 /// An entity's position row: x, y, z within its 32 m cell, then the cell's x and y index.
@@ -176,16 +184,55 @@ pub fn position(entity: usize) -> Option<V3> {
     located(entity).map(|l| l.world())
 }
 
-pub fn vehicle(img: &Image, ptr: usize) -> Option<Vehicle> {
+pub fn population_type(flags: u32) -> Option<u8> {
+    let raw = flags >> veh::POP_TYPE_SHIFT & veh::POP_TYPE_MASK;
+    raw.checked_sub(1).filter(|&i| i < 8).map(|i| i as u8 + 1)
+}
+
+/// 0x20843F0: CEntity+0xE8 bits 19..21 all set means POPTYPE_MISSION.
+pub fn mission_entity(flags: u32) -> bool {
+    flags & veh::MISSION_MASK == veh::MISSION_BITS
+}
+
+pub fn vehicle(_img: &Image, ptr: usize) -> Option<Vehicle> {
     let guid = mem::read::<u32>(ptr + ped::GUID)?;
     let m = ptr + ped::MATRIX;
+    let population_flags = mem::read::<u32>(ptr + 0xE8);
     Some(Vehicle {
         ptr,
         guid,
         pos: position(ptr)?,
         axes: [mem::v3(m)?, mem::v3(m + 0x10)?, mem::v3(m + 0x20)?],
-        personal: owned_by_player(img, guid),
+        personal: None,
+        population_flags,
+        population_type: population_flags.and_then(population_type),
+        mission_entity: population_flags.map(mission_entity),
     })
+}
+
+/// Allocated vehicles from the factory pool 0xF3E640, nearest first, filtered to a car-like model type 5.
+pub fn vehicles_near(img: &Image, at: V3, radius: f32) -> Vec<Vehicle> {
+    let Some(pool) = mem::ptr(img.at(veh::VEHICLE_POOL)) else { return Vec::new() };
+    let (Some(storage), Some(stride), Some(capacity), Some(slots)) =
+        (mem::ptr(pool), mem::read::<u32>(pool + 8), mem::read::<u32>(pool + 0xC), mem::ptr(pool + 0x28))
+    else { return Vec::new() };
+    if stride != 0x100 || capacity == 0 || capacity > 16_384 { return Vec::new(); }
+    let mut states = vec![0u32; capacity as usize];
+    let mut bytes = vec![0u8; states.len() * 4];
+    if !mem::read_bytes(slots, &mut bytes) { return Vec::new(); }
+    for (state, bytes) in states.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *state = u32::from_le_bytes(*bytes);
+    }
+    let mut found: Vec<_> = states.into_iter().enumerate().filter_map(|(i, state)| {
+        if state & 0x1_FFFF != 0x1_FFFF { return None; }
+        let ptr = storage + i * stride as usize;
+        let info = mem::ptr(ptr + veh::MODEL_INFO)?;
+        if mem::read::<u8>(info + 0x99)? & 7 != 5 { return None; }
+        let v = vehicle(img, ptr)?;
+        (dist2d(v.pos, at) <= radius).then_some(v)
+    }).collect();
+    found.sort_by(|a, b| dist2d(a.pos, at).total_cmp(&dist2d(b.pos, at)));
+    found
 }
 
 /// The player, or None for this sample when it or its car cannot be read whole: a car read that fails is not
@@ -427,11 +474,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_owned_marker_is_bit_one_of_the_vehicle_ownership_component() {
-        assert!(!owned_marker(0));
-        assert!(owned_marker(2));
-        assert!(owned_marker(3));
-        assert!(!owned_marker(0xFFFF_FFFD));
+    fn population_and_mission_fields_match_the_game_instruction_extracts() {
+        assert_eq!(population_type(0), None);
+        assert_eq!(population_type(0x001C_0F80), Some(7));
+        assert_eq!(population_type(0x001C_CF80), Some(7));
+        assert_eq!(population_type(0x001C_C500), Some(7));
+        assert!(mission_entity(0x001C_CF80));
+        assert!(!mission_entity(0x000C_CF80));
+    }
+
+    #[test]
+    fn the_recorded_ganado_is_not_an_owned_voice_decision_without_a_street_control() {
+        for flags in [0x001C_CF80, 0x001C_0F80, 0x001C_C500] {
+            let car = Vehicle {
+                ptr: 0,
+                guid: 0x0044_0032,
+                pos: [0.0; 3],
+                axes: [[0.0; 3]; 3],
+                personal: None,
+                population_flags: Some(flags),
+                mission_entity: Some(mission_entity(flags)),
+                population_type: population_type(flags),
+            };
+            assert_eq!(car.mission_entity, Some(true));
+            assert_eq!(car.personal, None, "mission state alone must not select the owned voice");
+        }
     }
 
     #[test]

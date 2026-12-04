@@ -16,7 +16,7 @@ const GAP_MS: u32 = 250;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Car {
     pub guid: u32,
-    /// The game marks it as the player's personal vehicle; None while its flag cannot be read.
+    /// None until a runtime discriminator has both a personal and a street control.
     pub personal: Option<bool>,
 }
 

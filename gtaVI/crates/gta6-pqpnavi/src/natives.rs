@@ -146,6 +146,12 @@ pub const GET_RAIN_LEVEL: Command =
 /// from ScriptHook VI, CC BY 4.0.
 pub const GET_ENTITY_SPEED: Command =
     Command { name: "GET_ENTITY_SPEED", rva: 0x3C0_A900, id: 0x5ACC_207E_0494_5AEF, id_at: 0x59 };
+/// `(entity reference)` -> script hash; 0x3C0A820 stores 0x5B4D4934A2E49B9E at +0x4F.
+pub const GET_ENTITY_SCRIPT: Command =
+    Command { name: "GET_ENTITY_SCRIPT", rva: 0x3C0_A820, id: 0x5B4D_4934_A2E4_9B9E, id_at: 0x4F };
+/// HUD entity-handle query 0x4466BD0; 0x5BAD560 -> 0x1DB6730 scans records whose +0x20 is the entity guid.
+pub const GET_ENTITY_HUD_HANDLE: Command =
+    Command { name: "GET_ENTITY_HUD_HANDLE", rva: 0x446_6BD0, id: 0xF6C8_0128_24E0_56C7, id_at: 0x4F };
 
 /// The driving style the title's own drive tasks default to.
 pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
@@ -153,7 +159,9 @@ pub const DEFAULT_DRIVING_STYLE: u32 = 0x10_4083;
 pub const SEAT_DRIVER: i32 = -1;
 pub const SEAT_ANY_FREE: i32 = -2;
 
-const COMMANDS: [Command; 28] = [
+const COMMANDS: [Command; 30] = [
+    GET_ENTITY_SCRIPT,
+    GET_ENTITY_HUD_HANDLE,
     GET_ENTITY_SPEED,
     SET_WEATHER_TYPE,
     CLEAR_WEATHER_TYPE_PERSIST,
@@ -554,6 +562,24 @@ pub fn player_speed() -> Option<(f32, Duration)> {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct VehicleScriptValues {
+    pub guid: u32,
+    pub script: Option<u32>,
+    pub hud: Option<u32>,
+}
+
+/// Queues one script-thread read for a live entity; the caller checks the guid in the returned value.
+pub fn vehicle_script_values(guid: u32, ptr: usize) -> mpsc::Receiver<Option<VehicleScriptValues>> {
+    let (tx, rx) = mpsc::channel();
+    post(Box::new(move |t| {
+        let value = (mem::read::<u32>(ptr + crate::offsets::ped::GUID) == Some(guid))
+            .then(|| t.vehicle_script_values(guid, ptr));
+        let _ = tx.send(value);
+    }));
+    rx
+}
+
 fn f32_slot(v: f32) -> u64 {
     u64::from(v.to_bits())
 }
@@ -739,6 +765,43 @@ impl OnScriptThread {
         f32::from_bits(self.call(GET_RAIN_LEVEL, &mut [])[0] as u32)
     }
 
+    fn vehicle_script_values(&self, guid: u32, ptr: usize) -> VehicleScriptValues {
+        let entity = self.script_ref(ptr);
+        if entity == ScriptRef::default() || entity.0[0] as u32 == 0xFFFF_FFFF {
+            return VehicleScriptValues { guid, script: None, hud: None };
+        }
+        let script = self.entity_script_if_extension(entity);
+        let hud = self.entity_hud_if_extension(entity);
+        VehicleScriptValues { guid, script, hud }
+    }
+
+    /// 0xC51680 calls 0x4372D0 then blindly invokes extension vtable +8. An entity without the
+    /// 9423CDDB extension must not reach GET_ENTITY_SCRIPT: report no value rather than fault there.
+    fn entity_script_if_extension(&self, entity: ScriptRef) -> Option<u32> {
+        if !self.has_extension(entity, 0x9423_CDDB) { return None; }
+        let mut args = [entity.0[0], entity.0[1]];
+        Some(self.call(GET_ENTITY_SCRIPT, &mut args)[0] as u32)
+    }
+
+    /// 0x7BA630 likewise dereferences extension 291DD2F1 before the HUD query can return zero.
+    fn entity_hud_if_extension(&self, entity: ScriptRef) -> Option<u32> {
+        if !self.has_extension(entity, 0x291D_D2F1) { return None; }
+        let mut args = [entity.0[0], entity.0[1]];
+        Some(self.call(GET_ENTITY_HUD_HANDLE, &mut args)[0] as u32)
+    }
+
+    /// The class test 0x7BA630/0xC51680/0xD35050 make: registry extension vtable +8(class id).
+    fn has_extension(&self, entity: ScriptRef, class: u32) -> bool {
+        let extension: unsafe extern "system" fn(*const ScriptRef) -> usize =
+            unsafe { core::mem::transmute(self.base + 0x437_2D0) };
+        let ext = unsafe { extension(&raw const entity) };
+        let Some(vtable) = mem::ptr(ext) else { return false };
+        let Some(check) = mem::ptr(vtable + 8) else { return false };
+        let check: unsafe extern "system" fn(usize, u32) -> bool =
+            unsafe { core::mem::transmute(check) };
+        unsafe { check(ext, class) }
+    }
+
     pub fn entity_speed(&self, entity: ScriptRef) -> f32 {
         f32::from_bits(self.call(GET_ENTITY_SPEED, &mut [entity.0[0], entity.0[1]])[0] as u32)
     }
@@ -748,7 +811,7 @@ impl OnScriptThread {
     }
 
     /// The script reference of a game entity, as the title's own handlers make one (0x2A6520(entity, &out, 2)).
-    fn script_ref(&self, entity: usize) -> ScriptRef {
+    pub(crate) fn script_ref(&self, entity: usize) -> ScriptRef {
         let mut out = ScriptRef::default();
         let make: unsafe extern "system" fn(usize, *mut ScriptRef, u32) =
             unsafe { core::mem::transmute::<usize, _>(self.base + MAKE_SCRIPT_REF.rva) };

@@ -89,11 +89,17 @@ pub mod ped {
 }
 
 pub mod vehicle {
-    /// SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER (0x213B6F0) reads and writes bit 1 of `[component + 0xE0]`.
-    /// Component slot 0x56 is resolved by 0x5000130 from the vehicle guid.
-    pub const OWNED_COMPONENT: u8 = 0x56;
-    pub const OWNED_FLAGS: usize = 0xE0;
-    pub const OWNED_BIT: u32 = 0x02;
+    /// 0x3C2FD39: `bextr ecx,[rax+0E8h],412h` extracts bits 18..21.
+    pub const POP_TYPE_SHIFT: u32 = 18;
+    pub const POP_TYPE_MASK: u32 = 0xF;
+    /// 0x20843F0 tests these bits for 0x180000 (POPTYPE_MISSION).
+    pub const MISSION_MASK: u32 = 0x38_0000;
+    pub const MISSION_BITS: u32 = 0x18_0000;
+    /// 0x3C2FD6B loads the type-name table; raw 1..8 index it after the subtract at 0x3C2FD60.
+    #[allow(dead_code)]
+    pub const POPULATION_TYPES: usize = 0x6536_C64;
+    /// Vehicle allocation pool used by factory 0xF3E640 (stride 0x100, slot mask 0x1FFFF).
+    pub const VEHICLE_POOL: usize = 0xABB_E8C8;
     /// 0x4EB3780: an entity's seat component. One `COMPONENT_TYPE_SIZE` entry per guid type (`(guid >> 17) & 0x1F`)
     /// holds the per-entity slot count, the seat component's slot (0xFF: none), the u16 index table and the pools
     /// (base, element size) by slot.
