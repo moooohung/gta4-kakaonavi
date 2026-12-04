@@ -1279,6 +1279,8 @@ impl Key {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Rank {
     Recompute,
+    /// The start greeting opens the route: a cue at a junction goes first only when it cannot wait for the greeting.
+    Start,
     AtManeuver,
     Arrive,
     Announce,
@@ -1999,6 +2001,7 @@ impl Guide {
                 let rank = match a.say.event {
                     Event::Arrive => Rank::Arrive,
                     Event::Recompute => Rank::Recompute,
+                    Event::Start => Rank::Start,
                     _ => Rank::Announce,
                 };
                 candidates.push(Candidate::new(rank, a.say, None));
@@ -2068,7 +2071,7 @@ impl Guide {
                     // The news of a new route is heard whole: it waits for a turn that would cut it.
                     | Rank::Recompute => true,
                     // A maneuver cue cuts an announcement short when it comes due; a structure's cue cannot.
-                    Rank::Announce => l > 0,
+                    Rank::Announce | Rank::Start => l > 0,
                     _ => false,
                 }
         };
