@@ -1358,6 +1358,27 @@ fn greeting_waits_only_when_its_audio_would_make_the_turn_cue_late() {
 }
 
 #[test]
+fn a_greeting_goes_first_in_a_car_standing_at_its_first_turn() {
+    // GTA 6 play: the player took a car standing 5 m before a turn with the destination already set; the cue at the
+    // turn played first and the 9.6 s greeting after it. A standing car makes no cue late by waiting.
+    let said = greeting_drive(5.0, 9_571, |_| 0.0);
+    assert_eq!(said[0], (0, Event::Start, None), "{said:?}");
+    let (turn_at, event, at_m) = said[1];
+    assert_eq!((event, at_m), (Event::TurnRight, None), "{said:?}");
+    assert!(turn_at >= 9_571, "{said:?}");
+}
+
+#[test]
+fn the_cue_at_the_turn_cuts_the_greeting_once_the_standing_car_drives_off() {
+    // The same car drives off 3 s into the greeting and reaches the turn 2.5 s later: the turn is still announced
+    // before it gets there.
+    let said = greeting_drive(5.0, 9_571, |t| if t < 3_000 { 0.0 } else { 2.0 });
+    assert_eq!(said[0], (0, Event::Start, None), "{said:?}");
+    let turn = said.iter().find(|&&(_, e, at_m)| e == Event::TurnRight && at_m.is_none());
+    assert!(turn.is_some_and(|&(t, _, _)| (3_000..5_500).contains(&t)), "{said:?}");
+}
+
+#[test]
 fn a_greeting_never_costs_the_turn_its_last_cue() {
     for tenth_m in 600..2_000 {
         let start_m = tenth_m as f32 / 10.0;
