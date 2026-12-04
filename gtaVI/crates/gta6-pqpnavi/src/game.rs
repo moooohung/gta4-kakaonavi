@@ -9,7 +9,7 @@ use crate::guidance;
 use crate::map::{self, RouteMap};
 use crate::mem::{self, Image};
 use crate::navi::{Brain, Car, Frame, frame_line, route_line};
-use crate::offsets::gps::SLOT_COUNT;
+use crate::offsets::{gps::SLOT_COUNT, vehicle as veh};
 use crate::testpad;
 use crate::world::{self, Player};
 use crate::{input, natives, probe, profile, roads};
@@ -490,7 +490,7 @@ struct Navi {
     /// The game's pause bytes as last read; None while unreadable.
     pause: Option<world::Pause>,
     trace: bool,
-    car_seen: Option<(u32, Option<bool>)>,
+    car_seen: Option<(u32, Option<bool>, Option<u32>)>,
     speed_from: Option<SpeedFrom>,
 }
 
@@ -574,13 +574,17 @@ impl Navi {
                 }
             }
         }
-        // The population flags flicker between readings of one car, so they are logged but do not make a new line.
-        let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal));
+        // Other bits of the population flags flicker between readings of one car; only those ownership reads make a
+        // new line, so a taken car turning into a mission entity shows.
+        let ownership_bits = |f: u32| f & (veh::MISSION_MASK | veh::TAKEN_BITS);
+        let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal, v.population_flags.map(ownership_bits)));
         if seen != self.car_seen {
             self.car_seen = seen;
             let car = player.vehicle.as_ref();
             log!(
-                "CAR gt={now} car={seen:X?} flags={:X?} ptr={:X?}",
+                "CAR gt={now} guid={:08X?} personal={:?} flags={:08X?} ptr={:X?}",
+                car.map(|v| v.guid),
+                car.and_then(|v| v.personal),
                 car.and_then(|v| v.population_flags),
                 car.map(|v| v.ptr)
             );
