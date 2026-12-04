@@ -12,8 +12,9 @@ pub struct Vehicle {
     pub pos: V3,
     /// Right, forward and up rows of the entity matrix.
     pub axes: [V3; 3],
-    /// SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER's marker; None when its component cannot be read.
+    /// The runtime ownership decision from CEntity+0xE8.
     pub personal: Option<bool>,
+    pub population_flags: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,22 +104,6 @@ pub fn driver_handle(img: &Image, car_guid: u32) -> Option<u32> {
     mem::read::<u32>(seats + veh::SEAT_HANDLES)
 }
 
-fn owned_marker(flags: u32) -> bool {
-    flags & veh::OWNED_BIT != 0
-}
-
-pub fn owned_by_player(img: &Image, guid: u32) -> Option<bool> {
-    let kind = ((guid >> veh::GUID_TYPE_SHIFT) & veh::GUID_TYPE_BITS) as usize;
-    let table = img.at(veh::COMPONENT_TYPES + kind * veh::COMPONENT_TYPE_SIZE);
-    let slots = mem::read::<u32>(table + veh::TYPE_SLOTS).filter(|&s| s != 0)?;
-    let slot = u32::from(veh::OWNED_COMPONENT);
-    let at = (guid & ped::GUID_INDEX_MASK).wrapping_mul(slots).wrapping_add(slot);
-    let index = mem::read::<u16>(mem::ptr(table + veh::TYPE_INDICES)? + at as usize * 2).filter(|&i| i != 0xFFFF)?;
-    let pool = mem::ptr(table + veh::TYPE_POOLS)? + slot as usize * 0x10;
-    let component = mem::ptr(pool)? + index as usize * mem::read::<usize>(pool + 8)?;
-    Some(owned_marker(mem::read::<u32>(component + veh::OWNED_FLAGS)?))
-}
-
 /// An entity's position row: x, y, z within its 32 m cell, then the cell's x and y index.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Located {
@@ -176,15 +161,28 @@ pub fn position(entity: usize) -> Option<V3> {
     located(entity).map(|l| l.world())
 }
 
-pub fn vehicle(img: &Image, ptr: usize) -> Option<Vehicle> {
+/// 0x20843F0: CEntity+0xE8 bits 19..21 all set means POPTYPE_MISSION.
+pub fn mission_entity(flags: u32) -> bool {
+    flags & veh::MISSION_MASK == veh::MISSION_BITS
+}
+
+/// The player's own car is a mission entity before the player gets in; a street car the player takes is not one
+/// then, and carries the taken bits once the game makes it one.
+pub fn personal_vehicle(flags: u32) -> bool {
+    mission_entity(flags) && flags & veh::TAKEN_BITS == 0
+}
+
+pub fn vehicle(_img: &Image, ptr: usize) -> Option<Vehicle> {
     let guid = mem::read::<u32>(ptr + ped::GUID)?;
     let m = ptr + ped::MATRIX;
+    let population_flags = mem::read::<u32>(ptr + 0xE8);
     Some(Vehicle {
         ptr,
         guid,
         pos: position(ptr)?,
         axes: [mem::v3(m)?, mem::v3(m + 0x10)?, mem::v3(m + 0x20)?],
-        personal: owned_by_player(img, guid),
+        personal: population_flags.map(personal_vehicle),
+        population_flags,
     })
 }
 
@@ -427,11 +425,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_owned_marker_is_bit_one_of_the_vehicle_ownership_component() {
-        assert!(!owned_marker(0));
-        assert!(owned_marker(2));
-        assert!(owned_marker(3));
-        assert!(!owned_marker(0xFFFF_FFFD));
+    fn of_the_logged_cars_only_jason_s_ganado_reads_as_his_own() {
+        // PqpNavi.log, Darner play of 2026-12-04: Jason's saved Ganado before entry, at entry and seated, then a
+        // street car he took, at entry and every 10 s on.
+        let observations = [
+            (0x0044_003F, 0x001C_4F80, true),
+            (0x0044_003F, 0x001C_CF80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0044_003F, 0x001C_0F80, true),
+            (0x0104_0177, 0x0014_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_C500, false),
+            (0x0104_0177, 0x015C_0F80, false),
+            (0x0104_0177, 0x015C_0F80, false),
+        ];
+        for (guid, flags, own) in observations {
+            assert_eq!(personal_vehicle(flags), own, "guid={guid:08X} flags={flags:08X}");
+        }
     }
 
     #[test]

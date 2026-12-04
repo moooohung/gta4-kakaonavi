@@ -89,11 +89,15 @@ pub mod ped {
 }
 
 pub mod vehicle {
-    /// SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER (0x213B6F0) reads and writes bit 1 of `[component + 0xE0]`.
-    /// Component slot 0x56 is resolved by 0x5000130 from the vehicle guid.
-    pub const OWNED_COMPONENT: u8 = 0x56;
-    pub const OWNED_FLAGS: usize = 0xE0;
-    pub const OWNED_BIT: u32 = 0x02;
+    /// 0x20843F0 tests these bits for 0x180000 (POPTYPE_MISSION).
+    pub const MISSION_MASK: u32 = 0x38_0000;
+    pub const MISSION_BITS: u32 = 0x18_0000;
+    /// Set on a street car the player took once the game made it a mission entity (01040177: 00140F80 at entry,
+    /// 015C0F80 ten seconds on); never on the personal Ganado (0044003F) nor on five ambient cars. Their writer is
+    /// not traced, so this is an observed marker, not a decoded field.
+    pub const TAKEN_BIT_22: u32 = 0x0040_0000;
+    pub const TAKEN_BIT_24: u32 = 0x0100_0000;
+    pub const TAKEN_BITS: u32 = TAKEN_BIT_22 | TAKEN_BIT_24;
     /// 0x4EB3780: an entity's seat component. One `COMPONENT_TYPE_SIZE` entry per guid type (`(guid >> 17) & 0x1F`)
     /// holds the per-entity slot count, the seat component's slot (0xFF: none), the u16 index table and the pools
     /// (base, element size) by slot.

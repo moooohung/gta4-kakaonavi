@@ -1444,6 +1444,7 @@ mod tests {
             pos: [10.0, 20.0, 3.0],
             axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             personal: None,
+            population_flags: None,
         };
         let (pos, heading) = beside(&car);
         assert_eq!(pos, [10.0 - BESIDE_CAR_M, 20.0, 3.5]);
