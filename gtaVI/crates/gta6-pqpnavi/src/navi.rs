@@ -55,6 +55,8 @@ pub struct Out {
     pub switched: Option<VoiceChange>,
     /// The new voice's start phrase, played as its preview, and its length.
     pub preview: Option<(Utterance, u32)>,
+    /// The player got out of the car: what plays stops.
+    pub got_out: bool,
 }
 
 pub struct Brain {
@@ -206,7 +208,7 @@ impl Brain {
             weather: f.weather,
             limit: f.limit,
         });
-        (out.say, out.dropped) = (step.say, step.dropped);
+        (out.say, out.dropped, out.got_out) = (step.say, step.dropped, step.got_out);
         out
     }
 }

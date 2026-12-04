@@ -383,6 +383,11 @@ impl Speaker {
         self.player.play();
     }
 
+    /// Stops what plays.
+    pub fn stop(&self) {
+        self.player.clear();
+    }
+
     /// Stops what plays and plays `clips` back to back.
     pub fn play(&self, clips: Vec<Clip>, volume: f32) {
         self.player.clear();

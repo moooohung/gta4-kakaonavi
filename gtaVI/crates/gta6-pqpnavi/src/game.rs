@@ -702,6 +702,12 @@ impl Navi {
             voices.get(id).map(|v| v.phrasebook(effects))
         };
         let out = self.brain.tick(&frame, &mut load);
+        if out.got_out {
+            if let Some(s) = &self.speaker {
+                s.stop();
+            }
+            log!("GOTOUT gt={now} voice stopped");
+        }
 
         if let Some(v) = &out.entered {
             log!("VOICE gt={now} car={:08X} owned={} voice={}", v.car, v.owned, v.voice);

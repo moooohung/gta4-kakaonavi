@@ -670,6 +670,8 @@ pub fn cue_text(s: &Say) -> String {
 pub struct Step {
     pub say: Option<Say>,
     pub dropped: Vec<Say>,
+    /// The player got out of the car this step: the guide speaks in the car, so what plays stops.
+    pub got_out: bool,
 }
 
 /// A place on the route that gets a cue: a maneuver or a road context.
@@ -1943,6 +1945,10 @@ impl Guide {
         self.cues_in_m.clear();
         self.held = false;
         if !s.driving {
+            step.got_out = self.last_pos.is_some();
+            if step.got_out {
+                (self.speaking_until, self.busy_until) = (now, now);
+            }
             self.forget_route();
             self.moved_off = false;
             self.last_pos = None;

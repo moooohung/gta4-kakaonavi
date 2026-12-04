@@ -561,6 +561,12 @@ impl Navi {
         let weather = weather(n::current_weather());
         let limit = SpeedLimit::setting(is_highway(&self.street));
         let step = self.guide.step(&Snapshot { time_ms: now, driving, pos, heading_deg, speed, route, weather, limit });
+        if step.got_out {
+            if let Some(speaker) = &self.speaker {
+                speaker.stop();
+            }
+            log!("GOTOUT gt={now} voice stopped");
+        }
         for d in &step.dropped {
             log!("DROP gt={now} {}", cue_text(d));
         }
