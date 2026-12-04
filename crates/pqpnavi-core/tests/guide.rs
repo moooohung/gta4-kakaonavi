@@ -1379,6 +1379,32 @@ fn the_cue_at_the_turn_cuts_the_greeting_once_the_standing_car_drives_off() {
 }
 
 #[test]
+fn getting_out_stops_the_cue_that_plays_and_frees_the_speaker() {
+    // GTA 6 play: the voice played on after the player got out of the car.
+    let route = build(&[leg(0.0, 600.0), turn(90.0, 300.0)]);
+    let mut voice = book(&[]);
+    voice.insert(phrase::START, 15_000);
+    let mut guide = Guide::new(voice, limits());
+    let snap = |time_ms, driving: bool| Snapshot {
+        time_ms,
+        driving,
+        pos: [0.0, 0.0, 0.0],
+        heading_deg: 0.0,
+        speed: 0.0,
+        route: RouteState::Ready(route.clone()),
+        weather: Weather::Clear,
+        limit: SpeedLimit::City,
+    };
+    let first = guide.step(&snap(1_000, true));
+    assert_eq!(first.say.map(|s| s.event), Some(Event::Start));
+    assert!(!first.got_out);
+    assert!(guide.step(&snap(3_000, false)).got_out, "the greeting plays on after the player got out");
+    assert!(!guide.step(&snap(3_100, false)).got_out);
+    let back = guide.step(&snap(4_000, true));
+    assert_eq!(back.say.map(|s| s.event), Some(Event::Start), "the new greeting waits out the stopped one");
+}
+
+#[test]
 fn a_greeting_never_costs_the_turn_its_last_cue() {
     for tenth_m in 600..2_000 {
         let start_m = tenth_m as f32 / 10.0;
