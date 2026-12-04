@@ -490,7 +490,7 @@ struct Navi {
     /// The game's pause bytes as last read; None while unreadable.
     pause: Option<world::Pause>,
     trace: bool,
-    car_seen: Option<(u32, Option<bool>, Option<u32>)>,
+    car_seen: Option<(u32, Option<bool>)>,
     speed_from: Option<SpeedFrom>,
 }
 
@@ -574,10 +574,16 @@ impl Navi {
                 }
             }
         }
-        let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal, v.population_flags));
+        // The population flags flicker between readings of one car, so they are logged but do not make a new line.
+        let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal));
         if seen != self.car_seen {
             self.car_seen = seen;
-            log!("CAR gt={now} car={:X?} ptr={:X?}", seen, player.vehicle.as_ref().map(|v| v.ptr));
+            let car = player.vehicle.as_ref();
+            log!(
+                "CAR gt={now} car={seen:X?} flags={:X?} ptr={:X?}",
+                car.and_then(|v| v.population_flags),
+                car.map(|v| v.ptr)
+            );
         }
         // Read before muting again: whether the game's GPS voice stayed muted since the last tick.
         guidance::mute(gps::muted(img));
